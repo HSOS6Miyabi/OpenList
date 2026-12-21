@@ -33,4 +33,4 @@
 - `part_infos` 的 etag 用去掉引号的响应 ETag；合并响应 XML 的 ETag 保留/解析后去掉引号用于 commit `etag`。
 - 这是 S3 兼容 multipart 语义（KSS 签名）；Authorization、Content-MD5 必须用每张票据下发的 `request.headers`，不要重构或加入 WPS Cookie。
 - `.cache` 续传状态字段见08；本轮未 crash-resume 实测，重启续传需持久化 `upload_id/key/store/part etags` 并跳过已完成分片。
-- CloudSync 已按此状态机实现：新文件达到 20 MiB 且 rapid 未命中时默认使用 block 上传；实测 20 MiB（20,971,520B）本地文件，日志 `ACTIVITY uploaded block-live.bin size=20971520`，远端 fver1、fsize 与 SHA-1 匹配，测试目录已清理。`.cache` 崩溃续传与已有文件更新的 block 路径尚未实现。
+- CloudSync 已按此状态机实现：新文件达到 20 MiB 且 rapid 未命中时默认使用 block 上传；实测 20 MiB（20,971,520B）本地文件，日志 `ACTIVITY uploaded block-live.bin size=20971520`，远端 fver1、fsize 与 SHA-1 匹配，测试目录已清理。后续加入 `state/wps-block-cache.json` 保存 session 与已完成 part ETag；100MiB 中断实测保留1个缓存分片，旧会话复用遇 HTTP409 时清缓存，下一次 `wps --once` 以新会话成功上传。因此是“缓存复用尝试 + 失败重开”的保守续传，非保证零重传的原生 `.cache` 兼容；已有文件更新的 block 路径仍未实现。
