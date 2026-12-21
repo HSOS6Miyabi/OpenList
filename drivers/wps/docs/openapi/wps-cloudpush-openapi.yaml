@@ -24,6 +24,13 @@ info:
       connection to 124.70.93.189:11111. Exact InitSession/Auth Thrift IDs and
       the real msgId remain unknown; see 07-cloudpush-protocol.md section 10.
       Prototype: Temp/cloudpush-probe/probe_cloudpush.py.
+    round10: >-
+      Corrected msgId seed derived statically (UTF-16 'cloudpushsdk' bytes at
+      0x10063dd0 -> 0x75006f006c0064 first value); re-tried 20 UDP attempts and
+      32 TCP attempts on the second endpoint with this msgId, all socket
+      timeouts. Both TCP endpoints show no banner and reject TLS ClientHello
+      (WinError 10054), confirming a plaintext framed protocol. pktmon/netsh
+      trace both require elevation. Still negative; see report section 10.4.
 servers:
   - url: https://login.psvr.wps.cn
     description: Default/legacy connector service; returns UDP connectors.

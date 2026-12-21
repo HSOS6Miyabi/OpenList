@@ -415,3 +415,14 @@ UDP 解析校验（`0x1001a9ff`–`0x1001aa78`）：magic 必须等于 `0x4b8379
 5. **最有效下一步**：管理员 shell 用 Wireshark/pktmon 抓 `21111/udp`、`11111/tcp`（让 WPS 重新登录或重启 `wpscloudsvr`）；或 32 位 helper/调试器 hook `0x1001bb00`、`sendto`，直接 dump 真正 InitSession/Auth 字节。若抓包仍不可行，按本节 2/3 点调整 `msgId` 与字段号再试。
 
 > 本节记录的是**阴性实测**：不能据此宣称 UDP/TCP 已可用，也不能据未回复证明 plaintext `0x3c00` 被服务端拒绝；目前只证明“按上述猜测发送未被回应，可能是 body 不符，而非协议不存在”。connector 层继续为 `verified-live`。
+
+### 10.4 第三轮修正 `msgId` 与 TLS/第二 endpoint 复测（2026-12-22，仍阴性）
+
+记录：`Temp\cloudpush-probe\round10_summary.json`、`udp_msgid_retry.py`、`tcp_msgid_retry.py`、`tcp_socket_check.py`。
+
+- **真 `msgId` 初值已静态算出**：`0x10036db0` 把 `0x10063dd0` 的前 4 字节作为低 dword、`0x10063dd4` 的 4 字节作为高 dword；这两处其实是 UTF-16 字符串 `"cloudpushsdk"` 的原始字节。故 seed = `0x0075006f006c0063`（小端读 `63 00 6c 00 6f 00 75 00`，即 UTF-16 `"clou"+"dou"` 的不寻常复用），`0x10024600` 先 `add eax,1 / adc edx,0` 再返回，**第一次返回 `0x0075006f006c0064`**（十进制 32919811913093476；不是 1）。上一轮使用的 `msgId=1` 已修正。
+- **UDP 修正后复测**：`msgId = 0x75006f006c0064` 与 `+1`；每个 `msgId` 对两个 21111 endpoint 各发送 5 种 body（空；UdpAuth v1+registry deviceid，flag 0/1；UdpAuth v1+占位 deviceid，flag 0；UdpAuth v8+registry deviceid，flag 0）；共 20 次、1.5s 超时，**0 回复**。
+- **TCP 第二 endpoint 复测**：`123.249.42.199:11111`（第二个 connector），两个修正 `msgId` × `msg_type=0x1c00/0x3c00/0x2001/0x1c04` × 4 种 body（空；Auth 九字符串猜测；UdpAuth v1/v8 且 data=Token）；共 32 次、1.5s 超时，**0 回复**。
+- **TCP 套接字行为**：两个 endpoint 连接后均无 banner；用 `ssl.wrap_socket` 发 TLS ClientHello（SNI `logintcp.wps.cn` / `push.psvr.wps.cn` / `login.psvr.wps.cn`）均在发送后收到 `WinError 10054`（远端关闭），**判定 11111 为明文帧协议，不是 TLS**。超时不是由于 TLS 包装缺失。
+- **抓包权限**：`pktmon` 与 `netsh trace start capture=yes` 均提示需要管理员/elevation（当前非管理员），本轮仍未能抓取 WPS 现有 TCP 流。
+- **当前判断**：`msgId` 初值并非障碍；更可能是 InitSession/Auth 的 Thrift 结构（或外层 `Message` 包装）与字段号仍是错的，或服务端只对真实客户端/特定时机（如已注册会话/源端口）回复。下一步仍以管理员抓包/调试器 hook 为最高优先级；否则需从 `0x1001bb00` 完整还原 Thrift 写入顺序与字段号（本轮时间不足）。
