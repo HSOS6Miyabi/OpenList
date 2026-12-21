@@ -575,7 +575,7 @@ paths:
               schema:
                 type: object
                 additionalProperties: true
-      x-confidence: native-static
+      x-confidence: verified-live
       x-runtime-validation: 'rapid hit path live-verified 2026-12-21: create_update accepted with_rapid:true and md5/sha1/sha256;
         direct commit using rapid etag/key/store returned matching fileinfo. Rapid miss falls back to ordinary PUT object
         -> commit.'
@@ -4171,7 +4171,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/BlockCreateResponse'
-      x-confidence: native-static
+      x-confidence: verified-live
+      x-runtime-validation: '2026-12-22: 20MiB create returned 200 key/store bigks3/upload_id/limit 5MiB..5GiB/max_parts10000;
+        16MiB returned 403 BelowMultipartUploadMinSize.'
       x-evidence:
       - POST literal at VA 0x10332037/0x103320e9; endpoint string VA 0x1157da78
       - create request builder VA 0x1032eb4d-0x1032efd6: file_id, group_id, parent_id, name, hash, size, tried_store (QJsonArray,
@@ -4185,6 +4187,10 @@ paths:
     put:
       summary: Upload one part (corrected body; no etag/part_infos in body)
       operationId: uploadBlockPartCorrected
+      x-confidence: verified-live
+      x-runtime-validation: '2026-12-22: JSON metadata PUT returned 200 direct-upload ticket with request.headers Authorization
+        KSS/Content-MD5/x-kss-date and response.arg_etag header.ETag; PUT raw 10MiB part to ticket URL with ticket headers
+        returned 200 ETag 9b5cef... (quoted).'
       parameters:
       - name: X-Content-MD5
         in: header
@@ -4206,7 +4212,6 @@ paths:
               schema:
                 type: object
                 additionalProperties: true
-      x-confidence: native-static
       x-evidence:
       - PUT literal at VA 0x10332795/0x10332847; builder VA 0x1032f465-0x1032f6ce: key, store, upload_id, part_number(number),
           md5(string), part_size(number)
@@ -4242,7 +4247,7 @@ paths:
       - DELETE verb retained from prior static analysis; exact verb literal not independently re-read this round.
   /api/v5/files/upload/block/merge:
     post:
-      summary: Merge uploaded blocks (request body UNKNOWN; response ticket fields known)
+      summary: Merge uploaded blocks (verified request shape and XML upload ticket)
       operationId: uploadBlockMergeCorrected
       requestBody:
         required: true
@@ -4250,8 +4255,34 @@ paths:
           application/json:
             schema:
               type: object
+              properties:
+                group_id:
+                  type: string
+                parent_id:
+                  type: string
+                upload_id:
+                  type: string
+                part_number:
+                  type: integer
+                part_size:
+                  type: integer
+                store:
+                  type: string
+                key:
+                  type: string
+                part_infos:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      part_number:
+                        type: integer
+                      etag:
+                        type: string
+                        description: unquoted ETag header from part upload
+                      md5:
+                        type: string
               additionalProperties: true
-              description: UNKNOWN — native merge builder fields not recovered this round; do not assume upload_id/part_number.
       responses:
         '200':
           description: result contains url, method, request, response (next storage/direct-upload ticket)
@@ -4259,14 +4290,19 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ResultTicketResponse'
-      x-confidence: native-static (response only); request hypothesis
+      x-confidence: verified-live
+      x-runtime-validation: '2026-12-22: accepted body with group_id,parent_id,upload_id,part_number,part_size,store,key,part_infos[{part_number,etag,md5}].
+        Response ticket method POST with request.body_data CompleteMultipartUpload XML and headers; POST body_data to ticket
+        URL returned HTTP200 XML CompleteMultipartUploadResult.ETag b6b64c...; commit succeeded and listing showed 20MiB file
+        with matching SHA1.'
       x-evidence:
       - endpoint VA 0x1157dc10; POST literal VA 0x103323a9; "_parseMergeBlock" at VA 0x1033073a reads result, url, method,
         request, response
       - Local ".cache" state builder VA 0x10332a24-0x10333032: parts, partSize, store, taskStore, uploadId, current, mergeEtag,
           storeKey, mac, fileSha1, etags
       x-caveats:
-      - Existing OpenAPI `upload_id,part_number,infos likely` is hypothesis only.
+      - part_infos etag uses unquoted ETag header; merge response XML ETag is stripped for commit. Additional fields may be
+        optional; this accepted shape is confirmed live.
       parameters: []
   /api/v5/files/upload/metadata/{upload_id}:
     post:
