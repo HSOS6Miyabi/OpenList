@@ -2,7 +2,7 @@
 openapi: 3.0.3
 info:
   title: WPS 365 native client protocol (reverse-engineered)
-  version: 12.1.0.20784-research.2
+  version: 12.1.0.20784-research.3
   description: Evidence-annotated catalogue of WPS account, drive, team-document and synchronization HTTP interfaces. It is
     intended for protocol research and OpenList driver development, not as a claim that every route is a supported public
     API. Each operation carries x-evidence, x-confidence and x-runtime-validation. Operations tagged 'verified-live' were
@@ -558,69 +558,73 @@ paths:
       x-runtime-validation: live POST and Go integration test
   /api/v5/files/upload/create_update:
     put:
-      tags:
-      - Upload
-      summary: Create upload session or update an existing upload
-      operationId: uploadCreateUpdate
-      description: Creates cloud upload ticket using group_id,parent_id,name,sha1,sha256,size (driver sends decimal strings).
-        Response method/url/request headers/form fields dictate actual storage upload; expect_code/args_etag/args_key parse
-        storage reply. Existing driver supports PUT and POST multipart modes.
-      servers:
-      - *id003
-      - *id004
+      summary: Create/update upload ticket (corrected body includes with_rapid and tried_store; group_id/parent_id strings)
+      operationId: uploadCreateUpdateCorrected
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/UploadTicketRequest'
+              $ref: '#/components/schemas/CreateUpdateRequest'
       responses:
         '200':
-          description: Observed success response
+          description: Existing free-form ticket response (url/method/store/request/response or upload_url/put_auth/authorization/date/storekey/upload_id
+            etc.)
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/UploadTicket'
-        default:
-          $ref: '#/components/responses/WpsErrorResponse'
-      x-confidence: verified-live
+                type: object
+                additionalProperties: true
+      x-confidence: native-static
+      x-runtime-validation: not exercised with with_rapid this round
       x-evidence:
-      - drivers/wps/put.go createUpload.
-      - qingbangong.dll RVA 0x157e468, 0x1581d50/0x1581d84/0x1581d84 variants.
-      - Go live Put of 37-byte probe.txt in MoeTeam returned object id 602298236080.
-      x-runtime-validation: live through Go driver integration test
+      - builder VA 0x103424xx-0x103428b1 inserts group_id, parent_id, name, sha1, sha256, size, mac, tried_store, with_rapid;
+        with_rapid is boolean at VA 0x103428b1
+      - Existing driver's create_update already adds group_id,parent_id,name,sha1,sha256,size
+      x-caveats:
+      - tried_store type in create_update builder was not individually checked with the same confidence as block create; old
+        driver/OpenAPI treat it as string. Verify with capture before switching to array here.
+      - Do not add with_rapid to rapidupload query.
       parameters: []
   /api/v5/files/file:
     post:
-      tags:
-      - Upload
-      summary: Commit uploaded storage object as cloud file
-      operationId: uploadCommitFile
-      description: Driver takes normalized ETag and optional storage key from storage PUT response and posts etag/groupid/key/name/parentid/sha1/size/store/storekey.
-      servers:
-      - *id003
-      - *id004
+      summary: Commit uploaded object metadata (existing driver path; response fileinfo fields from KPatchAsyncUploader::_parseCommit)
+      operationId: commitUploadCorrected
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/CommitUploadRequest'
+              type: object
+              description: Existing driver fields (etag, groupid, key, name, parentid, sha1, size, store, storekey); no fver/version
+                precondition field recovered in native create_update/commit builders.
+              additionalProperties: true
       responses:
         '200':
-          description: Observed success response
+          description: Result contains fileinfo (fileid, fver, mtime, fsha, fname, creator{name}, parentid, groupid, user_nickname,
+            parent)
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/ApiResult'
-        default:
-          $ref: '#/components/responses/WpsErrorResponse'
-      x-confidence: verified-live
+                type: object
+                properties:
+                  result:
+                    type: object
+                    properties:
+                      fileinfo:
+                        $ref: '#/components/schemas/FileInfo'
+                additionalProperties: true
+      x-confidence: native-static (response parser); existing behavior (request fields)
       x-evidence:
-      - drivers/wps/put.go commitUpload.
-      - qingbangong.dll RVA 0x1579478 /api/v5/files/file.
-      - Live uploaded probe was listed with correct size and download content matched.
-      x-runtime-validation: live through Go driver integration test
+      - KPatchAsyncUploader::_parseCommit VA 0x1033fdxx-0x10340300 reads fileinfo fields; missing fver logs "kp:fileversion
+        can't be empty!!!" at VA 0x1033ff80/0x103402df
+      - Native network path uses Yunkit RPC clouddoc.commit2Server / commit2ServerV5; ksyncengine.dll only exposes RPC names.
+        HTTP `/api/v5/files/file` is used by the OpenList driver and multiple qingbangong xrefs.
+      x-caveats:
+      - The exact HTTP commit response wrapper (result.fileinfo vs top-level fileinfo) is not verified live; parse defensively.
+      - No `fver`/expected-version precondition was found in ordinary create_update/commit payload builders. Conflict check
+        is an RPC precondition step; for HTTP-only CloudSync, pre-read metadata.fver before upload and again before commit,
+        fail with fileVerConflict if changed.
       parameters: []
   /api/v3/spaces:
     get:
@@ -4023,112 +4027,98 @@ paths:
       parameters: []
   /api/v5/files/upload/fcsync_update:
     put:
-      tags:
-      - Upload
-      summary: Create/update fcsync-style upload (incremental patches)
-      operationId: uploadFcSyncUpdate
-      servers:
-      - *id003
-      - *id004
+      summary: fcsync incremental/patch upload entry (corrected request and response)
+      operationId: uploadFcSyncUpdateCorrected
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              type: object
-              properties:
-                full_size:
-                  type: integer
-                  format: int64
-                need_file_metadata:
-                  type: boolean
-                accept_fcsync_versions:
-                  type: array
-                  items:
-                    type: string
-                full_checksums:
-                  type: object
-                  additionalProperties: true
-                accept_base_metadata_checksum_types:
-                  type: array
-                  items:
-                    type: string
-                full_digest:
-                  type: string
-                base_digest:
-                  type: string
-              additionalProperties: true
+              $ref: '#/components/schemas/FcSyncUpdateRequest'
       responses:
         '200':
-          description: Observed success response
+          description: Result object consumed by KQingAsyncPatchUploader response parser
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/NativeFreeformResponse'
+                $ref: '#/components/schemas/FcSyncUpdateResponse'
         default:
-          $ref: '#/components/responses/WpsErrorResponse'
+          description: WPS business error; native code treats non-ok/missing object as failure
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WpsResultError'
       x-confidence: native-static
+      x-http-method-confidence: native-static (literal `put` at VA 0x1033a8bb/0x1033a9a3)
+      x-runtime-validation: not exercised
       x-evidence:
-      - qingbangong.dll raw 0x157db10/0x157f110; native method literal put. Request fields full_size,need_file_metadata,accept_fcsync_versions,full_checksums,accept_base_metadata_checksum_types,full_digest,base_digest.
-        Response patch_upload_url,fcsync_version,full_digest,base_digest,patch_max_size,metadata URL/key/checksums.
-      x-runtime-validation: not exercised by this research
-      x-http-method-confidence: inferred unless stated in evidence
+      - builder VA 0x10338430-0x10338c70 inserts file_id, group_id, full_size(string), optional mac, need_file_metadata(true),
+        accept_fcsync_versions(string), full_checksums(object), accept_base_metadata_checksum_types(string "sha1,md5,sha256"),
+        unlimited_size(bool), secure_guid, mb_guid, mb_info_guid
+      - parser VA 0x103392e0-0x1033a1xx reads base_metadata_url, base_metadata_key, base_metadata_checksums, patch_upload_url,
+        fcsync_version, full_digest|fullFileDigest, base_digest|baseFileDigest, patch_max_size|patchMaxSize; fcsyncInfo object
+        wrapper key not conclusively recovered (likely result)
+      - patch upload is performed by kdownload KDownloadTask (setUrl(patch_upload_url), setUploadFilePath(.patch), Content-Length,
+        X-Content-MD5, X-Asimov-Patch-Base-Parts, Expect 100-continue); no Content-Range literal found
+      x-caveats:
+      - Response wrapper: this overlay models the parsed object under `result`; native local variable is named fcsyncInfo
+          and the exact top-level key is unknown. If server returns fields at top level, parse both.
+      - full_size, accept_fcsync_versions and accept_base_metadata_checksum_types are strings, not integer/array.
+      - full_digest/base_digest are response-only and must not be sent in the request.
       parameters: []
   /api/v5/files/rapidupload:
     get:
-      tags:
-      - Upload
-      summary: Attempt rapid upload using hashes
-      operationId: uploadRapid
-      servers:
-      - *id003
-      - *id004
+      summary: Rapid-upload hash lookup (GET route live-verified on miss)
+      operationId: uploadRapidCorrected
       parameters:
       - name: size
         in: query
         required: false
-        description: File size
+        description: File size; builder always emits size=%1
         schema:
           type: string
       - name: md5
         in: query
         required: false
-        description: MD5 hex
+        description: MD5 hex; appended only when native flag +0xf1 is true and value non-empty
         schema:
           type: string
       - name: sha1
         in: query
         required: false
-        description: SHA1 hex
+        description: SHA1 hex; appended only when native flag +0xf0 is true and value non-empty
         schema:
           type: string
       - name: sha256
         in: query
         required: false
-        description: SHA256 hex
-        schema:
-          type: string
-      - name: with_rapid
-        in: query
-        required: false
-        description: Request rapid result
+        description: SHA256 hex; appended only when native flag +0xf2 is true and value non-empty
         schema:
           type: string
       responses:
         '200':
-          description: Observed success response
+          description: Hit if result object has store/etag/key
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/NativeFreeformResponse'
+                $ref: '#/components/schemas/RapidUploadResult'
         default:
-          $ref: '#/components/responses/WpsErrorResponse'
-      x-confidence: native-static
+          description: Business miss. Live fake-hash probe returned HTTP 403 result=fileNotExists.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WpsResultError'
+      x-confidence: verified (route) + native-static (fields)
+      x-runtime-validation: live-miss-verified 2026-12-21 (HTTP 403 result=fileNotExists); POST same URL returned HTTP 404
+        {"result":"ok"} so use GET
       x-evidence:
-      - qingbangong.dll raw 0x157e580; native GET* inferred by sync-api. Query size,md5,sha1,sha256,with_rapid; response store,etag,key.
-        KQingAsynRapidUploader.
-      x-runtime-validation: not exercised by this research
-      x-http-method-confidence: inferred unless stated in evidence
+      - query format strings size=%1, &md5=%1, &sha1=%1, &sha256=%1 at VA 0x1034377a/0x103437f4/0x1034385f/0x103438ca and
+        0x1034809c-0x10348224
+      - parser reads result.store (VA 0x103432ea), result.etag (0x1034336a), result.key (0x103433e7)
+      - with_rapid (VA 0x1157fbc4) is referenced ONLY in create_update builder at VA 0x103428b1, not in rapidupload query
+      x-caveats:
+      - with_rapid is NOT a query parameter here; it belongs to PUT /api/v5/files/upload/create_update body.
+      - On miss, HTTP status may be 4xx; inspect `result`/`msg` instead of only status.
   /api/v5/files/upload/rapid/policy:
     post:
       tags:
@@ -4162,58 +4152,41 @@ paths:
       parameters: []
   /api/v5/files/upload/block:
     post:
-      tags:
-      - Upload
-      summary: Create a block upload session
-      operationId: uploadBlockCreate
-      servers:
-      - *id003
-      - *id004
+      summary: Create block upload session (corrected body)
+      operationId: uploadBlockCreateCorrected
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              type: object
-              properties:
-                group_id:
-                  type: integer
-                  format: int64
-                parent_id:
-                  type: integer
-                  format: int64
-                tried_store:
-                  type: string
-              additionalProperties: true
+              $ref: '#/components/schemas/BlockCreateRequest'
       responses:
         '200':
-          description: Observed success response
+          description: Result includes upload_id, min_part_size, max_part_size, part_infos (plus key/store/etag observed in
+            state parsing)
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/NativeFreeformResponse'
-        default:
-          $ref: '#/components/responses/WpsErrorResponse'
+                $ref: '#/components/schemas/BlockCreateResponse'
       x-confidence: native-static
       x-evidence:
-      - qingbangong.dll raw 0x157c478/0x157da78; sync-api native analysis maps POST /upload/block to create session with group_id,parent_id,tried_store,file
-        metadata; response upload_id,min_part_size,max_part_size,part_infos.
-      x-runtime-validation: not exercised by this research
-      x-http-method-confidence: inferred unless stated in evidence
+      - POST literal at VA 0x10332037/0x103320e9; endpoint string VA 0x1157da78
+      - create request builder VA 0x1032eb4d-0x1032efd6: file_id, group_id, parent_id, name, hash, size, tried_store (QJsonArray,
+          ctor at 0x1032ef00), mac
+      - create response/state fields at VA 0x1032f05d-0x1032f40f and 0x10334135/0x1033416c: key, store, upload_id, etag, part_number,
+          part_infos, min_part_size, max_part_size
+      x-caveats:
+      - group_id and parent_id are JSON strings, not integers. tried_store is a JSON array (element type unverified).
+      - Exact response wrapper and part_infos element schema not recovered.
       parameters: []
     put:
-      tags:
-      - Upload
-      summary: Upload one content block (PUT part)
-      operationId: uploadBlockPart
-      servers:
-      - *id003
-      - *id004
+      summary: Upload one part (corrected body; no etag/part_infos in body)
+      operationId: uploadBlockPartCorrected
       parameters:
       - name: X-Content-MD5
         in: header
         required: false
-        description: Content MD5 header used by native block uploader
+        description: Content MD5 header set by native block uploader; same value as body md5
         schema:
           type: string
       requestBody:
@@ -4221,112 +4194,76 @@ paths:
         content:
           application/json:
             schema:
-              type: object
-              properties:
-                store:
-                  type: string
-                key:
-                  type: string
-                upload_id:
-                  type: string
-                part_number:
-                  type: integer
-                part_size:
-                  type: integer
-                  format: int64
-                part_infos:
-                  type: array
-                  items:
-                    type: object
-                    additionalProperties: true
-                etag:
-                  type: string
-              additionalProperties: true
+              $ref: '#/components/schemas/BlockPartRequest'
       responses:
         '200':
-          description: Observed success response
+          description: Native parser reads result{url,method,request,response}; may return next storage ticket
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/NativeFreeformResponse'
-        default:
-          $ref: '#/components/responses/WpsErrorResponse'
+                type: object
+                additionalProperties: true
       x-confidence: native-static
       x-evidence:
-      - qingbangong.dll KQingAsyncBlockUploader; sync-api maps PUT /upload/block to part upload; fields store,key,upload_id,part_number,part_size,part_infos,etag;
-        computes MD5/X-Content-MD5.
-      x-runtime-validation: not exercised by this research
-      x-http-method-confidence: inferred unless stated in evidence
+      - PUT literal at VA 0x10332795/0x10332847; builder VA 0x1032f465-0x1032f6ce: key, store, upload_id, part_number(number),
+          md5(string), part_size(number)
+      - X-Content-MD5 string VA 0x1157f758, referenced at VA 0x1033e272
+      x-caveats:
+      - Old OpenAPI listed etag/part_infos in PUT body; builder does not emit them. They belong to state/response.
     delete:
-      tags:
-      - Upload
-      summary: Cancel an unfinished block upload
-      operationId: uploadBlockCancel
-      servers:
-      - *id003
-      - *id004
+      summary: Cancel an unfinished block session (unchanged candidate; query store,key,upload_id)
+      operationId: uploadBlockCancelCorrected
       parameters:
       - name: store
         in: query
         required: false
-        description: Storage backend
         schema:
           type: string
       - name: key
         in: query
         required: false
-        description: Object key
         schema:
           type: string
       - name: upload_id
         in: query
         required: false
-        description: Upload session id
         schema:
           type: string
       responses:
         '200':
-          description: Observed success response
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/NativeFreeformResponse'
-        default:
-          $ref: '#/components/responses/WpsErrorResponse'
+          description: Result
       x-confidence: native-static
       x-evidence:
-      - qingbangong.dll native deleteBlockUpdate/block uploader; sync-api maps DELETE /upload/block with query store,key,upload_id.
-      x-runtime-validation: not exercised by this research
-      x-http-method-confidence: inferred unless stated in evidence
+      - RequestCancelBlock xref VA 0x10331a8c; query pieces store=%1/&key=%1/&upload_id=%1 at VA 0x1157dce8-0x1157dcfc
+      x-caveats:
+      - DELETE verb retained from prior static analysis; exact verb literal not independently re-read this round.
   /api/v5/files/upload/block/merge:
     post:
-      tags:
-      - Upload
-      summary: Merge uploaded blocks into an object
-      operationId: uploadBlockMerge
-      servers:
-      - *id003
-      - *id004
+      summary: Merge uploaded blocks (request body UNKNOWN; response ticket fields known)
+      operationId: uploadBlockMergeCorrected
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/GenericCandidateRequest'
+              type: object
+              additionalProperties: true
+              description: UNKNOWN — native merge builder fields not recovered this round; do not assume upload_id/part_number.
       responses:
         '200':
-          description: Observed success response
+          description: result contains url, method, request, response (next storage/direct-upload ticket)
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/NativeFreeformResponse'
-        default:
-          $ref: '#/components/responses/WpsErrorResponse'
-      x-confidence: native-static
+                $ref: '#/components/schemas/ResultTicketResponse'
+      x-confidence: native-static (response only); request hypothesis
       x-evidence:
-      - qingbangong.dll raw 0x157c610/0x157dc10; fields upload_id,part_number,infos likely.
-      x-runtime-validation: not exercised by this research
-      x-http-method-confidence: inferred unless stated in evidence
+      - endpoint VA 0x1157dc10; POST literal VA 0x103323a9; "_parseMergeBlock" at VA 0x1033073a reads result, url, method,
+        request, response
+      - Local ".cache" state builder VA 0x10332a24-0x10333032: parts, partSize, store, taskStore, uploadId, current, mergeEtag,
+          storeKey, mac, fileSha1, etags
+      x-caveats:
+      - Existing OpenAPI `upload_id,part_number,infos likely` is hypothesis only.
       parameters: []
   /api/v5/files/upload/metadata/{upload_id}:
     post:
@@ -4474,33 +4411,30 @@ paths:
       x-http-method-confidence: inferred unless stated in evidence
   /api/v5/developer/generate_mac:
     post:
-      tags:
-      - Upload
-      summary: Generate MAC for upload request signing
-      operationId: uploadGenerateMac
-      servers:
-      - *id003
-      - *id004
+      summary: Generate MAC for upload/commit API request (candidate)
+      operationId: generateMacCorrected
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/GenericCandidateRequest'
+              $ref: '#/components/schemas/GenerateMacRequest'
       responses:
         '200':
-          description: Observed success response
+          description: Result containing mac, consumed by create_update/block create/fcsync builders
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/NativeFreeformResponse'
-        default:
-          $ref: '#/components/responses/WpsErrorResponse'
-      x-confidence: native-static
+                type: object
+                additionalProperties: true
+      x-confidence: native-static (fields); hypothesis (POST verb)
       x-evidence:
-      - qingbangong.dll raw 0x1682e5c; native commit flow requestUploadV5UpdateByMac/generateMac; api_path field.
-      x-runtime-validation: not exercised by this research
-      x-http-method-confidence: inferred unless stated in evidence
+      - endpoint VA 0x1168445c xref 0x10e5ba67; body fields api_path, file_id, group_id, folder_id, auth_type at 0x10e5bac2-0x10e5bc3e;
+        generateMac at 0x10e5bcbc; application/json at 0x10e5bccc
+      - mac inserted by fcsync builder VA 0x10338636, block create 0x1032ef8f, create_update 0x10342788
+      x-caveats:
+      - HTTP verb not directly observed in this range (POST inherited from prior static hypothesis).
+      - auth_type enum values and api_path exact values not recovered.
       parameters: []
   /api/files/{group_id}/upload/univ_request:
     post:
@@ -9189,57 +9123,33 @@ components:
       additionalProperties: true
     FileInfo:
       type: object
-      required:
-      - id
-      - fname
-      - ftype
       properties:
-        id:
-          type: integer
-          format: int64
-        groupid:
-          type: integer
-          format: int64
-        parentid:
-          type: integer
-          format: int64
-        fname:
-          type: string
-        fsize:
-          type: integer
-          format: int64
-        ftype:
-          type: string
-          example: file
-        ctime:
-          type: integer
-          format: int64
-          description: Unix seconds
-        mtime:
-          type: integer
-          format: int64
-          description: Unix seconds
-        store:
-          type: integer
-        storeid:
+        fileid:
           type: string
         fver:
-          type: integer
-          format: int64
+          type: string
+          description: Cloud version; required by KPatchAsyncUploader::_parseCommit; source of conflict comparison and post-commit
+            version
+        mtime:
+          type: number
         fsha:
           type: string
-        deleted:
-          type: boolean
+        fname:
+          type: string
         creator:
-          $ref: '#/components/schemas/UserBrief'
-        modifier:
-          $ref: '#/components/schemas/UserBrief'
-        admin_file_perm:
-          type: boolean
-        file_perms_acl:
-          $ref: '#/components/schemas/FilePermissions'
-        self_perm_flag:
-          type: boolean
+          type: object
+          properties:
+            name:
+              type: string
+          additionalProperties: true
+        parentid:
+          type: string
+        groupid:
+          type: string
+        user_nickname:
+          type: string
+        parent:
+          type: string
       additionalProperties: true
     UserBrief:
       type: object
@@ -9745,6 +9655,290 @@ components:
       description: 'Candidate request body: fields are only partly known from native string tables; additionalProperties allowed
         while reverse engineering.'
       additionalProperties: true
+    FcSyncUpdateRequest:
+      type: object
+      description: Exact insertion order and JSON types from builder VA 0x10338430.
+      required:
+      - file_id
+      - group_id
+      - full_size
+      - need_file_metadata
+      - accept_fcsync_versions
+      - full_checksums
+      - accept_base_metadata_checksum_types
+      - unlimited_size
+      - secure_guid
+      - mb_guid
+      - mb_info_guid
+      properties:
+        file_id:
+          type: string
+        group_id:
+          type: string
+        full_size:
+          type: string
+          description: Decimal string produced by QString::number(quint64); NOT integer
+        mac:
+          type: string
+          description: Optional; inserted only when native has non-empty MAC
+        need_file_metadata:
+          type: boolean
+          description: Native builder emits true
+        accept_fcsync_versions:
+          type: string
+          description: Runtime string, not array; delimiter/value not recovered
+        full_checksums:
+          type: object
+          description: Algorithm -> digest hex; native code iterates available sha1/md5/sha256 checksums.
+          properties:
+            sha1:
+              type: string
+            md5:
+              type: string
+            sha256:
+              type: string
+          additionalProperties: true
+        accept_base_metadata_checksum_types:
+          type: string
+          description: Comma-joined from [sha1, md5, sha256]; typical value "sha1,md5,sha256"
+        unlimited_size:
+          type: boolean
+        secure_guid:
+          type: string
+        mb_guid:
+          type: string
+        mb_info_guid:
+          type: string
+      additionalProperties: true
+      example:
+        file_id: '123456789'
+        group_id: '2438391622'
+        full_size: '1048576'
+        need_file_metadata: true
+        accept_fcsync_versions: '1'
+        full_checksums:
+          sha1: <40 hex>
+          md5: <32 hex>
+          sha256: <64 hex>
+        accept_base_metadata_checksum_types: sha1,md5,sha256
+        unlimited_size: false
+        secure_guid: ''
+        mb_guid: ''
+        mb_info_guid: ''
+    FcSyncUpdateResponse:
+      type: object
+      description: Object read by parser VA 0x103392e0; top-level wrapper key (result vs fcsyncInfo) is unconfirmed. Fields
+        are parsed from that object.
+      properties:
+        patch_upload_url:
+          type: string
+          description: Direct/presigned patch upload target; do not attach WPS Cookie
+        fcsync_version:
+          type: string
+        full_digest:
+          type: string
+        fullFileDigest:
+          type: string
+          description: Legacy alias of full_digest (fallback)
+        base_digest:
+          type: string
+        baseFileDigest:
+          type: string
+          description: Legacy alias of base_digest (fallback)
+        patch_max_size:
+          oneOf:
+          - type: integer
+          - type: string
+          description: Alias patchMaxSize; exact JSON type not isolated
+        patchMaxSize:
+          oneOf:
+          - type: integer
+          - type: string
+        base_metadata_url:
+          type: string
+        base_metadata_key:
+          type: string
+        base_metadata_checksums:
+          type: object
+          additionalProperties:
+            type: string
+          description: Must be non-empty and contain a supported type (sha256/md5/sha1)
+      additionalProperties: true
+    RapidUploadResult:
+      type: object
+      properties:
+        result:
+          type: object
+          properties:
+            store:
+              type: string
+            etag:
+              type: string
+            key:
+              type: string
+          additionalProperties: true
+        msg:
+          type: string
+      additionalProperties: true
+      x-hit-criteria: result is object and store/etag/key non-empty; then commit with returned store etag key
+      x-miss-example: '{"result":"fileNotExists","msg":"文件(夹)不存在"} (HTTP 403 observed)'
+    WpsResultError:
+      type: object
+      properties:
+        result:
+          type: string
+          description: Error code string, e.g. fileNotExists; index 2 is fileVerConflict
+        msg:
+          type: string
+        reason:
+          type: string
+      additionalProperties: true
+    CreateUpdateRequest:
+      type: object
+      properties:
+        group_id:
+          type: string
+        parent_id:
+          type: string
+        name:
+          type: string
+        sha1:
+          type: string
+        sha256:
+          type: string
+        size:
+          type: string
+        mac:
+          type: string
+        tried_store:
+          type: string
+          description: Create_update builder type unverified individually; old driver/OpenAPI use string (block create uses
+            array)
+        with_rapid:
+          type: boolean
+          description: Correct location for with_rapid; NOT a rapidupload query parameter
+      additionalProperties: true
+    BlockCreateRequest:
+      type: object
+      required:
+      - file_id
+      - group_id
+      - parent_id
+      - name
+      - hash
+      - size
+      - tried_store
+      properties:
+        file_id:
+          type: string
+        group_id:
+          type: string
+          description: String, not integer (builder QJsonValue from UTF-8)
+        parent_id:
+          type: string
+          description: String, not integer (QJsonValue(QString))
+        name:
+          type: string
+        hash:
+          type: string
+          description: File hash to bind block session; usually SHA1 (unverified server semantics)
+        size:
+          type: string
+        tried_store:
+          type: array
+          items:
+            type: string
+          description: JSON array (QJsonValue(QJsonArray) at VA 0x1032ef00); element type not yanked
+        mac:
+          type: string
+          description: Optional
+      additionalProperties: true
+    BlockCreateResponse:
+      type: object
+      properties:
+        result:
+          type: object
+          properties:
+            upload_id:
+              type: string
+            min_part_size:
+              type: integer
+            max_part_size:
+              type: integer
+            part_infos:
+              type: array
+              items:
+                type: object
+                additionalProperties: true
+            key:
+              type: string
+            store:
+              type: string
+            etag:
+              type: string
+          additionalProperties: true
+      additionalProperties: true
+      x-caveat: Wrapper/key set assembled from create response and local state parser; exact response shape unverified live.
+    BlockPartRequest:
+      type: object
+      required:
+      - key
+      - store
+      - upload_id
+      - part_number
+      - md5
+      - part_size
+      properties:
+        key:
+          type: string
+        store:
+          type: string
+        upload_id:
+          type: string
+        part_number:
+          type: number
+        md5:
+          type: string
+          description: Hex MD5 of this part; also sent as X-Content-MD5 header
+        part_size:
+          type: number
+      additionalProperties: true
+      x-removed-wrong-fields:
+      - etag
+      - part_infos
+    ResultTicketResponse:
+      type: object
+      properties:
+        result:
+          type: object
+          properties:
+            url:
+              type: string
+            method:
+              type: string
+            request:
+              type: object
+              additionalProperties: true
+            response:
+              type: object
+              additionalProperties: true
+          additionalProperties: true
+      additionalProperties: true
+    GenerateMacRequest:
+      type: object
+      properties:
+        api_path:
+          type: string
+        file_id:
+          type: string
+        group_id:
+          type: string
+        folder_id:
+          type: string
+        auth_type:
+          type: string
+          description: Enum values not recovered
+      additionalProperties: true
   securitySchemes:
     wpsCookies:
       type: apiKey
@@ -10062,3 +10256,18 @@ x-wps-research:
     - Whether any HTTP create_update/commit request accepts an undocumented version field remains unknown.
     - The .CONFLICTBK and .QINGBACKUP suffixes are observed literals; their creation/rename/cleanup behavior is not dynamically
       verified.
+  upload-protocol-corrections:
+    overlay: wps-upload-protocol-extra.yaml
+    report: ../08-upload-resume-conflict-protocol.md
+    status: 'Standalone correction overlay for wps-native-openapi.yaml (do not treat as a replacement server description).
+
+      Derived from qingbangong.dll 12.1.0.20784 (SHA-256 ea6c610fc236d723a8ae273202854cc4d7a52fa9659502bb0e69087e3259343c)
+
+      by reading Qt QJsonObject builders/parsers; rapidupload GET route live-probed read-only (miss only).
+
+      Confidence: verified = live; native-static = QJson builder/parser + string refs; hypothesis = inferred; unknown = not
+      recovered.
+
+      All fields not explicitly marked verified are native-static field names/types, not end-to-end server validation.
+
+      Binary addresses are VA with ImageBase 0x10000000 (RVA = VA - 0x10000000).'

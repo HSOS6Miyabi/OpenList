@@ -91,7 +91,7 @@ SPEC = {
     "openapi": "3.0.3",
     "info": {
         "title": "WPS 365 native client protocol (reverse-engineered)",
-        "version": "12.1.0.20784-research.2",
+        "version": "12.1.0.20784-research.3",
         "description": (
             "Evidence-annotated catalogue of WPS account, drive, team-document and synchronization HTTP interfaces. "
             "It is intended for protocol research and OpenList driver development, not as a claim that every route is a supported public API. "
@@ -1016,6 +1016,26 @@ else:
     raise KeyError("loginAccountPasswordPage operation not found for 2026-12-21 upgrade")
 
 def build() -> None:
+    # Merge the upload-protocol corrections overlay (fcsync/rapid/block/commit)
+    # produced from direct qingbangong.dll QJson builder/parser disassembly.
+    # Older candidate operations in this generator were intentionally superseded.
+    _overlay_path = OUT.parent / "wps-upload-protocol-extra.yaml"
+    if _overlay_path.exists():
+        _overlay = yaml.safe_load(_overlay_path.read_text(encoding="utf-8"))
+        for _path, _item in _overlay.get("paths", {}).items():
+            if _path in SPEC["paths"] and isinstance(SPEC["paths"][_path], dict):
+                SPEC["paths"][_path].update(_item)
+            else:
+                SPEC["paths"][_path] = _item
+        SPEC.setdefault("components", {}).setdefault("schemas", {}).update(
+            _overlay.get("components", {}).get("schemas", {})
+        )
+        SPEC.setdefault("x-wps-research", {})["upload-protocol-corrections"] = {
+            "overlay": "wps-upload-protocol-extra.yaml",
+            "report": "../08-upload-resume-conflict-protocol.md",
+            "status": _overlay.get("info", {}).get("description", "").strip(),
+        }
+
     def normalize_schema_examples(value):
         # OpenAPI 3.0 Schema Objects use singular `example`, not JSON Schema `examples`.
         if isinstance(value, dict):
