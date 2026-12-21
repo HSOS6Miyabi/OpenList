@@ -33,4 +33,4 @@
 - `part_infos` 的 etag 用去掉引号的响应 ETag；合并响应 XML 的 ETag 保留/解析后去掉引号用于 commit `etag`。
 - 这是 S3 兼容 multipart 语义（KSS 签名）；Authorization、Content-MD5 必须用每张票据下发的 `request.headers`，不要重构或加入 WPS Cookie。
 - `.cache` 续传状态字段见08；本轮未 crash-resume 实测，重启续传需持久化 `upload_id/key/store/part etags` 并跳过已完成分片。
-- 当前 CloudSync 代码尚未默认切换到 block 上传；普通单请求与 rapid 路径已验证可用，block 可作为大文件/弱网续传的下一步移植（本报告给出已 live 的最小完整状态机）。
+- CloudSync 已按此状态机实现：新文件达到 20 MiB 且 rapid 未命中时默认使用 block 上传；实测 20 MiB（20,971,520B）本地文件，日志 `ACTIVITY uploaded block-live.bin size=20971520`，远端 fver1、fsize 与 SHA-1 匹配，测试目录已清理。`.cache` 崩溃续传与已有文件更新的 block 路径尚未实现。
