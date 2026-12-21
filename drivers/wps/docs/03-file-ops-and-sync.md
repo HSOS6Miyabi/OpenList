@@ -23,6 +23,7 @@ wpscloudsvr.exe + qingbangong.dll + ksyncengine.dll
 - **本地 IPC** 暴露 170+ 管道命令、约 250 个代理命令 token、322 个 Thrift pargs（服务端最终仅枚举出部分唯一方法名）以及桥接 JS 方法。它能力丰富，但绑定 Windows、WPS 版本与已登录进程。
 - **HTTP 私有 API** 是更稳定的协议参考，也是 OpenList 当前驱动所用路线；官方公开的 WPS 开放平台 API 与这里逆向出的消费端私有 API 不是同一套。
 - **同步引擎** `ksyncengine.dll` 在本地做文件监听、VFS/云文件占位符与水合，通过 `yunkitapi.dll` 动态调用 `clouddoc.*` RPC，再由 `qingbangong.dll` 的传输栈落盘到私有 HTTP/对象存储。
+- **原生同步并不只靠轮询。** `cloudpushsdk.dll` 实现持久加密 TCP/UDP 推送连接；`qingbangong` 注册 `KCloudPushBizSdkInstance::registerPush`，`ksyncengine` 以 `KSyncEngineNotifySyncTask`/`cloudNotify`/`slot_folderHasChange` 接收变更；`/api/v3/events*` 是原生也会调用的拉取接口，`/api/v1/pull` 是离线回退。详见 §6.6。
 
 ## 2. 运行时同步模块、路径与监听端点
 
@@ -30,6 +31,7 @@ wpscloudsvr.exe + qingbangong.dll + ksyncengine.dll
 
 - `wpscloudsvr.exe`（PID 40896）由主 `wps.exe` 启动，命令行 `/qingbangong /start_from=qingipc … silentautologin`。
 - 已加载：`addons\qing\qingbangong.dll`、`qingipc.dll`、`addons\ksyncengine\ksyncengine.dll`、`addons\ksoftbus\ksoftbus.dll`、`addons\ksoftbuscore\ksoftbuscore.dll`、`kaccountsdk.dll`、`kqingaccountsdk.dll`、`qingnse.dll`、`qingbatchupload.dll`、`kdownload.dll`、`kwpsserver.dll`（来自 `%APPDATA%\Kingsoft\wps_international\addons\pool\win-i386\kwpsserver_3.1.0.8253\`）、`kccsdk.dll/kccservice.dll`、`kcefwebview.dll`、`jscefserviceipc.dll`。
+- `cloudpushsdk.dll` 位于 `addons\cloudpushsdk\cloudpushsdk.dll`（458,112 字节，SHA-256 `c4dfcf3a…4ceb`）；`qingbangong` 动态加载 `CloudNotifyManagerInstance` 并调用 `KCloudPushBizSdkInstance::registerPush`，推送代理包括 `KDirectPushMsgAgent`/`KCloudFileoplogAgent`/`KCloudDocAgent`。该模块不在上一条早期模块快照中，属后续静态分析补入；未对连接做 live 验证。
 - 实际同步根配置：`%LOCALAPPDATA%\kingsoft\WPS Cloud Files\userdata\qing\filecache\configbackup\config_<userid>` 包含 `syncFileRoot`、`cacheFileRoot`；本机分别指向 `WPS Cloud Files\<userid>` 与隐藏缓存目录 `.‌<userid>`。另观察到 `WPSDrive\<userid>` 下的 `WPS云盘` 与企业云盘目录，说明客户端正在同步/缓存账户文件。
 - `userdata\qing\config.ini` 的 `[General] autologin=1`；注册表 `HKCU\Software\Kingsoft\wpscloud\userinfo` 有活动账号、`autologin`/登录状态。
 - `%APPDATA%\kingsoft\kaccountsdk\tokenTable.ini` 可见不透明 `IdentifierKey=…` 形式令牌缓存；另有加密账户数据与 CEF Cookie 数据库。内容未解密，不应把磁盘 token 当作可移植凭据。
@@ -41,7 +43,7 @@ wpscloudsvr.exe + qingbangong.dll + ksyncengine.dll
 | `\\.\pipe\_Thrift_Qing_IPC_`、`…_azusa`、`\\.\pipe\_Thrift_Qing_IPC_2_`、`…_2_azusa` | qingipc ↔ qingbangong，Apache Thrift；RTTI 出现 `TCompactProtocolT`、`TAsyncChannel`、`TAsyncProtocolProcessor`，服务 `KQingServices`。名称在 qingipc RVA `0x2f06ec` 等。 | 四个管道存在；同用户 `CreateFileW(RW)` 成功。发送紧凑 `getUserId/getLoginInfo` 原始或简单长度前缀探测，1.5s 无回复；**字段 ID/消息帧未完全恢复，未打通 RPC 往返**。 | 管道/名称/Thrift RTTI 静态+动态；帧与调用成功未知 |
 | `\\.\pipe\WPSCloudSvr\<user>\WpsCloudSvr`、`…\<user>\yunbox` | `wpscloudsvr` 服务 IPC（`KxWpsCloudSvrIpc`；启动/注册/广播命令）。 | 消息模式管道；同用户可打开；简单写探针返回错误，未验证语法。 | 管道/模式动态；语法未知 |
 | `\\.\pipe\_#_QingBanGong_Server_#_<user>`（另有 `_UWP` 字符串） | qingbangong 单实例/服务控制。 | 管道存在且可打开。 | 名称为观察，用途推断 |
-| `\\.\pipe\QingBanGong_LocalPush` | 本地推送/广播（`broadcastLocalMessage`）。 | 存在。 | 名称观察，用途推断 |
+| `\\.\pipe\QingBanGong_LocalPush` | 本机推送/广播（`broadcastLocalMessage`）；只做本地 IPC，**不是** `cloudpushsdk` 的云端推送。`KQingNotifyServices` 同理。 | 存在。 | 名称观察；与云端推送的边界由模块/符号区分 |
 | `\\.\pipe\__#_KWPS_SHARE_WINDOWS_SERVER_KEY_0_#__`、`\\.\pipe\_#_KWpsCloudWidgets_#__#_SERVER_KEY_0_#_` | WPS 分享/云控件 IPC。 | 存在；不是普通文件同步主通道。 | 名称观察 |
 | TCP `127.0.0.1:4709` | `kwpsserver.dll`，**HTTPS/TLS 1.3**，JSON 外壳。`/Server/Listen/Ports`、`/Server/Listen/OnlyLocal`、`localhost.wbridge.wps.cn`、`/command`、`/login`。 | 明文 HTTP 得到空回复；TLS 握手成功；未认证请求返回 HTTP400 JSON `{"api_ver":"1.0","call_status":"error","error_code":5,"error_msg":"sign lost","result":{}}`。参数含 `sign/app_token/ks_local_token/auth_code/state_code/cmd/token/expireMsec/redirect/loopbackUrl`，错误含 `not logined`、`invalid sign`、`ks_local_token not match`、`token has expired/used`。 | TLS/错误 JSON 动态；签名公式未恢复。用途偏 URL 协议调度/loopback 登录，不是文件 API |
 | TCP `0.0.0.0:58949`（还见 IPv6） | 推测 `KQingThriftSocketServer`，配置键 `enableThriftSocketServer`、`thriftSocketServerPort`。 | 端口由 wpscloudsvr 监听；无 TLS，GET/OPTIONS/紧凑 Thrift无响应。 | 归属/协议推断，未验证 |
@@ -228,6 +230,7 @@ _fetchLocalDiff          读取本地 VFS/文件系统差异
 - `KSyncEngineWinFileMon` 使用 `ReadDirectoryChangesW`，过滤临时文件（`*.tmp`、`.crdownload`、`.db-journal`、`.wpsonline` 等）和在线 Office 扩展；还有 `FileMonSyncTask` 事件驱动增量。
 - `KSyncEngineVfsDiffList/FolderDiffMaker` 比较 modifiedTime、fileSize、fsFileId；日志 `file fsId change`。上传/重命名/移动有重试分支。
 - `KSyncEngineCheckFileSameTask`、`slot_sha1Checked`、CryptoPP MD5/SHA1/SHA256 用于判断内容一致/秒传；`CloudHasNewVersion`、`fileNameConflict`、`fileVerConflict` 等冲突状态触发重新拉取/改名/覆盖策略。
+- **版本/同名冲突细节（静态，未 live 触发）**：上传错误索引 2=`fileVerConflict`、23=`fileNameConflict`；`KQingAsynUploaderBase::_checkFileVersionConflict` 比较云端 `fver` 与本地版本；`checkConflictBeforeCommit2Server` 是 yunkitapi `clouddoc.*` RPC 名，**未证明是 HTTP 路由**。二进制可见 `.CONFLICTBK`、`.QINGBACKUP`、冲突 UI/RPC 字符串，配置 `versionConflict2020` 默认 true。普通 `create_update`/`commit` 的请求字段列表里未发现 `fver`，也未发现 `baseversion`/`base_version`/`baseVersion` 明文串（负向静态搜索，不证明协议绝无该字段）。因此不能假设普通 HTTP 上传存在一个 `baseversion` 乐观锁参数；`getFileLock/...` 等锁 IPC 更可能用于在线文档协作，不是通用同步互斥（推断）。详见 OpenAPI `x-wps-research.conflict-version`。
 - CF placeholder 状态：`UploadFailed/Upload_FileSizeLimit/Upload_SpaceFull/CloudHasNewVersion/OnlineFile/FileAtVirtualFolder/LimitUploadFile`；占位符可返回 `SKIP` 或按范围水合。
 - `queryDesktopSyncSwitchConflict/checkDesktopSyncWorkWell` 等 UI/IPC 查询用于同步开关冲突与健康检查。
 
@@ -247,16 +250,28 @@ _fetchLocalDiff          读取本地 VFS/文件系统差异
 
 ### 6.5 事件/游标与本地数据库
 
-- 新接口：`clouddoc.getCloudEvents`、`getFileEvents`、`checkFileoplogVersion/getVersionFileoplog/checksumFileoplog`、`NOTIFY` 任务；HTTP `/api/v3/groups/{gid}/events`、`/api/v3/files/{id}/events`、`/api/v3/events/status_info`、`/api/v5/developer/fileoplog/*` 提供变更/操作日志。
+- 新接口：`clouddoc.getCloudEvents`、`getFileEvents`、`checkFileoplogVersion/getVersionFileoplog/checksumFileoplog`、`NOTIFY` 任务；HTTP `/api/v3/groups/{gid}/events`、`/api/v3/files/{id}/events`、`/api/v3/events`、`/api/v3/events/status_info`、`/api/v5/developer/fileoplog/*` 提供变更/操作日志。
+- **拉取接口形状（2026-12-21 live）**：`/api/v3/groups/{gid}/events?offset=0&count=3` 与 `/api/v3/events?offset=0&count=3` 均 HTTP 200，顶层 `events` 为**新→旧**顺序；`/api/v3/events/status_info` 顶层为 `groups,last_event_operatorid,last_eventid,shared`。组/全局事件已实测的 `type` 仅 `file_create`/`file_delete`/`file_update`，非穷举。`/api/v3/files/{id}/events` 仍是 native-static 候选，本轮未实测；`/api/v1/pull` 是离线回退候选，`pullInterval` 的 query/body/response 位置未验证。完整字段形状与负结果见 [06](06-live-probe-results.md)。
 - 旧云操作本地库（qingbangong字符串/RTTI）：SQLite 表列 `opVersion,opType,opTime,groupId,parentId,fileId,userId,fileName,oldFileName,syncTime,deviceId,action`，`opVersion` 唯一；每目录 `lastOpversion,wrongVersion,lastSynctime`；游标 `lastCursor`。旧 `KQingServices.syncFolder` 与 `KSyncFolderTransferFilesHandler` 与新 `ksyncengine` 并存。
 - 原生读取/写同步设置 RPC：`getSyncSettingsRevision/fileList/logList`、`pushSyncSettings/pullSyncSettings/removeSyncSettings`；`getSyncFolderInfo/Items/SubFolderInfo` 提供本地根↔云文件夹映射。`getLoginInfo.localSyncFolders` 是映射发现入口。
 
-### 6.6 云同步/普通文件操作异常与恢复
+### 6.6 原生云端推送（cloudpushsdk）与拉取回退
+
+以下为 `cloudpushsdk.dll`（`addons\cloudpushsdk\cloudpushsdk.dll`，458,112 字节，SHA-256 `c4dfcf3a193626370d51bebde21eb73a619cfa2af698a059e137fdf1c27f4ceb`）及调用方的静态证据；**没有对持久连接做 live 握手、抓包或解密**，连接是否当前可用、帧格式与加密算法均待动态验证。
+
+- **连接实现**：`KCloudNotifyManagerPrivate::_initPushConnection` 管理 `KConnection`；`KConnection::connectToServer`、`onReadyRead`、`reconnect` 与 heartbeat 表明它是长连接（`QAbstractSocket`，TCP/UDP 加密通道；`KAuth`/`KCloudChannelEncrypt`）。不是一次性 HTTP 请求。
+- **端点与配置**：`login.psvr.wps.cn/api/v1/connectors`、`logintcp.wps.cn/api/v1/connectors`、`logintcpnv.wps.cn/api/v1/connectors`、`push.psvr.wps.cn`；配置 `login.wpscdn.cn/params/login_params_tcp.json`、`login_params_udp.json`、`public_keys.json`。OpenAPI 中以 native-static 候选收录（GET 为占位动词，未实测）。
+- **鉴权相关字面量**：Cookie，`wps_sid_auth=%1;wps_sids_auth=%2`，以及 `auth-key`、`client-type`、`client-ver`、`Auth`、`sid`、`authToken`、`KAuth`、`KCloudChannelEncrypt`；具体值/派生公式未恢复。
+- **与同步集成**：`qingbangong.dll` 动态加载 `CloudNotifyManagerInstance`，调用 `KCloudPushBizSdkInstance::registerPush`；推送代理 `KDirectPushMsgAgent`/`KCloudFileoplogAgent`/`KCloudDocAgent`。`ksyncengine.dll` 的 `KSyncEngineNotifySyncTask`、`cloudNotify` 任务类型与 `slot_folderHasChange` 把通知接入同步任务。**因此原生同步拥有真实的服务器推送通道，并保留拉取与离线回退，不能概括为“仅轮询”。**
+- **不等于本地通知**：`KQingNotifyServices`（77 个 Thrift 通知方法）与 `\\.\pipe\QingBanGong_LocalPush` 只做本机 IPC 通知，不承载云端长连接。
+- **拉取/回退**：`/api/v3/events`、`/api/v3/events/status_info`、`/api/v3/groups/{gid}/events` 也被原生调用；`/api/v1/pull` 为离线回退，`pullInterval` 的语义/位置未定。事件响应实测形状与“未测试 cloudpush”边界见 06。
+
+### 6.7 云同步/普通文件操作异常与恢复
 
 | 场景/错误 | 原生痕迹 | OpenList WPS 驱动当前行为 |
 | --- | --- | --- |
 | API 业务失败 | `result` 非 ok + `msg`；枚举见 OpenAPI `WpsErrorCode` | `checkAPI` 返回 `result: msg` |
-| 上传/提交版本冲突 | `fileVerConflict`, `versionConflict2020`, `VersionConflictUpdate`, `checkConflictBeforeCommit2Server` | 驱动上传不参与版本条件；普通覆盖由 WPS 服务端语义决定 |
+| 上传/提交版本冲突 | 错误索引 2=`fileVerConflict`；`_checkFileVersionConflict` 比较云端 `fver` 与本地；`checkConflictBeforeCommit2Server` 是 yunkit RPC（非已证 HTTP）；`versionConflict2020` 默认 true；`.CONFLICTBK`/`.QINGBACKUP` 字面量 | 驱动上传不参与版本条件；未发现普通 create_update/commit 的明文 baseversion 参数（推断）；普通覆盖由 WPS 服务端语义决定，未实测冲突分支 |
 | 同名冲突 | `fileNameConflict`, `Exist`, `duplicated_name_model` | 复制传1；上传由票据服务处理 |
 | 空间/大小限制 | `SpaceFull`, `CorpSpaceFull`, `FileSizeLimit_OverLimit`, `entSpaceLimitExceeded`, `maxCloudFileNumLimit` | 透传错误，无本地预检查 |
 | 路径/名称非法 | `pathTooLong`, `nameLengthExceed`, `illegalName`, `haveKeywords`, `illegalFile`, `fileNameEmpty`, `fileNameError`, `parentNotFolder`, `FolderNotExists` | WPS禁止隐藏文件上传/重命名，驱动对上传名以`.`开头时临时加`_`前缀，并在最终元数据保留原名限制 |
@@ -264,7 +279,7 @@ _fetchLocalDiff          读取本地 VFS/文件系统差异
 | 对象不存在/已删/未上传 | `fileNotExists`, `deleted`, `parentNotExists`, `parentWasDeleted`, `NoSuchUpload`, `fileNotUploaded`, `tryLate` | 透传 |
 | 账号/套餐状态 | `userNotLogin`, `notGroupMember`, `groupClosed`, `NotGroupMember`, `AccountUpgrading`, `NotSupportFcsyncUpload`, `serviceUnavailable` | 续期错误保留旧 Cookie 并退避；其他透传 |
 | 限流/异步重复 | `apiRateLimitExceede`, HTTP403 `fileTaskDuplicated` | 批量 copy/move/delete 每500ms重试直至非重复错误；没有最大重试次数是现有行为 |
-| 上传可恢复性 | 原生 `batch_upload_table.state/errorCode/errorInfo/isAutoResume`、`batchUpload`状态迁移、上传配置`flushDbInterval/uploadConcurrent/dbClearDay`；错误2版本冲突触发`checkConflictBeforeCommit2Server` | Go驱动无断点续传/冲突合并；一次 Put失败需上层重试 |
+| 上传可恢复性 | 原生 `batch_upload_table.state/errorCode/errorInfo/isAutoResume`、`batchUpload`状态迁移、上传配置`flushDbInterval/uploadConcurrent/dbClearDay`；错误索引 2=`fileVerConflict` 时存在 `checkConflictBeforeCommit2Server` RPC 路径（静态） | Go驱动无断点续传/冲突合并；一次 Put失败需上层重试；冲突 RPC 未实测 |
 | 同步任务失败 | `slot_itemUploaded` 32/36空间满延迟重试；`retry upload/rename/move`；`reacquireUrl`/CDN重试；下载`Range`续传与`fileSha1`校验；`canresume`/`CheckRetryUploadIntervalSec`/`error_canretry` | 不适用（OpenList 无后台双向同步引擎） |
 | 续期暂时失败 | 原生 `onRequestAuthInfoFinished` 失败30s后重试；`onNotifyRertyUpdateAuthInfo` 快重试/计数 | 30s起指数退避最多15m；保留旧 Cookie；`Drop`取消 |
 | 续期会话失效 | 403/userNotLogin/TokenExpired/SessionIDNotExist等 | 记录错误并继续重试；用户需更新 Cookie 后重启存储 |
@@ -289,6 +304,7 @@ _fetchLocalDiff          读取本地 VFS/文件系统差异
 - 免密/自动/会话：`AutoLogin`、`SilentLogin`、`trySyncLogin`、`LoginFromWebSite`、`LoginFromLoginInfo/UserInfo`、`onLoginHasWps_sid`、会话 info/fork/exchange。
 - Passkey：`accountApi_GetPasskey`、`get_passkey`、`/api/v3/passkey` 返回 `pass_key`；未发现 WebAuthn/FIDO 常量，标准兼容性未知。
 - 授权码/PKCE：`grant_authorize_code`（`mode/code_challenge/persistent`）与 `grant_token` 的 `authorization_code/code/code_verifier/public_key/code_sign` 分支，回跳 `code/codeverifier/loopbackurl`。
+- 原生登录页与 Cookie 路径（静态 + 匿名可达性）：`kqingaccountsdk.dll` 含 `https://account.wps.cn/v1/accountlogin?hidetitle=true`；2026-12-21 匿名 GET 该官方登录页返回 HTTP 200（仅证明 WebView2 页面可达）。`itk` 的 Path 为 `/passport`，`rtk_p`（以及 `rtk`）为 `/passport/secure`；`cookieCheck` 是可选网页/校验参数，不是原生 SDK 字面量。详见 [02](02-auth-renewal.md) §4.1。
 
 ### 7.2 登录流程层级
 
@@ -347,6 +363,7 @@ Authorization = "WPS-2:" + AppId + ":" + lowercase_hex(SHA1(canonical))
 ### 可继续实现（协议候选，需逐项实测）
 
 - 原生完整上传：秒传策略/快速上传、分块/合并、fcsync_update、uploadPing、版本冲突前检查。
+- 事件增量拉取：`/api/v3/events`、`/api/v3/groups/{gid}/events` 与 `/api/v3/events/status_info` 已完成 2026-12-21 live 形状验证（组/全局事件支持 `offset`/`count` 且新→旧），可作为驱动的轻量变更感知；实测类型仅 `file_create/file_delete/file_update`，非穷举。原生 `cloudpushsdk` 云端推送是持久加密 TCP/UDP 通道，本轮未 live 验证，暂不直接复用。
 - 回收站/历史/收藏/搜索/共享权限高级管理。
 - 云同步状态只读查询：需要原生 Thrift 或私有 HTTP `/drive/v1/user/sync/...` 实测；不能在 Go 进程直接使用内存 Cookie 更新回调。
 

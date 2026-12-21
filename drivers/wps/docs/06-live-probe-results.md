@@ -79,7 +79,50 @@ OpenAPI 的对应成功操作已提升 `x-confidence: verified-live`，并记录
 | `/api/v5/developer/fileoplog/query` | GET、POST 404；末尾斜杠GET 503 | 标404/503；其他fileoplog写POST未实测 |
 | 不存在路由对照 | `/api/v5/route...` 400/405；`/drive/v1/route...`404 | 说明404可能是路由/前缀或功能未启用，不能单独证明实现绝不存在 |
 
-## 5. 测试完整性说明
+## 5. 2026-12-21 事件形状只读探测与未验证边界
+
+本轮在既有会话上追加只读事件接口探测，**不计入 §1 的 120 次统计**。所有请求仅 GET，无写入；没有连接 `cloudpushsdk` 的 TCP/UDP 推送通道，因此下文的 cloudpush 端点仍为 native-static，不是 live 结果。
+
+### 5.1 成功探测与响应形状
+
+| 探测 | 结果 |
+| --- | --- |
+| `GET https://drive.wps.cn/api/v3/events/status_info` | HTTP 200；顶层字段 `groups,last_event_operatorid,last_eventid,shared`。`groups`/`shared` 的内层形状未在本轮断言。 |
+| `GET https://drive.wps.cn/api/v3/groups/2438391622/events?offset=0&count=3` | HTTP 200；顶层 `events`；**新→旧**顺序；`offset`/`count` 参数被接受。 |
+| `GET https://drive.wps.cn/api/v3/events?offset=0&count=3` | HTTP 200；顶层 `events`；与组事件同为**新→旧**，同样支持 `offset`/`count`。 |
+
+组/全局事件中观察到的事件对象字段（字段名来自 live 响应；值的类型按形状记录，不把推测当验证）：
+
+```text
+id, groupid, group_name, fileid, commentid, type, data_version,
+data { fname, fver, fsize, ext, parentid, parent_name },
+hidden, ctime, mtime,
+operator { id, name, avatar, corpid },
+unread
+```
+
+- 实测 `type` 仅 `file_create`、`file_delete`、`file_update`；**不是事件类型的穷举列表**，其他类型/字段可能在未观察事件中出现。
+- `commentid`、`data_version`、`unread` 的标量类型在 OpenAPI 用 `oneOf` 或描述保留未知；`ctime`/`mtime` 按 Unix 秒（int64）描述，属于字段命名推断。`operator.avatar` 可能含敏感查询参数，未在文档中复述 URL。
+- 事件列表按新→旧返回；不要假定后端保证严格排序或全量分页结束语义，驱动若使用应自行按 `id`/时间排序并处理重复。
+
+OpenAPI 对应更新（已重新生成并校验）：新增 `WpsEvent`/`EventData`/`Operator`/`EventStatus`/`EventsEnvelope` 组件；`eventsGroup` 与 `eventsGlobal` 增加 `offset`/`count` 查询参数和 `EventsEnvelope` 响应；`eventsStatus` 使用 `EventStatus`；三者均提升为 `verified-live`，`x-runtime-validation` 与 `x-evidence` 标注 **2026-12-21**。`eventsFile` 未被本轮覆盖，仍保持 native-static。
+
+### 5.2 负结果、未验证端点与 cloudpush 边界
+
+| 项 | 状态/边界 |
+| --- | --- |
+| `GET /api/v3/files/{file_id}/events` | 本轮**未实测**，保留 native-static 候选；不能把组/全局事件成功外推到文件事件。 |
+| `GET /api/v1/pull`、`pullInterval` | 原生静态字面量，作为离线回退候选收录；**未 live 请求**，`pullInterval` 是 query/body/响应字段未验证，OpenAPI 标 native-static。 |
+| `login.psvr.wps.cn/api/v1/connectors`、`logintcp.wps.cn/api/v1/connectors`、`logintcpnv.wps.cn/api/v1/connectors` | `cloudpushsdk.dll` 静态字面量；**无 live cloudpush 测试**（未发请求、未建立连接）。OpenAPI 的 GET 为占位动词，`x-confidence=native-static`。 |
+| `login.wpscdn.cn/params/login_params_tcp.json`、`login_params_udp.json`、`public_keys.json` | 同为 cloudpushsdk 静态配置字面量；未 GET 验证内容或 HTTP 动词。 |
+| `push.psvr.wps.cn` | 仅恢复主机字面量，未恢复路径；未连接；记录在 `x-wps-research.native-push`，不伪造 OpenAPI path。 |
+| `cookieCheck` | 可选网页/校验参数，不是原生 `kaccountsdk`/`kqingaccountsdk` 字面量；未作为必需字段加入原生登录契约。 |
+| 原生登录 URL `https://account.wps.cn/v1/accountlogin?hidetitle=true` | 2026-12-21 匿名 GET HTTP 200（WebView2 官方页可达）；**只证明页面可达**，未提交凭据/验证码，未证明登录成功。 |
+| §4 既有负结果 | 仍有效；本次新增事件探测不改变任何既有 403/404/405/503 结论。 |
+
+**未测试 cloudpush 的明确含义**：`cloudpushsdk` 的持久加密 TCP/UDP 连接、`KConnection::connectToServer/onReadyRead/reconnect`、heartbeat、`KAuth`/`KCloudChannelEncrypt` 的线上行为均未动态验证；文档与 OpenAPI 中相关内容仅是静态符号/字符串与调用方证据。不得描述为“已实测推送成功”或“已解密推送帧”。
+
+## 6. 测试完整性说明
 
 - `live-auth`、`live-drive` 子任务在给出主要结果后因框架错误 `PI_AI_ERROR` 未形成最终长报告；其结构化运行产物已由根代理读取核对，成功结论已写入06与OpenAPI，失败/未完成项不冒充成功。失败时刻之前的命令输出及已保存 sanitized JSON 可用。
 - 新会话的120次探测没有执行写入，因此“新登录后写操作”尚待有权限上下文时回归；之前旧会话真实写入清单见03/04。测试发现的两个核心代码问题（续期主机、严格结果判定）已修复并通过单测+真实新会话续期/列表验证。

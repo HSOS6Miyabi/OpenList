@@ -6,15 +6,17 @@
 2. WPS 的 Cookie 会话如何续期？驱动应如何安全地自动续期、处理轮换并持久化？
 3. WPS 云同步客户端暴露了哪些本地 IPC、远端接口、普通文件/文件夹操作与同步流程，哪些适合作为驱动实现参考或备选接入方式？
 
+> **2026-12-21 增补**：本轮补充验证了原生云端推送（`cloudpushsdk.dll`）、原生登录 URL/Cookie 路径、版本冲突相关证据，以及 `/api/v3/events*` 的 live 响应形状。除特别标注 live 的条目外，推送/冲突内容仍是静态观察或推断；详见各文档的置信度说明。
+
 ## 文档索引
 
-- [01-client-architecture.md](01-client-architecture.md)：WPS 365 客户端与 CEF 网页层的边界、进程/模块、团队文档与认证归属。
-- [02-auth-renewal.md](02-auth-renewal.md)：原生 `kaccountsdk`、Web SDK、`grant_token` 实测行为、Cookie 轮换、驱动实现与边界。
-- [03-file-ops-and-sync.md](03-file-ops-and-sync.md)：原生客户端普通文件/文件夹操作、云同步引擎、本地 IPC 与远端同步接口目录。
-- [04-evidence-and-method.md](04-evidence-and-method.md)：分析对象、哈希、工具、证据等级、复现方法及未决问题。
+- [01-client-architecture.md](01-client-architecture.md)：WPS 365 客户端与 CEF 网页层的边界、进程/模块、团队文档与认证归属，以及原生 `cloudpushsdk` 推送通道与 `KQingNotifyServices` 本地通知的区分。
+- [02-auth-renewal.md](02-auth-renewal.md)：原生 `kaccountsdk`、Web SDK、`grant_token` 实测行为、Cookie 轮换、驱动实现与边界；新增原生登录 URL、`/passport` 与 `/passport/secure` Cookie 路径、`cookieCheck` 非原生必需字段的说明。
+- [03-file-ops-and-sync.md](03-file-ops-and-sync.md)：原生客户端普通文件/文件夹操作、云同步引擎、本地 IPC 与远端同步接口目录；新增云端推送/拉取回退、事件拉取实测形状、版本/同名冲突的静态证据与推断边界。
+- [04-evidence-and-method.md](04-evidence-and-method.md)：分析对象、哈希、工具、证据等级、复现方法及未决问题；说明未绑定 REA 原生 provider 时允许 Capstone 直接 PE 偏移反汇编并需记录偏移/哈希/工具。
 - [05-ipc-method-catalogue.md](05-ipc-method-catalogue.md)：本机 qingbangong/qingipc/Thrift 方法名原始附录。
-- [openapi/wps-native-openapi.yaml](openapi/wps-native-openapi.yaml)：OpenAPI 3.0.3，246 个路径 / 262 个操作（33 个实测、2 个驱动代码、217 个原生静态、6 个网页静态、1 个推断路径、3 个假设候选），含认证、登录/OAuth、文件/文件夹、上传、下载、分享权限、回收站、搜索、同步/漫游、设备/互传与故障码扩展；[build_spec.py](openapi/build_spec.py) 为可复现生成源。
-- [06-live-probe-results.md](06-live-probe-results.md)：真实登录后的只读端点演练结果（含支持/404/403/方法纠错）及本轮测试发现并修复的账户续期主机、Cookie 轮换问题。
+- [openapi/wps-native-openapi.yaml](openapi/wps-native-openapi.yaml)：OpenAPI 3.0.3，**251 个路径 / 267 个操作 / 42 个 schema**（34 个 `verified-live`、2 个 `driver-code`、221 个 `native-static`、6 个 `web-static`、1 个 `inferred-path`、3 个 `hypothesis`），含认证、登录/OAuth、文件/文件夹、上传、下载、分享权限、回收站、搜索、同步/漫游、事件、原生推送候选、设备/互传与故障码扩展；[build_spec.py](openapi/build_spec.py) 为可复现生成源。
+- [06-live-probe-results.md](06-live-probe-results.md)：真实登录后的只读端点演练结果（含支持/404/403/方法纠错）、2026-12-21 事件形状探测与负结果/未验证边界（明确未做 cloudpush live 测试），以及本轮测试发现并修复的账户续期主机、Cookie 轮换问题。
 
 ## 证据标记
 
@@ -43,7 +45,19 @@
 - **驱动已实现自动续期：** 对齐原生 `KUpdateAuthInfoController` 的 TTL 语义——把响应 `nexp` 值作为下次刷新间隔，最小 30 秒。实测旧会话为 64800 秒（18 小时），新原生会话为 129600 秒（36 小时）。成功必须同时满足 HTTP 成功、`result=="ok"` 且响应更新了 Cookie。`Init` 主动续期，失败时区分“仍可用 Cookie 的暂时失败”与“登录与续期同时失败”；`Init` 登录检查过期时先尝试续期再重查；后台刷新失败从 30 秒起指数退避至 15 分钟；每次刷新（含 Init/后台）都有 15 秒超时。更新在写锁内请求 `op.MustSaveDriverStorage` 写回。框架持久化最多重试5次但最终只记录错误，因此数据库长时间不可用时是内存已更新、落盘尽力而为。`Drop` 取消并等待后台任务退出；互斥保护正常请求的 Cookie 读取与续期保存。
 - **团队文档静态/实测均确认属于企业团队 API。** `/api/v5/groups?companyid=...` 在 `kaccountsdk`/`qingbangong.dll` 与 Web 前端中均有对应端点；驱动保留私人空间接口并合并团队列表，组内文件复用 `/api/v5/groups/{gid}/files` 的列表、下载、上传、移动等能力。
 - **文件同步客户端是另一条可研究路线但不等同于稳定公开 SDK。** 原生 `wpscloudsvr`/`qingbangong`/`ksyncengine` 持有登录态、同步文件夹、上传任务队列、IPC 与大量内部接口；具体接口目录、可复用性与限制见第三篇。
+- **原生推送是真实存在的持久通道，不是“仅轮询”。** `addons\cloudpushsdk\cloudpushsdk.dll`（458,112 字节，SHA-256 `c4dfcf3a…4ceb`）包含 `KCloudNotifyManagerPrivate::_initPushConnection`、`KConnection::connectToServer/onReadyRead/reconnect`、heartbeat 与 `KAuth`/`KCloudChannelEncrypt`，使用加密 TCP/UDP `QAbstractSocket` 长连接；端点包含 `login.psvr.wps.cn` / `logintcp.wps.cn` / `logintcpnv.wps.cn` 的 `/api/v1/connectors` 与 `push.psvr.wps.cn`，配置在 `login.wpscdn.cn/params/{login_params_tcp.json,login_params_udp.json,public_keys.json}`。`qingbangong` 动态加载 `CloudNotifyManagerInstance` 并调用 `KCloudPushBizSdkInstance::registerPush`（`KDirectPushMsgAgent`/`KCloudFileoplogAgent`/`KCloudDocAgent`），`ksyncengine` 以 `KSyncEngineNotifySyncTask`/`cloudNotify`/`slot_folderHasChange` 接入。`/api/v3/events*` 是原生也调用的拉取接口，`/api/v1/pull` + `pullInterval` 是离线回退候选；`KQingNotifyServices` 与 `QingBanGong_LocalPush` 仅是本地 IPC 通知。**本轮未对 cloudpush 做 live 连接/抓包/解密。**
+- **原生登录入口与 Cookie 路径更完整。** `kqingaccountsdk.dll` 含 `account.wps.cn/v1/accountlogin?hidetitle=true`；2026-12-21 匿名 GET 官方 WebView2 登录 URL 返回 200（仅页面可达）。`itk` 的 Path 为 `/passport`，`rtk_p`/`rtk` 为 `/passport/secure`；完整原生会话只向 `account.wps.cn` 续期成功。`cookieCheck` 是可选网页/校验参数，不是原生字面量。
+- **版本/同名冲突有证据但不能夸大为 HTTP 乐观锁。** 上传错误索引 2=`fileVerConflict`、23=`fileNameConflict`；`KQingAsynUploaderBase::_checkFileVersionConflict` 比较云端 `fver` 与本地版本；`checkConflictBeforeCommit2Server` 是 yunkitapi RPC 名（未证明 HTTP）；可见 `.CONFLICTBK`/`.QINGBACKUP`、冲突 UI/RPC 串及 `versionConflict2020` 默认 true。普通 create_update/commit 请求字段列表未见 `fver`，也未发现 `baseversion`/`base_version`/`baseVersion` 明文串（负向静态搜索）。不能假定存在普通 HTTP 的 baseversion 参数；文件锁 IPC 更可能服务在线文档协作（推断）。未 live 触发冲突。
+- **事件拉取形状已 live 观察（2026-12-21）。** `GET drive.wps.cn/api/v3/events/status_info` 200，顶层 `groups,last_event_operatorid,last_eventid,shared`；`/api/v3/groups/2438391622/events?offset=0&count=3` 与 `/api/v3/events?offset=0&count=3` 均 200，顶层 `events` 为新→旧；事件含 `id,groupid,group_name,fileid,commentid,type,data_version,data{fname,fver,fsize,ext,parentid,parent_name},hidden,ctime,mtime,operator{id,name,avatar,corpid},unread`。实测 `type` 仅 `file_create/file_delete/file_update`，非穷举。OpenAPI 已新增事件 schema 并标 `verified-live`（日期 2026-12-21）。
 
 ## 对驱动的直接结论
 
 OpenList WPS 驱动使用浏览器/客户端导出的 `Cookie` 文本而不是原生加密账户库，因此无法直接调用仅限进程内的 DPAPI/内存对象；正确做法是**复用原生与 Web SDK 共用的 `grant_token` 刷新协议**，把服务端轮换的 Cookie 合并回配置并在 OpenList 进程内周期性续期。测试驱动出的关键修正是：业务模式也必须向原生 `account.wps.cn` 续期，不能因 API 路径带 `365.kdocs.cn` 就误用 `account.kdocs.cn`。驱动不依赖本机必须安装或运行 WPS，也不逆向私有加密数据即可跨平台工作。
+
+## 已知限制（2026-12-21）
+
+- **cloudpush 仅静态验证**：未建立 `cloudpushsdk` 的 TCP/UDP 连接、未做 TLS/加密帧解密、心跳或抓包；connector/配置端点的 HTTP 动词、响应格式与 `push.psvr.wps.cn` 的路径未验证，OpenAPI 中为 `native-static` 占位候选，不能称为已验证可用推送客户端。
+- **事件类型非穷举**：live 仅观察到 `file_create/file_delete/file_update`；其他类型、`groups`/`shared` 内层结构、分页终止语义及文件级 `/api/v3/files/{id}/events` 尚未实测。
+- **版本冲突未动态触发**：`fileVerConflict`/`fileNameConflict`、`_checkFileVersionConflict`、`.CONFLICTBK`/`.QINGBACKUP`、`checkConflictBeforeCommit2Server` 均为静态/派生；是否存在未文档化 HTTP 版本字段、冲突后 UI/RPC 流程均未知。
+- **登录仅验证页面可达**：官方登录 URL 匿名 200 不代表登录流程/会话有效；`cookieCheck` 非原生字段；`itk`/`rtk_p` 的路径属性由静态字面量与 live 续期响应交叉支持。
+- **既有边界仍适用**：OpenAPI 的 `native-static` 动词/字段是候选；真实租户 404/403/405 不证明端点绝不存在；未运行 `-race`；未做整仓测试；未等待 18/36 小时真实定时续期。

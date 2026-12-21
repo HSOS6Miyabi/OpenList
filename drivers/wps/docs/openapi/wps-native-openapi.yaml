@@ -2,7 +2,7 @@
 openapi: 3.0.3
 info:
   title: WPS 365 native client protocol (reverse-engineered)
-  version: 12.1.0.20784-research.1
+  version: 12.1.0.20784-research.2
   description: Evidence-annotated catalogue of WPS account, drive, team-document and synchronization HTTP interfaces. It is
     intended for protocol research and OpenList driver development, not as a claim that every route is a supported public
     API. Each operation carries x-evidence, x-confidence and x-runtime-validation. Operations tagged 'verified-live' were
@@ -50,6 +50,9 @@ tags:
   description: Storage usage, licenses, company/user information.
 - name: Auxiliary Network & Telemetry
   description: HTTPDNS, telemetry and other auxiliary native-client services.
+- name: Native Push
+  description: cloudpushsdk connector/config HTTP endpoints live-verified 2026-12-21; persistent encrypted TCP/UDP push channel
+    itself was not live-tested.
 paths:
   /api/v3/islogin:
     get:
@@ -1925,7 +1928,7 @@ paths:
     get:
       tags:
       - OAuth & Login Methods
-      summary: Account/password login page (GET page variant)
+      summary: Official WebView2 account login page
       operationId: loginAccountPasswordPage
       servers:
       - *id002
@@ -1938,19 +1941,25 @@ paths:
           type: boolean
       responses:
         '200':
-          description: Observed success response
+          description: Official login page (HTML) rendered by WebView2; anonymous HTTP200 observed 2026-12-21.
           content:
-            application/json:
+            text/html:
               schema:
-                $ref: '#/components/schemas/NativeFreeformResponse'
+                type: string
         default:
           $ref: '#/components/responses/WpsErrorResponse'
-      x-confidence: native-static
+      x-confidence: verified-live
       x-evidence:
       - kqingaccountsdk.dll raw 0x24b280 %1/v1/accountlogin?hidetitle=true; previous POST entry is API hypothesis, this is
         observed page URL.
-      x-runtime-validation: not exercised by this research
+      - Anonymous read-only GET of the official login URL returned HTTP200 on 2026-12-21.
+      - WebView2 is the native login host; page reachability only, no credential submission.
+      x-runtime-validation: Anonymous read-only GET of the official login URL https://account.wps.cn/v1/accountlogin?hidetitle=true
+        returned HTTP200 on 2026-12-21 (WebView2 login page reachable; login completion not exercised).
       x-http-method-confidence: inferred unless stated in evidence
+      description: Native login URL literal found in kqingaccountsdk.dll at raw 0x24b280. Anonymous GET returned HTTP200 on
+        2026-12-21, proving the official WebView2 login page is reachable only. cookieCheck is an optional web/validation
+        parameter, not a kaccountsdk/kqingaccountsdk native literal.
   /v1/phonelogin:
     post:
       tags:
@@ -3888,37 +3897,6 @@ paths:
         Native archive listing also has v5 archives strings in frontend.
       x-runtime-validation: not exercised by this research
       x-http-method-confidence: inferred unless stated in evidence
-  /api/v3/groups/{group_id}/events:
-    get:
-      tags:
-      - Sync & Roaming
-      summary: Poll group changes/events
-      operationId: eventsGroup
-      servers:
-      - *id003
-      - *id004
-      parameters:
-      - name: group_id
-        in: path
-        required: true
-        description: Group id
-        schema:
-          type: string
-      responses:
-        '200':
-          description: Observed success response
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/NativeFreeformResponse'
-        default:
-          $ref: '#/components/responses/WpsErrorResponse'
-      x-confidence: verified-live
-      x-evidence:
-      - qingbangong.dll raw 0x1682fc4
-      x-runtime-validation: 'Fresh native password-login session live read-only probe on drive.wps.cn and 365.kdocs.cn/3rd/drive:
-        expected GET returned HTTP200; response top-level keys and sanitized collections recorded in 06-live-probe-results.md.'
-      x-http-method-confidence: inferred unless stated in evidence
   /api/v3/files/{file_id}/events:
     get:
       tags:
@@ -3947,17 +3925,25 @@ paths:
       x-confidence: native-static
       x-evidence:
       - qingbangong.dll raw 0x1682ffc
-      x-runtime-validation: not exercised by this research
+      x-runtime-validation: Not re-probed with the 2026-12-21 event-shape probes; remains native-static. Only status_info,
+        group events and global events were live-verified that day.
       x-http-method-confidence: inferred unless stated in evidence
-  /api/v3/events:
+  /api/v1/pull:
     get:
       tags:
       - Sync & Roaming
-      summary: Poll account/cloud change events
-      operationId: eventsGlobal
+      summary: Native offline event pull fallback (candidate)
+      operationId: eventsPullOffline
       servers:
       - *id003
       - *id004
+      parameters:
+      - name: pullInterval
+        in: query
+        required: false
+        description: Native literal pullInterval; placement and type are unconfirmed candidates.
+        schema:
+          type: integer
       responses:
         '200':
           description: Observed success response
@@ -3967,38 +3953,13 @@ paths:
                 $ref: '#/components/schemas/NativeFreeformResponse'
         default:
           $ref: '#/components/responses/WpsErrorResponse'
-      x-confidence: verified-live
+      x-confidence: native-static
       x-evidence:
-      - qingbangong.dll raw 0x1682fe0
-      x-runtime-validation: 'Fresh native password-login session live read-only probe on drive.wps.cn and 365.kdocs.cn/3rd/drive:
-        expected GET returned HTTP200; response top-level keys and sanitized collections recorded in 06-live-probe-results.md.'
+      - Native push/event subsystem static literals /api/v1/pull and pullInterval (exact source module not re-isolated in
+        this summary); exact host, verb, and whether pullInterval is a query/body/response field were not live-verified.
+      x-runtime-validation: Native-static offline fallback candidate; not live-tested. Whether pullInterval is a query, body
+        or response field is unresolved.
       x-http-method-confidence: inferred unless stated in evidence
-      parameters: []
-  /api/v3/events/status_info:
-    get:
-      tags:
-      - Sync & Roaming
-      summary: Get event channel status
-      operationId: eventsStatus
-      servers:
-      - *id003
-      - *id004
-      responses:
-        '200':
-          description: Observed success response
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/NativeFreeformResponse'
-        default:
-          $ref: '#/components/responses/WpsErrorResponse'
-      x-confidence: verified-live
-      x-evidence:
-      - qingbangong.dll raw 0x1683054
-      x-runtime-validation: 'Fresh native password-login session live read-only probe on drive.wps.cn and 365.kdocs.cn/3rd/drive:
-        expected GET returned HTTP200; response top-level keys and sanitized collections recorded in 06-live-probe-results.md.'
-      x-http-method-confidence: inferred unless stated in evidence
-      parameters: []
   /api/v5/files/upload/create:
     put:
       tags:
@@ -8380,6 +8341,247 @@ paths:
       x-runtime-validation: not exercised by this research
       x-http-method-confidence: inferred unless stated in evidence
       parameters: []
+  /api/v1/connectors:
+    get:
+      tags:
+      - Native Push
+      summary: Fetch push connector endpoints/credentials
+      operationId: pushConnectors
+      description: 'Live-verified on login.psvr.wps.cn (2026-12-21): GET with headers client-type: wps-pc, client-chan: wps-pc
+        (any nonempty accepted), client-ver: 12.1.0.20784 and Cookie returns HTTP200 JSON {Connectors:[{Weight,Addr,Protocol:''udp''}],
+        Token:<32-hex ephemeral, redacted>, Timeout:150, is_mark_chan:0}. The same GET on logintcp.wps.cn and logintcpnv.wps.cn
+        returned non-JSON missing LoginReq.Protocol; their required request shape is unresolved. The native push transport
+        is a persistent encrypted TCP/UDP QAbstractSocket channel, not this HTTP request; that channel itself was not live-tested.'
+      servers:
+      - url: https://login.psvr.wps.cn
+        description: cloudpushsdk connector host; GET /api/v1/connectors live-verified HTTP200 JSON on 2026-12-21.
+      parameters:
+      - name: client-type
+        in: header
+        required: false
+        description: Observed value wps-pc; any non-empty value accepted per probe
+        schema:
+          type: string
+      - name: client-chan
+        in: header
+        required: false
+        description: Observed value wps-pc; any non-empty value accepted per probe
+        schema:
+          type: string
+      - name: client-ver
+        in: header
+        required: false
+        description: Observed value 12.1.0.20784
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Observed success response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PushConnectorsResponse'
+        default:
+          $ref: '#/components/responses/WpsErrorResponse'
+      x-confidence: verified-live
+      x-evidence:
+      - 'cloudpushsdk.dll literal endpoints: login.psvr.wps.cn/api/v1/connectors, logintcp.wps.cn/api/v1/connectors, logintcpnv.wps.cn/api/v1/connectors.'
+      - Live 2026-12-21 GET https://login.psvr.wps.cn/api/v1/connectors with Cookie + client-type/client-chan/client-ver returned
+        HTTP200 JSON (Connectors, Token, Timeout, is_mark_chan; Token redacted).
+      - Same-day GET on logintcp/logintcpnv returned non-JSON missing LoginReq.Protocol.
+      x-runtime-validation: 'Live 2026-12-21: login.psvr HTTP200 JSON (Token redacted); logintcp/logintcpnv GET non-JSON missing
+        LoginReq.Protocol. Persistent TCP/UDP channel not live-tested.'
+      x-http-method-confidence: GET confirmed live on login.psvr.wps.cn; other hosts unresolved
+  /params/login_params_tcp.json:
+    get:
+      tags:
+      - Native Push
+      summary: cloudpushsdk TCP login parameter config
+      operationId: pushConfigLoginTcp
+      description: cloudpushsdk config URL on login.wpscdn.cn. Live GET on 2026-12-21 returned HTTP200 {"login_retry_rate":100}.
+      servers:
+      - &id009
+        url: https://login.wpscdn.cn
+        description: Host for cloudpushsdk configs; login_params_tcp/udp returned 200 {login_retry_rate:100} and public_keys
+          returned 200 keys (anonymous) on 2026-12-21.
+      responses:
+        '200':
+          description: Observed success response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PushLoginParams'
+        default:
+          $ref: '#/components/responses/WpsErrorResponse'
+      x-confidence: verified-live
+      x-evidence:
+      - cloudpushsdk.dll literal login.wpscdn.cn/params/login_params_tcp.json.
+      - Live 2026-12-21 GET returned HTTP200 {login_retry_rate:100}.
+      x-runtime-validation: 'Live 2026-12-21: GET HTTP200 {login_retry_rate:100}.'
+      parameters: []
+  /params/login_params_udp.json:
+    get:
+      tags:
+      - Native Push
+      summary: cloudpushsdk UDP login parameter config
+      operationId: pushConfigLoginUdp
+      description: cloudpushsdk config URL on login.wpscdn.cn. Live GET on 2026-12-21 returned HTTP200 {"login_retry_rate":100}.
+      servers:
+      - *id009
+      responses:
+        '200':
+          description: Observed success response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PushLoginParams'
+        default:
+          $ref: '#/components/responses/WpsErrorResponse'
+      x-confidence: verified-live
+      x-evidence:
+      - cloudpushsdk.dll literal login.wpscdn.cn/params/login_params_udp.json.
+      - Live 2026-12-21 GET returned HTTP200 {login_retry_rate:100}.
+      x-runtime-validation: 'Live 2026-12-21: GET HTTP200 {login_retry_rate:100}.'
+      parameters: []
+  /params/public_keys.json:
+    get:
+      tags:
+      - Native Push
+      summary: cloudpushsdk public keys for channel auth/encryption
+      operationId: pushConfigPublicKeys
+      description: Config URL literal on login.wpscdn.cn found in cloudpushsdk.dll; likely public-key material for KAuth/KCloudChannelEncrypt
+        but key type/usage is unverified. Anonymous GET on 2026-12-21 returned HTTP200 with keys.
+      servers:
+      - *id009
+      responses:
+        '200':
+          description: Observed success response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NativeFreeformResponse'
+        default:
+          $ref: '#/components/responses/WpsErrorResponse'
+      x-confidence: verified-live
+      x-evidence:
+      - cloudpushsdk.dll literal login.wpscdn.cn/params/public_keys.json; KAuth/KCloudChannelEncrypt symbols.
+      - Anonymous live GET 2026-12-21 returned HTTP200 with keys (not reproduced).
+      x-runtime-validation: 'Live 2026-12-21: anonymous GET HTTP200 with keys; key format and usage not asserted.'
+      parameters: []
+  /api/v3/groups/{group_id}/events:
+    get:
+      tags:
+      - Sync & Roaming
+      summary: Pull group changes/events (newest-first)
+      operationId: eventsGroup
+      description: Group event pull API; also called by the native client. Live probe with offset=0&count=3 returned top-level
+        events newest-first. Event.type values observed only file_create, file_delete, file_update; not exhaustive. Cloud
+        push via cloudpushsdk is a separate native channel (not live-tested).
+      servers:
+      - *id003
+      - *id004
+      parameters:
+      - name: group_id
+        in: path
+        required: true
+        description: Group id, e.g. 2438391622
+        schema:
+          type: string
+      - name: offset
+        in: query
+        required: false
+        description: Pagination offset (0 observed)
+        schema:
+          type: integer
+      - name: count
+        in: query
+        required: false
+        description: Page size (3 observed; larger page sizes not asserted)
+        schema:
+          type: integer
+      responses:
+        '200':
+          description: Observed success response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EventsEnvelope'
+        default:
+          $ref: '#/components/responses/WpsErrorResponse'
+      x-confidence: verified-live
+      x-evidence:
+      - Live read-only GET https://drive.wps.cn/api/v3/groups/2438391622/events?offset=0&count=3 returned HTTP200 on 2026-12-21;
+        top-level events newest-first.
+      - qingbangong.dll raw 0x1682fc4 /api/v3/groups/%1/events.
+      x-runtime-validation: 'Live read-only GET 2026-12-21: HTTP200, top-level events, newest-first, offset/count supported.
+        Event-type list non-exhaustive.'
+  /api/v3/events:
+    get:
+      tags:
+      - Sync & Roaming
+      summary: Pull account/cloud change events (newest-first)
+      operationId: eventsGlobal
+      description: Global event pull API; also called by the native client. Live probe with offset=0&count=3 returned top-level
+        events newest-first. Event.type values observed only file_create, file_delete, file_update; not exhaustive.
+      servers:
+      - *id003
+      - *id004
+      parameters:
+      - name: offset
+        in: query
+        required: false
+        description: Pagination offset (0 observed)
+        schema:
+          type: integer
+      - name: count
+        in: query
+        required: false
+        description: Page size (3 observed)
+        schema:
+          type: integer
+      responses:
+        '200':
+          description: Observed success response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EventsEnvelope'
+        default:
+          $ref: '#/components/responses/WpsErrorResponse'
+      x-confidence: verified-live
+      x-evidence:
+      - Live read-only GET https://drive.wps.cn/api/v3/events?offset=0&count=3 returned HTTP200 on 2026-12-21; top-level events
+        newest-first.
+      - qingbangong.dll raw 0x1682fe0 /api/v3/events.
+      x-runtime-validation: 'Live read-only GET 2026-12-21: HTTP200, top-level events, newest-first, offset/count supported.
+        Event-type list non-exhaustive.'
+  /api/v3/events/status_info:
+    get:
+      tags:
+      - Sync & Roaming
+      summary: Get event channel status
+      operationId: eventsStatus
+      description: 'Live 2026-12-21 top-level fields: groups, last_event_operatorid, last_eventid, shared. Inner shapes of
+        groups/shared were not asserted. Native-static origin: qingbangong.dll raw 0x1683054.'
+      servers:
+      - *id003
+      - *id004
+      responses:
+        '200':
+          description: Observed success response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EventStatus'
+        default:
+          $ref: '#/components/responses/WpsErrorResponse'
+      x-confidence: verified-live
+      x-evidence:
+      - Live read-only GET https://drive.wps.cn/api/v3/events/status_info returned HTTP200 on 2026-12-21 with top-level groups,last_event_operatorid,last_eventid,shared.
+      - qingbangong.dll raw 0x1683054 /api/v3/events/status_info.
+      x-runtime-validation: 'Live read-only GET 2026-12-21: HTTP200; top-level status fields recorded. Inner group/shared
+        shapes not asserted.'
+      parameters: []
   /api/v6/files/fullpath:
     get:
       tags:
@@ -9180,6 +9382,172 @@ components:
             type: object
             additionalProperties: true
       additionalProperties: true
+    Operator:
+      type: object
+      description: Event operator object observed inside live 2026-12-21 event payloads (id,name,avatar,corpid). Values are
+        tenant data and are not reproduced here.
+      properties:
+        id:
+          type: integer
+          format: int64
+        name:
+          type: string
+        avatar:
+          type: string
+          description: Avatar URL; may contain sensitive query parameters.
+        corpid:
+          type: integer
+          format: int64
+      additionalProperties: true
+    EventData:
+      type: object
+      description: Nested event data observed in live group/global events. Field presence may vary by event type; not an exhaustive
+        schema.
+      properties:
+        fname:
+          type: string
+        fver:
+          type: integer
+          format: int64
+        fsize:
+          type: integer
+          format: int64
+        ext:
+          type: string
+        parentid:
+          type: integer
+          format: int64
+        parent_name:
+          type: string
+      additionalProperties: true
+    WpsEvent:
+      type: object
+      description: One event from GET /api/v3/events or /api/v3/groups/{group_id}/events, observed live on 2026-12-21. Observed
+        event.type values are only file_create, file_delete and file_update; this is not an exhaustive enum.
+      properties:
+        id:
+          type: integer
+          format: int64
+        groupid:
+          type: integer
+          format: int64
+        group_name:
+          type: string
+        fileid:
+          type: integer
+          format: int64
+        commentid:
+          description: Comment id; scalar type was not asserted from the live sample.
+          oneOf:
+          - type: integer
+            format: int64
+          - type: string
+        type:
+          type: string
+          description: 'Event type. Observed values only: file_create, file_delete, file_update; other values may exist.'
+          example: file_update
+        data_version:
+          description: Event data version; exact scalar type not asserted from the live sample.
+          oneOf:
+          - type: integer
+            format: int64
+          - type: string
+        data:
+          $ref: '#/components/schemas/EventData'
+        hidden:
+          type: boolean
+        ctime:
+          type: integer
+          format: int64
+          description: Unix seconds (inferred from field naming; not independently confirmed).
+        mtime:
+          type: integer
+          format: int64
+          description: Unix seconds (inferred from field naming; not independently confirmed).
+        operator:
+          $ref: '#/components/schemas/Operator'
+        unread:
+          description: Unread flag/counter; exact type not asserted from the live sample.
+          oneOf:
+          - type: boolean
+          - type: integer
+      additionalProperties: true
+    EventsEnvelope:
+      type: object
+      required:
+      - events
+      properties:
+        events:
+          type: array
+          items:
+            $ref: '#/components/schemas/WpsEvent'
+          description: Observed newest-first in the live offset=0&count=3 responses.
+        result:
+          type: string
+      additionalProperties: true
+    EventStatus:
+      type: object
+      description: 'GET /api/v3/events/status_info live top-level fields (2026-12-21): groups, last_event_operatorid, last_eventid,
+        shared. The inner shapes of groups and shared were not asserted.'
+      properties:
+        groups:
+          description: Per-group event status collection; concrete inner shape not asserted by this schema.
+        last_event_operatorid:
+          type: integer
+          format: int64
+        last_eventid:
+          type: integer
+          format: int64
+        shared:
+          description: Shared-event status; exact type not asserted from the live sample.
+      additionalProperties: true
+    PushConnector:
+      type: object
+      description: One cloudpush connector returned by live GET https://login.psvr.wps.cn/api/v1/connectors (2026-12-21).
+        Addr is an ephemeral push endpoint; do not log it with query tokens if any.
+      properties:
+        Weight:
+          type: integer
+          description: Connector weight; integer inferred from live JSON.
+        Addr:
+          type: string
+          description: Connector address (host:port form observed); exact transport framing not tested.
+        Protocol:
+          type: string
+          example: udp
+          description: Observed value 'udp'; other protocol values not observed exhaustively.
+      additionalProperties: true
+    PushConnectorsResponse:
+      type: object
+      description: 'Live 2026-12-21 response from GET https://login.psvr.wps.cn/api/v1/connectors with client-type/client-chan/client-ver
+        headers and session Cookie: top-level Connectors, Token, Timeout, is_mark_chan. Token is a 32-hex ephemeral value
+        and is redacted in documentation.'
+      properties:
+        Connectors:
+          type: array
+          items:
+            $ref: '#/components/schemas/PushConnector'
+          description: Connector list; observed entries included Weight, Addr and Protocol:'udp'.
+        Token:
+          type: string
+          description: Ephemeral 32-hex token; redacted from all reports and examples.
+        Timeout:
+          type: integer
+          example: 150
+        is_mark_chan:
+          type: integer
+          example: 0
+          description: Observed value 0; boolean/int semantics not further verified.
+      additionalProperties: true
+    PushLoginParams:
+      type: object
+      description: 'Live 2026-12-21 response from login.wpscdn.cn/params/login_params_tcp.json and login_params_udp.json:
+        {"login_retry_rate":100}.'
+      properties:
+        login_retry_rate:
+          type: integer
+          example: 100
+      additionalProperties: true
     ServiceSpaceEnvelope:
       type: object
       properties:
@@ -9499,3 +9867,87 @@ x-wps-research:
     grant_token:
       signing_required: false
       observed: Cookie + JSON application/json succeeded live; native builder attaches no WPS-2 header.
+  native-push:
+    status: connector and config HTTP endpoints live-verified 2026-12-21; persistent TCP/UDP channel handshake, packet capture
+      and channel decryption were NOT performed
+    module:
+      path: addons\cloudpushsdk\cloudpushsdk.dll
+      size_bytes: 458112
+      sha256: c4dfcf3a193626370d51bebde21eb73a619cfa2af698a059e137fdf1c27f4ceb
+    transport: Persistent encrypted TCP/UDP channel built on QAbstractSocket. KCloudNotifyManagerPrivate::_initPushConnection
+      manages KConnection; connectToServer/onReadyRead/reconnect and heartbeat handling show a long-lived connection rather
+      than one-shot HTTP polling. KAuth/KCloudChannelEncrypt are the channel encryption/auth symbols; exact wire format and
+      crypto algorithm are not recovered.
+    symbols:
+    - KCloudNotifyManagerPrivate::_initPushConnection
+    - KConnection::connectToServer
+    - KConnection::onReadyRead
+    - KConnection::reconnect
+    - heartbeat
+    - KAuth
+    - KCloudChannelEncrypt
+    - KCloudPushBizSdkInstance::registerPush
+    - CloudNotifyManagerInstance
+    - KDirectPushMsgAgent
+    - KCloudFileoplogAgent
+    - KCloudDocAgent
+    - KSyncEngineNotifySyncTask
+    - cloudNotify
+    - slot_folderHasChange
+    connector_endpoints:
+    - https://login.psvr.wps.cn/api/v1/connectors
+    - https://logintcp.wps.cn/api/v1/connectors
+    - https://logintcpnv.wps.cn/api/v1/connectors
+    push_host: push.psvr.wps.cn
+    config_urls:
+    - https://login.wpscdn.cn/params/login_params_tcp.json
+    - https://login.wpscdn.cn/params/login_params_udp.json
+    - https://login.wpscdn.cn/params/public_keys.json
+    auth_material_names:
+    - Cookie
+    - wps_sid_auth=%1;wps_sids_auth=%2
+    - auth-key
+    - client-type
+    - client-ver
+    - Auth
+    - sid
+    - authToken
+    qingbangong_integration:
+    - qingbangong.dll dynamically resolves CloudNotifyManagerInstance and calls KCloudPushBizSdkInstance::registerPush.
+    - Push agents KDirectPushMsgAgent, KCloudFileoplogAgent and KCloudDocAgent bridge push messages into cloud-doc/file-oplog
+      handling.
+    ksyncengine_integration:
+    - KSyncEngineNotifySyncTask
+    - cloudNotify task type
+    - slot_folderHasChange
+    pull_and_fallback:
+      pull_apis_also_called_by_native:
+      - /api/v3/events
+      - /api/v3/events/status_info
+      - /api/v3/groups/{group_id}/events
+      offline_fallback: /api/v1/pull
+      literal: pullInterval
+      note: Native sync therefore uses a real server push channel plus pull APIs and an offline fallback; it is not polling-only.
+    local_ipc_distinction: KQingNotifyServices (77 methods) and the QingBanGong_LocalPush named pipe are local IPC only and
+      are not the cloudpushsdk network transport.
+    live_probe_2026_12_21:
+      login_psvr_connectors:
+        status: 200
+        url: https://login.psvr.wps.cn/api/v1/connectors
+        method: GET
+        request_headers:
+          client-type: wps-pc
+          client-chan: wps-pc
+          client-ver: 12.1.0.20784
+          Cookie: <session cookie, redacted>
+        response_shape:
+          Connectors:
+          - Weight: integer
+            Addr: string
+            Protocol: udp
+          Token: 32-hex ephemeral token; redacted
+          Timeout: 150
+          is_mark_chan: 0
+        notes: Any non-empty client-type/client-chan values were accepted per probe; observed values shown. Token is ephemeral
+          and must not be logged.
+      login_pa

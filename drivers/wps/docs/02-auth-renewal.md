@@ -120,6 +120,13 @@ body: { grant_type: "refresh_token" }
 
 它体现 WPS365/青丘的 OAuth 及应用会话交换能力。对只配置浏览器 `Cookie` 的 OpenList 驱动，不需要第三方 app 的 `access_token/refresh_token` 交换；普通 Cookie 会话的定时续期由 `kaccountsdk` 的 `grant_token` 路径直接覆盖。具体调用者区分见[证据与方法](04-evidence-and-method.md)对静态边界的说明。
 
+### 4.1 原生登录入口、Cookie 路径与 `cookieCheck`
+
+- **原生登录 URL（静态 + 匿名可达性）**：`kqingaccountsdk.dll` 中的登录 URL 字面量为 `https://account.wps.cn/v1/accountlogin?hidetitle=true`。2026-12-21 对官方登录 URL 做匿名只读 GET，返回 HTTP 200；这证明 WebView2 官方登录页可达，**不代表完成了登录**，也不证明任何账号会话有效。
+- **Cookie 路径分层（与 live 续期响应一致）**：根 Cookie（`wps_sid`、`kso_sid`、`cv`、`exp`、`nexp` 等）是根路径；`itk` 限定在 `/passport`；`rtk_p` 与 `rtk` 限定在 `/passport/secure`，且为 `HttpOnly`。驱动合并 `Set-Cookie` 时必须保留 `Path`/`Domain` 属性，不能把路径限定 Cookie 扁平化成根 Cookie。§5.1 已实测：仅保留根 Cookie 时续期退化为只更新 TTL；保留路径限定令牌后才会发生多 Cookie 轮换。
+- **续期主机（实测）**：完整原生 `.wps.cn` 会话只向 `account.wps.cn` 续期成功；`account.kdocs.cn` 仍可用于 `islogin` 检查。实测续期响应中的 `Set-Cookie` 也证明 `itk`/`rtk_p` 的 Path 作用域。
+- **`cookieCheck` 非原生必需字段**：`cookieCheck` 可作为可选的网页/校验参数，但不是 `kaccountsdk.dll`/`kqingaccountsdk.dll` 中的原文字面量，也不是实测原生登录或续期所需；OpenAPI/驱动不应把它当作原生契约的必填项。
+
 ## 5. 真实服务端协议实测
 
 ### 5.1 成功续期：两种真实会话形态
@@ -284,3 +291,4 @@ HTTP/1.1 200 OK
 - 当前实测 `X-Pop-Token` 不是该 grant 请求必需；若服务端未来改变策略，应重新抓包/验证原生构建器，不应把它与 `/switch_user` 的升级路径混淆。
 - 原生 `data.hints=="upgraded"` 的账户升级/切换流程未在 OpenList 实现；当前在线实验返回普通 `data:{}`，对 Cookie 驱动的续期无影响。
 - 未验证最长可持续多少天：新原生会话已观察到连续两轮真实 SID 轮换，但没有等待36小时的真实定时抓包；调度公式来自原生静态控制流和服务端 TTL 值，单元测试验证短周期循环。若未来服务端改变轮换字段名或要求 `data.jwk`/PoP 证明，需重新验证；当前连续续期不需驱动解析 `jwk`。
+- 原生登录 URL 的匿名 HTTP 200 只证明 WebView2 登录页可达；未自动提交账号密码/验证码，也未用无头请求完整复现登录后 Set-Cookie 的路径属性（路径属性来自 live 续期响应与静态字面量交叉验证）。

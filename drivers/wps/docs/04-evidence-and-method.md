@@ -23,6 +23,7 @@
 | `addons\kpromebrowser\kpromebrowser.dll` | 3,747,712 | `33ccb7b54dda15428aabd698c02127fba28b45bfd401a6d6d679a475af80f21e` |
 | `addons\kwpscloudmodule\kwpscloudmodule.dll` | 2,615,168 | `06c5f33f3e4c0bde582f6fb0cbd9433e61b99823d69c93bb2ed33a8ddacf1c8d` |
 | `wpscloudsvrimp.dll` | 655,744 | `68e90f2a24ffda9fb0c76769c07983f0d5e8853cde211fb5c8b35a0851a4d712` |
+| `addons\cloudpushsdk\cloudpushsdk.dll` | 458,112 | `c4dfcf3a193626370d51bebde21eb73a619cfa2af698a059e137fdf1c27f4ceb` |
 
 PE 为 Windows PE32 x86，IDA/Ghidra 镜像基址 `0x10000000`（若换基址需重定位）。调试符号路径中出现 `rc_bugfix_master_v12_2503`；未带完整 PDB，函数名部分来自导出、RTTI、日志格式字符串或调用启发式，文档已标注。
 
@@ -33,13 +34,14 @@ PE 为 Windows PE32 x86，IDA/Ghidra 镜像基址 `0x10000000`（若换基址需
    - 只读：`islogin`、团队/私人列表、文件列表、下载票据及对象存储范围读取、`grant_token` 各类正反例。
    - 可回滚写实验：在 MoeTeam 中创建临时目录/文件，上传 37 字节文本，下载比对内容，改名、复制、移动到另一临时目录、删除；最后 Team 根恢复原三项。使用一次性的 Go 集成测试调用真实驱动方法，测试结束删除临时代码。
    - SQLite 内存库验证 `op.MustSaveDriverStorage` 写回续期 Cookie。
+   - 2026-12-21 追加只读事件形状探测：`GET drive.wps.cn/api/v3/events/status_info`、`/api/v3/groups/2438391622/events?offset=0&count=3`、`/api/v3/events?offset=0&count=3`；均为 200，字段见 06/OpenAPI。未连接或探测 `cloudpushsdk` 持久推送通道。
 2. **Web 前端静态/渲染输出**
    - `GET https://www.kdocs.cn/latest`（最终到365）保存响应，解析 `window.__API_CACHED__`、`window.__INITIAL_STATE__`、HTML script 列表，再下载初始 JS 分块到临时目录分析。仅用于确认同一端点及团队分类，不是凭据来源。
 3. **原生 PE 静态分析**
    - Python `pefile` 读取节/导出/导入/RVA，字符串提取覆盖 ASCII/UTF-16LE；
-   - Capstone 5.0.7 x86 反汇编（含 skipdata 扫描 xref）；cx 仅用于确认控制流/常量，不把反汇编近似当原始源码；
+   - Capstone 5.0.7 x86 反汇编（含 skipdata 扫描 xref）；**对未绑定 REA 原生 provider 的模块，允许直接以 PE 文件偏移/ImageBase 映射的 VA 做精确反汇编并作为可复核证据**，须记录文件偏移或 VA、模块 SHA-256、工具版本，且不把反汇编近似当原始源码。`cloudpushsdk.dll` 的推送符号/端点即采用此路径；直接文件偏移与镜像 VA 不可混写。
    - IDA Pro 8.3 本地便携版：`idat64.exe -A -S<script>` 对 kaccountsdk/kqingaccountsdk 副本做部分 Hex-Rays，子任务 oauth-refresh 得到 `KQingController::onLoginHasWps_sid`、`LoginWithExtParams`、OAuth token/refresh 等较完整伪代码；对 kaccountsdk 全量自动分析很慢，因此 rest timer/response 结论由精确指令证据支撑；
-   - REA 目标无关的 PE/string/inventory 工具用于模块盘点；此机 REA 原生 provider 当时未绑定，直接使用 IDA/Capstone 补足。没有使用 Frida 注入或内存改包。
+   - REA 目标无关的 PE/string/inventory 工具用于模块盘点；此机 REA 原生 provider 当时未绑定，直接使用 IDA/Capstone 补足。对 `cloudpushsdk.dll` 使用 Capstone 直接 PE 偏移反汇编；推送连接、encryption 与 connector 端点均按静态证据记录，未将其冒充 live 验证。没有使用 Frida 注入或内存改包。
 4. **运行中系统只读观察**
    - PowerShell `.NET Process.Modules`/`Win32_Process`、Get-Process 观察父子进程与加载模块；
    - 读取注册表值名/非敏感开关与文件元数据；本机临时副本分析，敏感值只比较长度/哈希/存在性；
@@ -65,12 +67,16 @@ PE 为 Windows PE32 x86，IDA/Ghidra 镜像基址 `0x10000000`（若换基址需
 | OAuth refresh 是分支 | kqing IDA：`LoginWithExtParams` flags→isGetToken；`onLoginHasWps_sid`→obtainAccessToken；`sub_10059F30/sub_10034960` refresh；普通会话直接vtbl+120 |
 | WPS-2 | ksolite `0x102f4550` core signer；MD5/SHA1调用点与公式；kaccountsdk `0x1004c830` 等效 |
 | softbus | ksoftbus `0x430c0–0x4342c` header builder、HMAC调用、格式字面量；ksoftbus/ksoftbuscore routes/stream字段 |
+| 原生云端推送 | `cloudpushsdk.dll`（SHA-256 `c4dfcf3a…4ceb`）Capstone 直接 PE 偏移：`KCloudNotifyManagerPrivate::_initPushConnection`、`KConnection::connectToServer/onReadyRead/reconnect`、heartbeat、`KAuth`/`KCloudChannelEncrypt`；端点 `login.psvr.wps.cn`/`logintcp.wps.cn`/`logintcpnv.wps.cn /api/v1/connectors`、`push.psvr.wps.cn`、`login.wpscdn.cn/params/*.json`；`qingbangong` 动态加载 `CloudNotifyManagerInstance`、`KCloudPushBizSdkInstance::registerPush` 与三个 push agents；`ksyncengine` 的 `KSyncEngineNotifySyncTask`/`cloudNotify`/`slot_folderHasChange`。**未 live 连接/抓包**。 |
+| 原生登录 URL/Cookie 路径 | `kqingaccountsdk.dll` raw `0x24b280`：`account.wps.cn/v1/accountlogin?hidetitle=true`；匿名 GET 200（2026-12-21）；live 续期响应的 `itk` Path `/passport`、`rtk_p`/`rtk` Path `/passport/secure`；`cookieCheck` 非原生字面量（详见 02 §4.1） |
+| 冲突/版本（静态，推断分开） | 错误索引 2=`fileVerConflict`、23=`fileNameConflict`；`KQingAsynUploaderBase::_checkFileVersionConflict` 比较云端 `fver` 与本地；`checkConflictBeforeCommit2Server` 是 yunkit RPC（非已证 HTTP）；`.CONFLICTBK`/`.QINGBACKUP`、`versionConflict2020` 默认 true；未发现普通 create_update/commit 的 `fver` 或 `baseversion`/`base_version`/`baseVersion` 明文串。无 live 冲突触发。 |
+| 事件拉取响应（live 2026-12-21） | `GET drive.wps.cn/api/v3/events/status_info` 200：顶层 `groups,last_event_operatorid,last_eventid,shared`；group/global `events?offset=0&count=3` 200：顶层 `events` 新→旧，事件含 `id,groupid,group_name,fileid,commentid,type,data_version,data{fname,fver,fsize,ext,parentid,parent_name},hidden,ctime,mtime,operator{id,name,avatar,corpid},unread`；实测类型仅 `file_create/file_delete/file_update`。 |
 
 ## 4. OpenAPI 规范说明
 
 - 文件：[openapi/wps-native-openapi.yaml](openapi/wps-native-openapi.yaml)，由 [openapi/build_spec.py](openapi/build_spec.py) 生成，OpenAPI `3.0.3`，可用 Swagger UI/Redoc/Postman 导入，`openapi-spec-validator 0.9.0` 校验通过。
-- 覆盖 246 个路径、262 个操作、37 个 schema（以最终生成命令输出为准）；每个操作带 `operationId,tags,summary,responses` 以及 `x-confidence,x-evidence,x-runtime-validation`；部分操作有补充 `description`。顶层 `security` 声明默认 Cookie 方案，具体操作未逐个重写操作级 security；公共登录候选在语义上不要求已有会话。
-- **verified-live** 33项为本次实际对服务成功调用的核心（含新会话只读演练的搜索、元数据、路径、事件、回收站、收藏、用户/空间等）；**driver-code** 2项为既有驱动源码；**native-static** 217项为原生二进制静态候选；**web-static** 6项仅来自 kdocs 前端脚本；**inferred-path** 1项为路径形式推断；**hypothesis** 3项为未证实字面量/仅探测得到的粗候选。静态候选的 HTTP 动词、请求体/响应体可能为推断；不应当作官方保证或全部真实可用。演练中返回403/404/405的候选保留原置信度，只在 `x-runtime-validation` 标明负结果，详见06。
+- 覆盖 **251 个路径、267 个操作、42 个 schema**（以最终生成命令输出为准）；每个操作带 `operationId,tags,summary,responses` 以及 `x-confidence,x-evidence,x-runtime-validation`；部分操作有补充 `description`。顶层 `security` 声明默认 Cookie 方案，具体操作未逐个重写操作级 security；公共登录候选在语义上不要求已有会话。
+- **verified-live 34 项**：其中含 2026-12-21 匿名验证的官方登录页（`loginAccountPasswordPage`）以及本轮 live 事件形状探测（`eventsGroup`/`eventsGlobal`/`eventsStatus`，均标明日期 2026-12-21）；**native-static 221 项**（含新增 cloudpushsdk connectors/配置候选与 `/api/v1/pull`，均未 live 验证）；**web-static 6 项**；**driver-code 2 项**；**inferred-path 1 项**；**hypothesis 3 项**。新增 schema：`WpsEvent`、`EventData`、`Operator`、`EventStatus`、`EventsEnvelope`；扩展 `x-wps-research.native-push`、`native-login`、`conflict-version` 明确区分静态证实、推断与未验证边界。静态候选的 HTTP 动词、请求体/响应体可能为推断；不应当作官方保证或全部真实可用。演练中返回403/404/405的候选保留原置信度，只在 `x-runtime-validation` 标明负结果，详见06。
 - 敏感/动态值如 Cookie、签名 URL、appkey 不硬编码在示例中；`securitySchemes` 只声明 Cookie 名。
 - 本地 Thrift/Qt IPC/JS bridge 不是 HTTP，无法诚实建模成普通 OpenAPI path；放在 `x-wps-research.native-ipc` 扩展与 markdown 文档/附录中，避免伪造可调用 HTTP 端点。
 
@@ -117,9 +123,16 @@ go test ./drivers/wps -count=1 -timeout 90s
 - KQingIpcSvr 170 注册项、qingipc250 tokens、Thrift pargs322/246 named 已目录化；但同名方法的 typed arg字段ID、重载、实际转发路径和跨版本兼容未全解。
 - Thrift framing/TAsync/TCompact握手未完成；`kwpsserver` sign/ks_local_token算法未恢复；`0.0.0.0:58949` 归属/协议未验证。
 - 完整原生上传分块参数取值、fcsync补丁算法、uploadPing/deleteBlockUpdate请求体、重试数值间隔、冲突解决策略未动态验证；驱动目前只实现普通票据PUT/POST/commit。
+- **版本/同名冲突未动态触发**：`fileVerConflict`(索引2)、`fileNameConflict`(索引23)、`_checkFileVersionConflict` 比较 `fver`、`checkConflictBeforeCommit2Server` RPC、`.CONFLICTBK`/`.QINGBACKUP` 与 `versionConflict2020` 均来自静态/派生证据；未制造冲突，也未验证 `checkConflictBeforeCommit2Server` 是否映射到 HTTP。未发现普通 create_update/commit 的 `fver` 或 `baseversion`/`base_version`/`baseVersion` 明文参数（负向静态搜索），不能据此断言服务端不存在未文档化版本条件。文件锁 IPC 的用途（在线文档协作 vs 通用同步互斥）是推断。
 - 同步任务优先级/线程数/重试定时数值未全反编译；CF API行为仅静态。
 - `softbus` HMAC canonical字符串、加密/stream状态码仅部分；HTTPDNS Authorization算法未恢复。
 - 错误数字索引为静态派生；某些字段拼写（`destory`,`bSycing`,`Rerty`,`Get`等）保持二进制原样。
+
+### 6.3 推送、事件拉取与登录入口
+
+- **cloudpushsdk 未做 live 验证**：仅静态确认 `cloudpushsdk.dll` 的持久加密 TCP/UDP 连接实现、connectors/配置端点、Cookie/`wps_sid_auth` 等鉴权名称及 `qingbangong`/`ksyncengine` 接线。未执行 connectors 请求、TLS 握手、心跳抓包或 `KCloudChannelEncrypt` 解密；OpenAPI 中相关操作保持 **native-static**，HTTP 动词为占位推断。`push.psvr.wps.cn` 未恢复路径。
+- **事件拉取已 live 验证形状**：2026-12-21 只读探测 `status_info`、组事件与全局事件（`offset=0&count=3`）均 200；`events` 新→旧，字段见 §3/06。实测 `type` 仅 3 种，非穷举。`/api/v3/files/{file_id}/events` 未在本轮实测；`/api/v1/pull` 与 `pullInterval` 仍是 native-static 回退候选。
+- **登录 URL 仅匿名可达**：官方登录页匿名 GET 200 不代表登录成功/会话有效；`cookieCheck` 非原生必需字段，`itk`/`rtk_p` 路径作用域由静态字面量与 live 续期 Set-Cookie 交叉支持。
 
 ## 7. 脱敏与临时环境
 

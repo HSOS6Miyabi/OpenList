@@ -1,6 +1,8 @@
 # 附录：本机 IPC / RPC 方法名清单
 
 > 本文件由静态逆向产物整理，方法名大小写与拼写保持二进制/符号表原样。名称存在代表服务端注册表、Thrift 生成符号或代理命令表包含该项，**不代表每个方法已调用成功或语义已全部确认**。协议与流程见 [03-file-ops-and-sync.md](03-file-ops-and-sync.md)。
+>
+> **边界说明**：本附录的 `KQingNotifyServices`（77 个 Thrift 服务端→客户端通知方法）与 `\\.\pipe\QingBanGong_LocalPush` 都是**本机 IPC 通知**，不等于 `cloudpushsdk.dll` 的云端持久推送通道（后者为加密 TCP/UDP 长连接，见 03 §6.6）。原生 `/api/v3/events*` 拉取与 `/api/v1/pull` 离线回退也不在本 IPC 清单内。
 
 ## A. qingbangong `KQingIpcSvr` 注册表（170 项）
 
@@ -438,7 +440,7 @@ wpsBoxAsynDiscussion
 
 ## C. Apache Thrift `KQingServices` 方法（246 个去重方法名）
 
-来源：`qingipc.dll` / `qingbangong.dll` 中 `<method> failed: unknown result` 等 Thrift 生成代码符号。共 322 个 `KQingServices_<method>_pargs` 记录，其中 246 个方法名有上述可直接辨识的唯一结果符号；其余 76 个 pargs 名称缺少该字面量或为附加 helper，完整 pargs 名集另存于分析产物。`KQingNotifyServices`（77）、`KQingServices2`（23）、`KQingClientReverseServices`（10）未逐项列出。
+来源：`qingipc.dll` / `qingbangong.dll` 中 `<method> failed: unknown result` 等 Thrift 生成代码符号。共 322 个 `KQingServices_<method>_pargs` 记录，其中 246 个方法名有上述可直接辨识的唯一结果符号；其余 76 个 pargs 名称缺少该字面量或为附加 helper，完整 pargs 名集另存于分析产物。`KQingNotifyServices`（77）、`KQingServices2`（23）、`KQingClientReverseServices`（10）未逐项列出。注意 `KQingNotifyServices` 仅是本机 IPC 通知服务，不是 `cloudpushsdk` 云端推送；后者未纳入本清单，端点/符号见 03 §6.6 与 OpenAPI `x-wps-research.native-push`。
 
 ```text
 addGroupMembers

@@ -4,7 +4,7 @@
 
 **静态与动态证据均指向“原生桌面客户端为主、嵌入式网页为展示层”的混合架构**，不是仅靠独立浏览器访问的网站。更准确地说：
 
-- 进程外壳、账户会话、云文档/团队文档模型、权限、同步与本地 IPC 由原生 x86 Qt/金山模块实现；
+- 进程外壳、账户会话、云文档/团队文档模型、权限、同步、云端推送（`cloudpushsdk.dll` 持久加密 TCP/UDP 连接）与本地 IPC 由原生 x86 Qt/金山模块实现；
 - WPS 首页、WPS365/kdocs 的网页内容、在线编辑器由内嵌 Chromium CEF 渲染；
 - 原生账户模块把认证 Cookie 注入 CEF；网页 JavaScript 只能通过桥接接口感知登录状态，并在部分场景使用相同续期端点兜底。
 
@@ -20,6 +20,7 @@
 | 账户库 | `kaccountsdk.dll`，2,404,736 字节，SHA-256 `2b5659addf6302afe4da17f36858ff02c671b007b4a4eafbc26f3f02fd01bf30` |
 | WPS365/青丘账户库 | `kqingaccountsdk.dll`，3,727,744 字节，SHA-256 `555aa46bc4ecf23312b532bee698d789b09a0f9be633c2b27aa76ae708886d1f` |
 | 云同步/团队服务 | `addons\qing\qingbangong.dll`，30,448,000 字节，SHA-256 前缀 `ea6c610f…343c` |
+| 云端推送 | `addons\cloudpushsdk\cloudpushsdk.dll`，458,112 字节，SHA-256 `c4dfcf3a193626370d51bebde21eb73a619cfa2af698a059e137fdf1c27f4ceb` |
 
 ## 运行时拓扑（动态观察）
 
@@ -45,7 +46,7 @@ wps.exe (PID 31948，原生主进程)
          └─ 仅加载 libcef/jscefservice/ksojscore 等网页运行时，不直接加载账户/云模块
 ```
 
-`cfgs\host_handler_config.ini` 声明的 `wpscloudsvr` 模块包括 `kcef, kmodule, knewshare, krpt, perfmon, qing, konlinefileconfig, wpsbox, ksolog, cloudpushsdk, krecentfile, messagepush`。这与模块表和运行进程相互印证：**云服务与账户逻辑位于原生宿主，渲染进程是隔离的网页环境。**
+`cfgs\host_handler_config.ini` 声明的 `wpscloudsvr` 模块包括 `kcef, kmodule, knewshare, krpt, perfmon, qing, konlinefileconfig, wpsbox, ksolog, cloudpushsdk, krecentfile, messagepush`。这与模块表和运行进程相互印证：**云服务与账户逻辑位于原生宿主，渲染进程是隔离的网页环境。** 其中 `cloudpushsdk` 提供真实的云端持久推送；`QingBanGong_LocalPush` 与 `KQingNotifyServices` 只是本机 IPC 通知，不是同一条通道。
 
 ## 认证与 Cookie 注入层
 
@@ -86,6 +87,17 @@ wps.exe (PID 31948，原生主进程)
 - `HKCU\Software\Kingsoft\Wpscloud\userinfo` 观察到 `userid`、`companyid`、`wpsid`、`forceLoginState`、`templogin` 等值名；其账号/企业 ID 与提供 Cookie 的 `islogin` 响应一致。
 - CEF 持久化 Cookie 数据库位于 `%APPDATA%\Kingsoft\wps_international\addons\data\win-i386\cef\1.75\cache\Network\Cookies`；观察到 `.kdocs.cn`、`.365.kdocs.cn` 等持久 Cookie。部分会话字段可能只在内存中，不出现于磁盘数据库。
 
+## 云端推送与变更通知（原生）
+
+**原生客户端存在真正的服务器推送通道，并非只轮询 `/api/v3/events*`。** 以下为 `cloudpushsdk.dll` 与调用方的静态观察；**本轮没有对推送连接做 live 握手、抓包或解密验证**，所以动词、帧格式与连接成功与否仍属未动态验证范围。
+
+- `addons\cloudpushsdk\cloudpushsdk.dll`（458,112 字节，SHA-256 `c4dfcf3a…4ceb`）包含 `KCloudNotifyManagerPrivate::_initPushConnection`、`KConnection::connectToServer`、`KConnection::onReadyRead`、`KConnection::reconnect`、heartbeat 等符号，以及基于 `QAbstractSocket` 的持久 TCP/UDP 通道和 `KAuth`/`KCloudChannelEncrypt` 加密/认证符号。它是长连接实现，不是一次性 HTTP 请求。
+- 连接器/推送端点字面量：`login.psvr.wps.cn/api/v1/connectors`、`logintcp.wps.cn/api/v1/connectors`、`logintcpnv.wps.cn/api/v1/connectors`、`push.psvr.wps.cn`。配置字面量：`login.wpscdn.cn/params/login_params_tcp.json`、`login_params_udp.json`、`public_keys.json`。
+- 鉴权相关名称：Cookie，以及 `wps_sid_auth=%1;wps_sids_auth=%2`、`auth-key`、`client-type`、`client-ver`、`Auth`、`sid`、`authToken`、`KAuth`、`KCloudChannelEncrypt`；实际令牌值未从二进制中还原。
+- 业务接线：`qingbangong.dll` 动态加载 `CloudNotifyManagerInstance`，并调用 `KCloudPushBizSdkInstance::registerPush`；推送代理包括 `KDirectPushMsgAgent`、`KCloudFileoplogAgent`、`KCloudDocAgent`。`ksyncengine.dll` 中可见 `KSyncEngineNotifySyncTask`、`cloudNotify` 任务类型与 `slot_folderHasChange`，说明推送/通知会进入同步任务调度。
+- 拉取与回退：`/api/v3/events`、`/api/v3/events/status_info`、`/api/v3/groups/{gid}/events` 是原生也调用的 pull 接口；`/api/v1/pull` 是离线回退候选，相关字面量为 `pullInterval`。实测事件响应形状见 [06-live-probe-results.md](06-live-probe-results.md)。
+- 本地通知：`KQingNotifyServices`（Thrift 服务端→客户端通知）与 `\\.\pipe\QingBanGong_LocalPush` 只负责本机进程间广播/通知，不等同 `cloudpushsdk` 的云端推送。
+
 ## 团队文档与普通云文档的归属
 
 ### 原生模型与控制面
@@ -116,10 +128,11 @@ WPS 首页与 kdocs/WPS365 页面在 CEF 中运行。下载的 `www.kdocs.cn/lat
 1. **参考协议而非重放私有进程状态。** 原生客户端持有的加密登录记录、进程内单例、命名管道和跨进程锁适合文档化，但不适合直接嵌入 Go 驱动；共享的 `grant_token`、Cookie 与 REST API 可跨平台使用。
 2. **续期语义参考原生客户端。** 使用 `grant_type=refresh_token`、定时器主动刷新、15 秒级超时、处理会话更新与持久化；对用户只暴露 Cookie 配置，不要求本机安装 WPS。
 3. **团队文档与普通云文档统一走组模型。** 私人空间与企业团队是不同列表 API，但文件读写/同步操作共享同一组 ID 与远端路径。
-4. **原生文件同步客户端接口是补充方向。** 它披露了更完整的云同步状态机与 IPC，但依赖当前桌面会话和本机进程，适合作为协议目录或未来“本机桥接模式”，不替代纯 HTTP 驱动。
+4. **原生文件同步客户端接口是补充方向，且包含真实推送。** 它披露了更完整的云同步状态机、持久加密推送与 IPC，但依赖当前桌面会话和本机进程；Go 驱动目前使用 `/api/v3/events*` 拉取作为变更感知的可用替代，不声称已实现私有推送协议，也不替代纯 HTTP 驱动。
 
 ## 局限
 
 - 未运行时抓包，因此无法给某次实际刷新归因到 `kaccountsdk` 还是 CEF 内账户 JS；两者端点与请求体相同且本机均有触发条件证据。
 - 原生加密记录未解密；未读取或记录真实令牌原文。
 - 团队文档部分页面仍是远程 kdocs 应用，原生侧重模型、权限、同步与导航；不能将全部 UI 都归为 Qt。
+- 未对 `cloudpushsdk` 的连接器、持久 TCP/UDP 通道做 live 连接、TLS/加密帧解密或心跳抓包；推送端点的 HTTP 动词、返回结构和 `KCloudChannelEncrypt` 算法仍需动态验证。`/api/v1/pull` 与 `pullInterval` 也没有 live 样本。

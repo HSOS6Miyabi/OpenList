@@ -80,13 +80,18 @@ SERVERS = {
     "httpdns2": {"url": "http://159.138.83.72", "description": "Backup WPS HTTPDNS endpoint (plain HTTP, signed form POST)."},
     "telemetry_dyn": {"url": "http://dyn.wps.cn", "description": "wpscloudsvrimp dynamic telemetry/config host."},
     "telemetry_ic": {"url": "http://ic.wps.cn", "description": "wpscloudsvrimp info/ads/config host."},
+    "push_login_psvr": {"url": "https://login.psvr.wps.cn", "description": "cloudpushsdk connector host; GET /api/v1/connectors live-verified HTTP200 JSON on 2026-12-21."},
+    "push_logintcp": {"url": "https://logintcp.wps.cn", "description": "cloudpushsdk connector host literal; live GET /api/v1/connectors returned non-JSON missing LoginReq.Protocol on 2026-12-21."},
+    "push_logintcpnv": {"url": "https://logintcpnv.wps.cn", "description": "cloudpushsdk connector host literal; live GET /api/v1/connectors returned non-JSON missing LoginReq.Protocol on 2026-12-21."},
+    "push": {"url": "https://push.psvr.wps.cn", "description": "Push service host literal from cloudpushsdk; no path recovered and no live connection attempted."},
+    "login_cdn": {"url": "https://login.wpscdn.cn", "description": "Host for cloudpushsdk configs; login_params_tcp/udp returned 200 {login_retry_rate:100} and public_keys returned 200 keys (anonymous) on 2026-12-21."},
 }
 
 SPEC = {
     "openapi": "3.0.3",
     "info": {
         "title": "WPS 365 native client protocol (reverse-engineered)",
-        "version": "12.1.0.20784-research.1",
+        "version": "12.1.0.20784-research.2",
         "description": (
             "Evidence-annotated catalogue of WPS account, drive, team-document and synchronization HTTP interfaces. "
             "It is intended for protocol research and OpenList driver development, not as a claim that every route is a supported public API. "
@@ -111,6 +116,7 @@ SPEC = {
         {"name": "Devices & Transfer", "description": "Device registration, local transfer, SoftBus relay and file-transfer tasks."},
         {"name": "Spaces & Account Info", "description": "Storage usage, licenses, company/user information."},
         {"name": "Auxiliary Network & Telemetry", "description": "HTTPDNS, telemetry and other auxiliary native-client services."},
+        {"name": "Native Push", "description": "cloudpushsdk connector/config HTTP endpoints live-verified 2026-12-21; persistent encrypted TCP/UDP push channel itself was not live-tested."},
     ],
     "paths": {},
     "components": {},
@@ -159,6 +165,94 @@ SPEC["x-wps-research"]["signing"] = {
     "WPS-2": {"formula": "Authorization = 'WPS-2:' + AppId + ':' + lowercase_hex(SHA1(AppKey + Content-Md5 + Content-Type + Date)); Content-Md5 = lowercase_hex(MD5(body)), empty for empty body; Date = RFC1123 GMT", "native": ["kaccountsdk.dll 0x1004C830", "ksolite.dll 0x102F4550, wrappers 0x102F38F0/0x102F3A70"], "usage": "Native account/app-signed requests; Cookie-mode drive calls observed from OpenList do not require WPS-2."},
     "softbus": {"format": "Authorization: WPS:<key-id>:<base64(hex(HMAC(message, static-key)))>", "key_ids": ["8fd170c3fbb4cd61", "fdf418ceddae4557"], "status": "Hard-coded native signer material recovered from ksoftbus.dll; canonical message ordering and hash enum2=SHA1 still need runtime confirmation.", "keys_note": "Static app-level identifiers, not user credentials; see 03-file-ops-and-sync.md."},
     "grant_token": {"signing_required": False, "observed": "Cookie + JSON application/json succeeded live; native builder attaches no WPS-2 header."},
+}
+SPEC["x-wps-research"]["native-push"] = {
+    "status": "connector and config HTTP endpoints live-verified 2026-12-21; persistent TCP/UDP channel handshake, packet capture and channel decryption were NOT performed",
+    "module": {
+        "path": "addons\\cloudpushsdk\\cloudpushsdk.dll",
+        "size_bytes": 458112,
+        "sha256": "c4dfcf3a193626370d51bebde21eb73a619cfa2af698a059e137fdf1c27f4ceb",
+    },
+    "transport": "Persistent encrypted TCP/UDP channel built on QAbstractSocket. KCloudNotifyManagerPrivate::_initPushConnection manages KConnection; connectToServer/onReadyRead/reconnect and heartbeat handling show a long-lived connection rather than one-shot HTTP polling. KAuth/KCloudChannelEncrypt are the channel encryption/auth symbols; exact wire format and crypto algorithm are not recovered.",
+    "symbols": [
+        "KCloudNotifyManagerPrivate::_initPushConnection", "KConnection::connectToServer", "KConnection::onReadyRead",
+        "KConnection::reconnect", "heartbeat", "KAuth", "KCloudChannelEncrypt",
+        "KCloudPushBizSdkInstance::registerPush", "CloudNotifyManagerInstance",
+        "KDirectPushMsgAgent", "KCloudFileoplogAgent", "KCloudDocAgent",
+        "KSyncEngineNotifySyncTask", "cloudNotify", "slot_folderHasChange",
+    ],
+    "connector_endpoints": [
+        "https://login.psvr.wps.cn/api/v1/connectors",
+        "https://logintcp.wps.cn/api/v1/connectors",
+        "https://logintcpnv.wps.cn/api/v1/connectors",
+    ],
+    "push_host": "push.psvr.wps.cn",
+    "config_urls": [
+        "https://login.wpscdn.cn/params/login_params_tcp.json",
+        "https://login.wpscdn.cn/params/login_params_udp.json",
+        "https://login.wpscdn.cn/params/public_keys.json",
+    ],
+    "auth_material_names": ["Cookie", "wps_sid_auth=%1;wps_sids_auth=%2", "auth-key", "client-type", "client-ver", "Auth", "sid", "authToken"],
+    "qingbangong_integration": [
+        "qingbangong.dll dynamically resolves CloudNotifyManagerInstance and calls KCloudPushBizSdkInstance::registerPush.",
+        "Push agents KDirectPushMsgAgent, KCloudFileoplogAgent and KCloudDocAgent bridge push messages into cloud-doc/file-oplog handling.",
+    ],
+    "ksyncengine_integration": ["KSyncEngineNotifySyncTask", "cloudNotify task type", "slot_folderHasChange"],
+    "pull_and_fallback": {
+        "pull_apis_also_called_by_native": ["/api/v3/events", "/api/v3/events/status_info", "/api/v3/groups/{group_id}/events"],
+        "offline_fallback": "/api/v1/pull",
+        "literal": "pullInterval",
+        "note": "Native sync therefore uses a real server push channel plus pull APIs and an offline fallback; it is not polling-only.",
+    },
+    "local_ipc_distinction": "KQingNotifyServices (77 methods) and the QingBanGong_LocalPush named pipe are local IPC only and are not the cloudpushsdk network transport.",
+    "live_probe_2026_12_21": {
+        "login_psvr_connectors": {"status": 200, "url": "https://login.psvr.wps.cn/api/v1/connectors", "method": "GET", "request_headers": {"client-type": "wps-pc", "client-chan": "wps-pc", "client-ver": "12.1.0.20784", "Cookie": "<session cookie, redacted>"}, "response_shape": {"Connectors": [{"Weight": "integer", "Addr": "string", "Protocol": "udp"}], "Token": "32-hex ephemeral token; redacted", "Timeout": 150, "is_mark_chan": 0}, "notes": "Any non-empty client-type/client-chan values were accepted per probe; observed values shown. Token is ephemeral and must not be logged."},
+        "login_params_tcp": {"status": 200, "url": "https://login.wpscdn.cn/params/login_params_tcp.json", "body": {"login_retry_rate": 100}},
+        "login_params_udp": {"status": 200, "url": "https://login.wpscdn.cn/params/login_params_udp.json", "body": {"login_retry_rate": 100}},
+        "public_keys": {"status": 200, "url": "https://login.wpscdn.cn/params/public_keys.json", "notes": "Anonymous GET returned 200 with keys; key names/values not reproduced."},
+        "negative_connector_hosts": {"logintcp.wps.cn/api/v1/connectors": "GET returned non-JSON missing LoginReq.Protocol", "logintcpnv.wps.cn/api/v1/connectors": "GET returned non-JSON missing LoginReq.Protocol"},
+        "persistent_channel": "Not live-tested: no socket handshake, heartbeat capture or KCloudChannelEncrypt decryption.",
+    },
+    "open_questions": [
+        "login.psvr connector GET response shape is live-verified; what logintcp/logintcpnv require (POST/LoginReq.Protocol body or TCP-only usage) and their relationship to the three connector literals remain unresolved.",
+        "No path was recovered for push.psvr.wps.cn.",
+        "Encrypted channel framing, KAuth/KCloudChannelEncrypt algorithms, heartbeat interval and reconnect/backoff values were not recovered.",
+        "Whether login.psvr/logintcp/logintcpnv are fallback hosts, protocol variants or environment-selected hosts is unverified; only login.psvr returned the documented JSON connector list.",
+    ],
+}
+SPEC["x-wps-research"]["native-login"] = {
+    "login_url": "https://account.wps.cn/v1/accountlogin?hidetitle=true",
+    "login_url_source": "kqingaccountsdk.dll literal (native-static).",
+    "webview2_anonymous_probe": "Anonymous read-only GET of the official login URL returned HTTP200 on 2026-12-21; this proves the WebView2 login page is reachable, not that a login was completed.",
+    "refresh_host_live": "account.wps.cn was the only host that refreshed a complete native .wps.cn session; account.kdocs.cn remains usable for islogin.",
+    "cookie_paths": {
+        "root": ["wps_sid", "kso_sid", "csrf", "cv", "exp", "nexp", "_ku"],
+        "/passport": ["itk"],
+        "/passport/secure": ["rtk", "rtk_p"],
+    },
+    "cookieCheck": "Optional web/validation parameter; not a native kaccountsdk/kqingaccountsdk literal and not required by the observed native login/refresh contract.",
+}
+SPEC["x-wps-research"]["conflict-version"] = {
+    "status": "native-static/derived; conflict handling was not dynamically exercised. Keep static facts separate from inferences.",
+    "error-code-index": {"2": "fileVerConflict", "23": "fileNameConflict", "index_basis": "Zero-based lookup over qingbangong.dll upload error-name string list; mapping is derived statically."},
+    "static-observations": [
+        "KQingAsynUploaderBase::_checkFileVersionConflict exists and compares cloud fver with the local version.",
+        "checkConflictBeforeCommit2Server is a yunkitapi clouddoc.* RPC name; it is not verified as an HTTP route or payload.",
+        "Binary strings include .CONFLICTBK, .QINGBACKUP, conflict UI/RPC strings, and versionConflict2020 (default true).",
+        "No plain baseversion/base_version/baseVersion literal was found in the inspected binaries.",
+        "fver was not found in the ordinary create_update/commit payload field lists; those payload lists already contain other fields such as fname/parentid/groupid.",
+        "File-lock IPC names getFileLock/addFileLock/updateFileLock/removeFileLock/getFileShalConflictAndFileLock are present in qingbangong.",
+    ],
+    "inferences": [
+        "Ordinary create_update/commit likely do not carry a plain base-version optimistic-lock parameter; a version conflict may be detected by a separate pre-commit RPC/feature.",
+        "The file-lock IPC surface is more likely for online-document collaboration than a generic sync-folder mutex.",
+        "versionConflict2020 defaulting true suggests the feature is enabled by default, but trigger conditions and server semantics are not tested.",
+    ],
+    "not-verified": [
+        "No live upload was forced into fileVerConflict/fileNameConflict and no conflict UI/RPC flow was exercised.",
+        "Whether any HTTP create_update/commit request accepts an undocumented version field remains unknown.",
+        "The .CONFLICTBK and .QINGBACKUP suffixes are observed literals; their creation/rename/cleanup behavior is not dynamically verified.",
+    ],
 }
 
 
@@ -319,6 +413,86 @@ SCHEMAS = {
         "additionalProperties": True,
     },
     "SpacesEnvelope": {"type": "object", "properties": {"result": {"type": "string"}, "id": {"type": "integer", "format": "int64"}, "name": {"type": "string"}, "total": {"type": "integer", "format": "int64"}, "used": {"type": "integer", "format": "int64"}, "used_parts": {"type": "array", "items": {"type": "object", "additionalProperties": True}}}, "additionalProperties": True},
+    "Operator": {
+        "type": "object",
+        "description": "Event operator object observed inside live 2026-12-21 event payloads (id,name,avatar,corpid). Values are tenant data and are not reproduced here.",
+        "properties": {
+            "id": {"type": "integer", "format": "int64"}, "name": {"type": "string"},
+            "avatar": {"type": "string", "description": "Avatar URL; may contain sensitive query parameters."},
+            "corpid": {"type": "integer", "format": "int64"},
+        },
+        "additionalProperties": True,
+    },
+    "EventData": {
+        "type": "object",
+        "description": "Nested event data observed in live group/global events. Field presence may vary by event type; not an exhaustive schema.",
+        "properties": {
+            "fname": {"type": "string"}, "fver": {"type": "integer", "format": "int64"}, "fsize": {"type": "integer", "format": "int64"},
+            "ext": {"type": "string"}, "parentid": {"type": "integer", "format": "int64"}, "parent_name": {"type": "string"},
+        },
+        "additionalProperties": True,
+    },
+    "WpsEvent": {
+        "type": "object",
+        "description": "One event from GET /api/v3/events or /api/v3/groups/{group_id}/events, observed live on 2026-12-21. Observed event.type values are only file_create, file_delete and file_update; this is not an exhaustive enum.",
+        "properties": {
+            "id": {"type": "integer", "format": "int64"}, "groupid": {"type": "integer", "format": "int64"},
+            "group_name": {"type": "string"}, "fileid": {"type": "integer", "format": "int64"},
+            "commentid": {"description": "Comment id; scalar type was not asserted from the live sample.", "oneOf": [{"type": "integer", "format": "int64"}, {"type": "string"}]},
+            "type": {"type": "string", "description": "Event type. Observed values only: file_create, file_delete, file_update; other values may exist.", "example": "file_update"},
+            "data_version": {"description": "Event data version; exact scalar type not asserted from the live sample.", "oneOf": [{"type": "integer", "format": "int64"}, {"type": "string"}]},
+            "data": {"$ref": "#/components/schemas/EventData"},
+            "hidden": {"type": "boolean"},
+            "ctime": {"type": "integer", "format": "int64", "description": "Unix seconds (inferred from field naming; not independently confirmed)."},
+            "mtime": {"type": "integer", "format": "int64", "description": "Unix seconds (inferred from field naming; not independently confirmed)."},
+            "operator": {"$ref": "#/components/schemas/Operator"},
+            "unread": {"description": "Unread flag/counter; exact type not asserted from the live sample.", "oneOf": [{"type": "boolean"}, {"type": "integer"}]},
+        },
+        "additionalProperties": True,
+    },
+    "EventsEnvelope": {
+        "type": "object", "required": ["events"],
+        "properties": {"events": {"type": "array", "items": {"$ref": "#/components/schemas/WpsEvent"}, "description": "Observed newest-first in the live offset=0&count=3 responses."}, "result": {"type": "string"}},
+        "additionalProperties": True,
+    },
+    "EventStatus": {
+        "type": "object",
+        "description": "GET /api/v3/events/status_info live top-level fields (2026-12-21): groups, last_event_operatorid, last_eventid, shared. The inner shapes of groups and shared were not asserted.",
+        "properties": {
+            "groups": {"description": "Per-group event status collection; concrete inner shape not asserted by this schema."},
+            "last_event_operatorid": {"type": "integer", "format": "int64"},
+            "last_eventid": {"type": "integer", "format": "int64"},
+            "shared": {"description": "Shared-event status; exact type not asserted from the live sample."},
+        },
+        "additionalProperties": True,
+    },
+    "PushConnector": {
+        "type": "object",
+        "description": "One cloudpush connector returned by live GET https://login.psvr.wps.cn/api/v1/connectors (2026-12-21). Addr is an ephemeral push endpoint; do not log it with query tokens if any.",
+        "properties": {
+            "Weight": {"type": "integer", "description": "Connector weight; integer inferred from live JSON."},
+            "Addr": {"type": "string", "description": "Connector address (host:port form observed); exact transport framing not tested."},
+            "Protocol": {"type": "string", "example": "udp", "description": "Observed value 'udp'; other protocol values not observed exhaustively."},
+        },
+        "additionalProperties": True,
+    },
+    "PushConnectorsResponse": {
+        "type": "object",
+        "description": "Live 2026-12-21 response from GET https://login.psvr.wps.cn/api/v1/connectors with client-type/client-chan/client-ver headers and session Cookie: top-level Connectors, Token, Timeout, is_mark_chan. Token is a 32-hex ephemeral value and is redacted in documentation.",
+        "properties": {
+            "Connectors": {"type": "array", "items": {"$ref": "#/components/schemas/PushConnector"}, "description": "Connector list; observed entries included Weight, Addr and Protocol:'udp'."},
+            "Token": {"type": "string", "description": "Ephemeral 32-hex token; redacted from all reports and examples."},
+            "Timeout": {"type": "integer", "example": 150},
+            "is_mark_chan": {"type": "integer", "example": 0, "description": "Observed value 0; boolean/int semantics not further verified."},
+        },
+        "additionalProperties": True,
+    },
+    "PushLoginParams": {
+        "type": "object",
+        "description": "Live 2026-12-21 response from login.wpscdn.cn/params/login_params_tcp.json and login_params_udp.json: {\"login_retry_rate\":100}.",
+        "properties": {"login_retry_rate": {"type": "integer", "example": 100}},
+        "additionalProperties": True,
+    },
     "ServiceSpaceEnvelope": {"type": "object", "properties": {"info": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "integer", "format": "int64"}, "space_total": {"type": "integer", "format": "int64"}, "space_used": {"type": "integer", "format": "int64"}}, "additionalProperties": True}}}, "additionalProperties": True},
     "UploadTicketRequest": {"type": "object", "properties": {"group_id": {"type": "string"}, "parent_id": {"type": "string"}, "name": {"type": "string"}, "sha1": {"type": "string"}, "sha256": {"type": "string"}, "size": {"type": "string"}}, "additionalProperties": True},
     "UploadTicket": {
@@ -558,10 +732,8 @@ candidate("/api/v3/groups/secret/lock", "post", "groupsSecretLock", "Files & Fol
 candidate("/api/v3/groups/secret/unlock", "post", "groupsSecretUnlock", "Files & Folders", "Unlock secret space with verification", "qingbangong.dll raw 0x1684898", json_schema=schema_ref("GenericCandidateRequest"))
 candidate("/api/v3/groups/{group_id}/archives/{file_id}/namelist", "get", "archivesNameList", "Files & Folders", "List archive contents", "kdocs web docManager bundle GET /api/v3/groups/{gid}/archives/{id}/namelist.", params=[path_param("group_id", "Group id"), path_param("file_id", "Archive file id")])
 candidate("/api/v3/groups/{group_id}/archives/{file_id}/extract", "put", "archivesExtract", "Files & Folders", "Extract archive into target folder", "kdocs web docManager bundle PUT /api/v3/groups/{gid}/archives/{id}/extract with query fileid,groupid,target_parentid,target_groupid. Native archive listing also has v5 archives strings in frontend.", params=[path_param("group_id", "Group id"), path_param("file_id", "Archive file id"), query("target_parentid", "Destination folder id"), query("target_groupid", "Destination group id")])
-candidate("/api/v3/groups/{group_id}/events", "get", "eventsGroup", "Sync & Roaming", "Poll group changes/events", "qingbangong.dll raw 0x1682fc4", params=[path_param("group_id", "Group id")])
 candidate("/api/v3/files/{file_id}/events", "get", "eventsFile", "Sync & Roaming", "Poll file change events", "qingbangong.dll raw 0x1682ffc", params=[path_param("file_id", "File id")])
-candidate("/api/v3/events", "get", "eventsGlobal", "Sync & Roaming", "Poll account/cloud change events", "qingbangong.dll raw 0x1682fe0")
-candidate("/api/v3/events/status_info", "get", "eventsStatus", "Sync & Roaming", "Get event channel status", "qingbangong.dll raw 0x1683054")
+candidate("/api/v1/pull", "get", "eventsPullOffline", "Sync & Roaming", "Native offline event pull fallback (candidate)", "Native push/event subsystem static literals /api/v1/pull and pullInterval (exact source module not re-isolated in this summary); exact host, verb, and whether pullInterval is a query/body/response field were not live-verified.", params=[query("pullInterval", "Native literal pullInterval; placement and type are unconfirmed candidates.", schema="integer")], servers=["drive", "v365"])
 
 # ---- Upload stack: tickets, rapid upload, block upload, commit and progress ----
 UP = "qingbangong.dll native upload stack strings/RTTI (see 03-file-ops-and-sync.md); method inferred unless stated"
@@ -715,6 +887,48 @@ candidate("/api/v5/developer/fileoplog/checksum", "post", "syncFileOpLogChecksum
 candidate("/api/v5/developer/fileoplog/getversion", "post", "syncFileOpLogGetVersion", "Sync & Roaming", "Resolve/get authoritative version for operation logs", "yunkitapi.dll clouddoc.getVersionFileoplog RVA 0x1E9F8C; body versionList; ksync RPC 0xDBBC4.", json_schema={"type": "object", "properties": {"versionList": {"type": "array", "items": {"type": "object", "additionalProperties": True}}}, "additionalProperties": True})
 candidate("/api/ping", "get", "syncUploadPing", "Auxiliary Network & Telemetry", "Health/upload ping endpoint", "yunkitapi.dll RVA 0x1EB568 adjacent to uploadPing RPC name 0x1EB548; exact relation not proven.", servers=["drive"])
 
+# 2026-12-21: cloudpushsdk candidates and live event-shape probes. The existing GET /v1/accountlogin
+# candidate (loginAccountPasswordPage) is upgraded below after live anonymous page probing.
+add("/api/v1/connectors", "get", "pushConnectors", "Native Push", "Fetch push connector endpoints/credentials",
+    description="Live-verified on login.psvr.wps.cn (2026-12-21): GET with headers client-type: wps-pc, client-chan: wps-pc (any nonempty accepted), client-ver: 12.1.0.20784 and Cookie returns HTTP200 JSON {Connectors:[{Weight,Addr,Protocol:'udp'}], Token:<32-hex ephemeral, redacted>, Timeout:150, is_mark_chan:0}. The same GET on logintcp.wps.cn and logintcpnv.wps.cn returned non-JSON missing LoginReq.Protocol; their required request shape is unresolved. The native push transport is a persistent encrypted TCP/UDP QAbstractSocket channel, not this HTTP request; that channel itself was not live-tested.",
+    servers=["push_login_psvr"], params=[header_param("client-type", "Observed value wps-pc; any non-empty value accepted per probe"), header_param("client-chan", "Observed value wps-pc; any non-empty value accepted per probe"), header_param("client-ver", "Observed value 12.1.0.20784")],
+    response_schema="PushConnectorsResponse",
+    confidence="verified-live",
+    evidence=["cloudpushsdk.dll literal endpoints: login.psvr.wps.cn/api/v1/connectors, logintcp.wps.cn/api/v1/connectors, logintcpnv.wps.cn/api/v1/connectors.", "Live 2026-12-21 GET https://login.psvr.wps.cn/api/v1/connectors with Cookie + client-type/client-chan/client-ver returned HTTP200 JSON (Connectors, Token, Timeout, is_mark_chan; Token redacted).", "Same-day GET on logintcp/logintcpnv returned non-JSON missing LoginReq.Protocol."],
+    runtime="Live 2026-12-21: login.psvr HTTP200 JSON (Token redacted); logintcp/logintcpnv GET non-JSON missing LoginReq.Protocol. Persistent TCP/UDP channel not live-tested.", extensions={"x-http-method-confidence": "GET confirmed live on login.psvr.wps.cn; other hosts unresolved"})
+add("/params/login_params_tcp.json", "get", "pushConfigLoginTcp", "Native Push", "cloudpushsdk TCP login parameter config",
+    description="cloudpushsdk config URL on login.wpscdn.cn. Live GET on 2026-12-21 returned HTTP200 {\"login_retry_rate\":100}.",
+    servers=["login_cdn"], response_schema="PushLoginParams", confidence="verified-live",
+    evidence=["cloudpushsdk.dll literal login.wpscdn.cn/params/login_params_tcp.json.", "Live 2026-12-21 GET returned HTTP200 {login_retry_rate:100}."],
+    runtime="Live 2026-12-21: GET HTTP200 {login_retry_rate:100}.")
+add("/params/login_params_udp.json", "get", "pushConfigLoginUdp", "Native Push", "cloudpushsdk UDP login parameter config",
+    description="cloudpushsdk config URL on login.wpscdn.cn. Live GET on 2026-12-21 returned HTTP200 {\"login_retry_rate\":100}.",
+    servers=["login_cdn"], response_schema="PushLoginParams", confidence="verified-live",
+    evidence=["cloudpushsdk.dll literal login.wpscdn.cn/params/login_params_udp.json.", "Live 2026-12-21 GET returned HTTP200 {login_retry_rate:100}."],
+    runtime="Live 2026-12-21: GET HTTP200 {login_retry_rate:100}.")
+add("/params/public_keys.json", "get", "pushConfigPublicKeys", "Native Push", "cloudpushsdk public keys for channel auth/encryption",
+    description="Config URL literal on login.wpscdn.cn found in cloudpushsdk.dll; likely public-key material for KAuth/KCloudChannelEncrypt but key type/usage is unverified. Anonymous GET on 2026-12-21 returned HTTP200 with keys.",
+    servers=["login_cdn"], response_schema="NativeFreeformResponse", confidence="verified-live",
+    evidence=["cloudpushsdk.dll literal login.wpscdn.cn/params/public_keys.json; KAuth/KCloudChannelEncrypt symbols.", "Anonymous live GET 2026-12-21 returned HTTP200 with keys (not reproduced)."],
+    runtime="Live 2026-12-21: anonymous GET HTTP200 with keys; key format and usage not asserted.")
+add("/api/v3/groups/{group_id}/events", "get", "eventsGroup", "Sync & Roaming", "Pull group changes/events (newest-first)",
+    description="Group event pull API; also called by the native client. Live probe with offset=0&count=3 returned top-level events newest-first. Event.type values observed only file_create, file_delete, file_update; not exhaustive. Cloud push via cloudpushsdk is a separate native channel (not live-tested).",
+    servers=["drive", "v365"], params=[path_param("group_id", "Group id, e.g. 2438391622"), query("offset", "Pagination offset (0 observed)", schema="integer"), query("count", "Page size (3 observed; larger page sizes not asserted)", schema="integer")],
+    response_schema="EventsEnvelope", confidence="verified-live",
+    evidence=["Live read-only GET https://drive.wps.cn/api/v3/groups/2438391622/events?offset=0&count=3 returned HTTP200 on 2026-12-21; top-level events newest-first.", "qingbangong.dll raw 0x1682fc4 /api/v3/groups/%1/events."],
+    runtime="Live read-only GET 2026-12-21: HTTP200, top-level events, newest-first, offset/count supported. Event-type list non-exhaustive.")
+add("/api/v3/events", "get", "eventsGlobal", "Sync & Roaming", "Pull account/cloud change events (newest-first)",
+    description="Global event pull API; also called by the native client. Live probe with offset=0&count=3 returned top-level events newest-first. Event.type values observed only file_create, file_delete, file_update; not exhaustive.",
+    servers=["drive", "v365"], params=[query("offset", "Pagination offset (0 observed)", schema="integer"), query("count", "Page size (3 observed)", schema="integer")],
+    response_schema="EventsEnvelope", confidence="verified-live",
+    evidence=["Live read-only GET https://drive.wps.cn/api/v3/events?offset=0&count=3 returned HTTP200 on 2026-12-21; top-level events newest-first.", "qingbangong.dll raw 0x1682fe0 /api/v3/events."],
+    runtime="Live read-only GET 2026-12-21: HTTP200, top-level events, newest-first, offset/count supported. Event-type list non-exhaustive.")
+add("/api/v3/events/status_info", "get", "eventsStatus", "Sync & Roaming", "Get event channel status",
+    description="Live 2026-12-21 top-level fields: groups, last_event_operatorid, last_eventid, shared. Inner shapes of groups/shared were not asserted. Native-static origin: qingbangong.dll raw 0x1683054.",
+    servers=["drive", "v365"], response_schema="EventStatus", confidence="verified-live",
+    evidence=["Live read-only GET https://drive.wps.cn/api/v3/events/status_info returned HTTP200 on 2026-12-21 with top-level groups,last_event_operatorid,last_eventid,shared.", "qingbangong.dll raw 0x1683054 /api/v3/events/status_info."],
+    runtime="Live read-only GET 2026-12-21: HTTP200; top-level status fields recorded. Inner group/shared shapes not asserted.")
+
 # Fresh-session read-only live probes (live-drive, after password login). These paths/methods returned result=ok on drive.wps.cn and 365.kdocs.cn/3rd/drive unless noted.
 add("/api/v6/files/fullpath", "get", "filesFullPathV6", "Files & Folders", "Resolve full paths for multiple file ids (v6 current web client)",
     servers=["drive", "v365"], params=[query("fileids", "Comma-separated file ids, e.g. 410587359817,396684638777,396485263338")],
@@ -763,14 +977,41 @@ def note_runtime(ids: set[str], runtime_note: str) -> None:
 
 mark_live({
     "authUserInfo", "filesQuickList", "filesGroupPath", "filesMetadata", "recyclesListV5",
-    "recyclesListV3", "favoritesList", "tagsSyncFolderItems", "eventsGroup", "eventsGlobal",
-    "eventsStatus", "searchFilesV3", "searchFilesV5", "filesPath", "companiesSpace",
+    "recyclesListV3", "favoritesList", "tagsSyncFolderItems",
+    "searchFilesV3", "searchFilesV5", "filesPath", "companiesSpace",
 }, "Fresh native password-login session live read-only probe on drive.wps.cn and 365.kdocs.cn/3rd/drive: expected GET returned HTTP200; response top-level keys and sanitized collections recorded in 06-live-probe-results.md.")
+note_runtime({"eventsFile"}, "Not re-probed with the 2026-12-21 event-shape probes; remains native-static. Only status_info, group events and global events were live-verified that day.")
+note_runtime({"eventsPullOffline"}, "Native-static offline fallback candidate; not live-tested. Whether pullInterval is a query, body or response field is unresolved.")
+note_runtime({"eventsPullOffline"}, "Native-static offline fallback candidate; not live-tested. Whether pullInterval is a query, body or response field is unresolved.")
 note_runtime({"filesFullPath"}, "Fresh probes: GET /api/v5/files/fullpath returned403 ApiAccessDenied on both hosts; POST with minimal/serialnum body returned404 result=ok. The current web client uses verified GET /api/v6/files/fullpath; keep this v5 POST only as legacy static candidate.")
 note_runtime({"syncFolderList"}, "Fresh-session GET /drive/v1/user/sync/folder/list returned HTTP404 (empty/fault filter abort) on both hosts; alternate /3rd/drive/... and /v1/user/... prefixes also404. Route literal is native-static but unavailable as tested; may require runtime host/feature/context.")
 note_runtime({"syncLocalEditCheck"}, "Fresh-session GET and POST /drive/v1/user/group/files/{id}/localedit/check returned HTTP404 on v365/drive; alternate prefixes also404. Native path remains static candidate and may require another runtime host/feature.")
 note_runtime({"syncFileOpLogQuery"}, "Fresh-session GET and POST /api/v5/developer/fileoplog/query returned HTTP404 on v365/drive; trailing slash GET returned503. Alternate host also404. May require different host/runtime feature/params. Other fileoplog POST paths were not probed.")
 note_runtime({"authUserLicense"}, "Fresh-session GET /api/mix/user/license on account.kdocs.cn and account.wps.cn returned HTTP404 result=LicenseNotFound; endpoint exists but needs valid license context or different host.")
+
+# 2026-12-21: the existing GET /v1/accountlogin candidate was exercised anonymously as the official
+# WebView2 login page. Upgrade it in place so its native evidence and operationId are preserved.
+mark_live({"loginAccountPasswordPage"}, "Anonymous read-only GET of the official login URL https://account.wps.cn/v1/accountlogin?hidetitle=true returned HTTP200 on 2026-12-21 (WebView2 login page reachable; login completion not exercised).")
+for _path_item in SPEC["paths"].values():
+    _op = _path_item.get("get")
+    if isinstance(_op, dict) and _op.get("operationId") == "loginAccountPasswordPage":
+        _op["summary"] = "Official WebView2 account login page"
+        _op["description"] = (
+            "Native login URL literal found in kqingaccountsdk.dll at raw 0x24b280. Anonymous GET returned HTTP200 on 2026-12-21, "
+            "proving the official WebView2 login page is reachable only. cookieCheck is an optional web/validation parameter, "
+            "not a kaccountsdk/kqingaccountsdk native literal."
+        )
+        _op["responses"]["200"] = {
+            "description": "Official login page (HTML) rendered by WebView2; anonymous HTTP200 observed 2026-12-21.",
+            "content": {"text/html": {"schema": {"type": "string"}}},
+        }
+        _op["x-evidence"] = list(_op.get("x-evidence", [])) + [
+            "Anonymous read-only GET of the official login URL returned HTTP200 on 2026-12-21.",
+            "WebView2 is the native login host; page reachability only, no credential submission.",
+        ]
+        break
+else:
+    raise KeyError("loginAccountPasswordPage operation not found for 2026-12-21 upgrade")
 
 def build() -> None:
     def normalize_schema_examples(value):
