@@ -513,6 +513,24 @@ CloudSync `wps-cloudpush-probe` 已改为请求 `use_encrypt=1` 并解析 `Encry
 `{"protocol":"tcp","endpoint":"124.70.93.189:11111","result":"OK","auth_bytes":262,"encryption_algorithm":1,"encryption_key_hex_len":32,"encryption_iv_hex_len":16}`。
 说明连接器、加密参数获取、未加密 Auth 握手已在独立 Rust 客户端中闭环；剩余是用该 Key/Iv 构造 frame8（解密值为 AES-CBC）并解析业务帧/推送事件。
 
+### 11.9 同一会话配对解密成功（2026-12-22 03:03–03:05）
+
+使用原生校园账号 `2012110003` 登录 WPS（本次由系统可信设备直接通过，未弹出 TOTP 输入），Wireshark 抓到新会话：Token `6937caf4…` Auth OK → 客户端 frame 13236 `msg_type=0x7` 528B → 服务端 frame 13860 `msg_type=0x1c00` 656B。同时扫描当时 `wpscloudsvr.exe` PID15524 内存，发现唯一 `EncryptInfo{Token 6937caf4…, AlgorithmType:1, Key:32hex, Iv:16hex}`，与抓包 Token/会话配对。
+
+成功解密算法/Key 转换（关键）：
+
+- **AES-256-CBC + PKCS7**。
+- `key = ASCII bytes of the 32-char hex Key`（不是 hex 解码后的 16B）；`iv = ASCII bytes of the 16-char hex Iv`（不是 hex 解码后的 8B 或补零）。
+- 对照：hex 解码 key(16B)/ASCII iv 为 AES-128 错解；zero IV 产生偏移但可见片段。
+
+解密结果：
+
+- Frame8 明文 **514B UTF-8 JSON**：`{"body":"<336B binary 的 base64>","header":{"X-report":0},"operation":"register","ver":1}`。内层 336B register body 不是明文 UTF-8，待继续恢复其结构/签名。
+- Frame10 明文 **641B Thrift Compact**：field1 map `{content_type:"json", upmsgtype:"7"}`，field2 为长度604的 binary（base64），解码后 JSON：`{"ver":1,"operation":"ack_status","body":"<base64 opaque>","header":{"X-report":0}}`。说明注册已获服务端 ack。
+- 已保存脱敏证据 `evidence/cloudpush-paired-decryption-2026-12-22.json`（不写入 Token/Key/Iv 原值）。
+
+在线重放试验：用 `use_encrypt=1` 新取 Token(这次40字符)/Key/Iv → Auth 返回137B `OK` → 把已解 register 明文用新 Key/Iv 重新 AES-CBC 加密成528B，msg_type7/msg_id2 发送 → 5秒内无响应。说明 register body（336B）很可能会话绑定，或内部字段需按新会话生成；下一步需解析该336B body。
+
 ### 11.8 TCP `_send` 加密路径与 msg_type 0x7 探查（2026-12-22 夜）
 
 - **Auth 明文原因已闭合**：`0x10009290()` 返回动态认证类型：特性字节 `[0x10063b80]` 非 0 时为 `0x1c05`，否则为 `1`（0x100092dc）。`KCloudNotify::sendData`（0x10015b30）的明文跳过列表为 `0x10009290()`、`0x1c00`、`0x2001`、`0x1c03`；因此抓包中的 `0x1c05` Auth 是明文，符合观察。

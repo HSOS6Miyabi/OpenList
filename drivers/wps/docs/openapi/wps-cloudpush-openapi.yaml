@@ -62,6 +62,13 @@ info:
       encrypt_path: "KCloudNotify::_send (0x10011670) copies Message body (+0x20), checks 0x10015e00(msg_type); if not skipped calls KCloudChannelEncrypt::encrypt on the whole QByteArray; writes ciphertext back, updates body length, serializes via Message::serialize (0x10036dd0), virtual send. 528B ciphertext => plaintext 513..527 bytes."
       after_auth: "authSucc handler calls _setStatus(5) (0x10011820) and returns; msg_type 0x7 frame is sent by a state/timer follow-up not yet located."
       live: "Fresh use_encrypt=1 Token Auth(frame4 field7 replaced) -> server OK (122B). Sending msg_type 7 with empty body, old frame8 ciphertext, msg_type1 empty, old frame8 as 0x3c00 all got 2.5s timeout (silently dropped). AES-encrypted candidate run incomplete."
+    round21:
+      status: paired-frames-decrypted-aes256-cbc
+      evidence: "Fresh native campus login captured Token 6937caf4..., frame13236 msg_type7 528B and frame13860 msg_type1c00 656B; wpscloudsvr PID15524 memory held matching EncryptInfo AlgorithmType1 Key32hex Iv16hex."
+      cipher: "AES-256-CBC + PKCS7; key = ASCII bytes of the 32-hex Key, iv = ASCII bytes of the 16-hex Iv (not hex-decoded)."
+      frame8_plaintext: "514B JSON {body:<base64 of 336B binary>, header:{X-report:0}, operation:register, ver:1}."
+      frame10_plaintext: "641B Thrift compact: field1 map {content_type:json, upmsgtype:7}; field2 binary 604B = base64 JSON {ver:1,operation:ack_status,body:<base64 opaque>,header:{X-report:0}}."
+      replay: "Fresh use_encrypt=1 Token/Key/Iv + Auth OK; re-encrypting captured register plaintext with new key and sending msg_type7/msg_id2 yielded 528B but no response in 5s. Register body 336B likely session-bound; structure still unknown."
 servers:
   - url: https://login.psvr.wps.cn
     description: Default/legacy connector service; returns UDP connectors.
