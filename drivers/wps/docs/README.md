@@ -23,6 +23,7 @@
 - [08-upload-resume-conflict-protocol.md](08-upload-resume-conflict-protocol.md)：上传协议校正与深入分析（`fcsync_update` 请求/响应、`rapidupload` GET、`with_rapid` 位置、block create/part/merge/续传 `.cache`、`checkConflictBeforeCommit2Server` 的 RPC 边界、`fileVerConflict`/本地版本比较）；附 [openapi/wps-upload-protocol-extra.yaml](openapi/wps-upload-protocol-extra.yaml)，并已叠加进主 OpenAPI（替换旧候选字段，不把未验证算法伪装为已实现）。
 - [09-file-history-protocol.md](09-file-history-protocol.md)：WPS 上游文件历史版本 API 实测与 CloudSync `wps-history` 集成（列表、详情、历史版本签名下载校验、恢复）；OpenAPI 中四个 histories 路由已标 `verified-live`。
 - [10-block-multipart-live-protocol.md](10-block-multipart-live-protocol.md)：20MiB 文件真实完成分块上传全链路（门槛、create 响应、分片票、分片 PUT+ETag、merge 请求体、merge 票 XML POST、commit），补全08未恢复的 merge 语义。
+- [11-nwafu-direct-login-and-sdks.md](11-nwafu-direct-login-and-sdks.md)：NWAFU 纯 HTTP 直登（AES 密码 + TOTP + CAS + WPS verify/login）、OpenList 自动重登、Rust/Java SDK 与测试边界。
 
 ## 证据标记
 
