@@ -23,7 +23,7 @@ func (d *Wps) isPersonal() bool {
 	// which can determine account type more reliably
 	// one login session only support one type
 	// can not use personal and company account at the same time
-	if d.login != nil {
+	if d.login != nil && (d.login.IsCompanyAccount || d.login.CompanyID != 0 || d.login.UserID != 0) {
 		return !d.login.IsCompanyAccount
 	}
 	return strings.TrimSpace(d.Mode) == "Personal"
@@ -60,10 +60,16 @@ func (d *Wps) getUA() string {
 
 func (d *Wps) request(ctx context.Context) *resty.Request {
 	return d.client.R().
-		SetHeader("Cookie", d.Cookie).
+		SetHeader("Cookie", d.cookieHeader()).
 		SetHeader("Accept", "application/json").
 		SetHeader("User-Agent", d.getUA()).
 		SetContext(ctx)
+}
+
+func (d *Wps) cookieHeader() string {
+	d.cookieMu.RLock()
+	defer d.cookieMu.RUnlock()
+	return d.Cookie
 }
 
 func (d *Wps) jsonRequest(ctx context.Context) *resty.Request {
@@ -181,7 +187,30 @@ func (d *Wps) getGroups(ctx context.Context) ([]Group, error) {
 		if r != nil && r.IsError() {
 			return nil, fmt.Errorf("http error: %d", r.StatusCode())
 		}
-		return resp.Groups, nil
+		// The private endpoint only returns personal spaces in the company
+		// (for example "My company documents" and "Auto backup"). Team
+		// documents are returned by a separate, paginated endpoint.
+		teamGroups, err := d.getTeamGroups(ctx)
+		if err != nil {
+			return nil, err
+		}
+		groups := make([]Group, 0, len(resp.Groups)+len(teamGroups))
+		seen := make(map[int64]struct{}, len(resp.Groups)+len(teamGroups))
+		for _, group := range resp.Groups {
+			if _, ok := seen[group.GroupID]; ok {
+				continue
+			}
+			seen[group.GroupID] = struct{}{}
+			groups = append(groups, group)
+		}
+		for _, group := range teamGroups {
+			if _, ok := seen[group.GroupID]; ok {
+				continue
+			}
+			seen[group.GroupID] = struct{}{}
+			groups = append(groups, group)
+		}
+		return groups, nil
 	}
 	return nil, fmt.Errorf("unsupported mode: %s", d.Mode)
 }

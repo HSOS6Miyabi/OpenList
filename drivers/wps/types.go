@@ -12,6 +12,7 @@ type apiResult struct {
 }
 
 type loginState struct {
+	Result           string `json:"result"`
 	AccountNum       int    `json:"account_num"`
 	CompanyID        int64  `json:"companyid"`
 	CurrentCompanyID int64  `json:"current_companyid"`
@@ -30,6 +31,32 @@ type Group struct {
 
 type groupsResp struct {
 	Groups []Group `json:"groups"`
+}
+
+type teamGroup struct {
+	ID        int64  `json:"id"`
+	CompanyID int64  `json:"corpid"`
+	Name      string `json:"name"`
+	Type      string `json:"type"`
+	GroupType string `json:"group_type"`
+}
+
+type teamGroupsResp struct {
+	apiResult
+	Groups []teamGroup `json:"groups"`
+}
+
+func (g teamGroup) toGroup() Group {
+	groupType := g.GroupType
+	if groupType == "" {
+		groupType = g.Type
+	}
+	return Group{
+		CompanyID: g.CompanyID,
+		GroupID:   g.ID,
+		Name:      g.Name,
+		Type:      groupType,
+	}
 }
 
 type personalGroupsResp struct {

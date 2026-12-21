@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/drivers/base"
@@ -13,6 +14,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	"github.com/go-resty/resty/v2"
+	log "github.com/sirupsen/logrus"
 )
 
 type Wps struct {
@@ -21,7 +23,15 @@ type Wps struct {
 
 	login  *loginState
 	client *resty.Client
+
+	cookieMu sync.RWMutex
+
+	renewMu     sync.Mutex
+	renewCancel context.CancelFunc
+	renewDone   chan struct{}
 }
+
+var newWpsRestyClient = base.NewRestyClient
 
 func (d *Wps) Config() driver.Config {
 	return config
@@ -32,24 +42,50 @@ func (d *Wps) GetAddition() driver.Additional {
 }
 
 func (d *Wps) Init(ctx context.Context) error {
-	if d.Cookie == "" {
+	if d.cookieHeader() == "" {
 		return fmt.Errorf("cookie is empty")
 	}
 
-	d.client = base.NewRestyClient()
+	d.client = newWpsRestyClient()
 
 	d.login = &loginState{}
 	resp, err := d.request(ctx).SetResult(d.login).Get("https://account.kdocs.cn/api/v3/islogin")
 	if err != nil {
 		return err
 	}
-	if !resp.IsSuccess() {
-		return fmt.Errorf("failed to check login status, status code: %d, body: %s", resp.StatusCode(), resp.String())
+	if !resp.IsSuccess() || d.login.Result != "ok" {
+		// The browser cookie metadata (exp/nexp) may already have expired
+		// while the session can still be renewed with grant_token.
+		loginErr := fmt.Errorf("failed to check login status, status code: %d, body: %s", resp.StatusCode(), resp.String())
+		renewDelay, renewErr := d.refreshSession(ctx)
+		if renewErr != nil {
+			return fmt.Errorf("%w; failed to renew session: %v", loginErr, renewErr)
+		}
+		d.login = &loginState{}
+		resp, err = d.request(ctx).SetResult(d.login).Get("https://account.kdocs.cn/api/v3/islogin")
+		if err != nil {
+			return err
+		}
+		if !resp.IsSuccess() || d.login.Result != "ok" {
+			return fmt.Errorf("failed to check login status after renewal, status code: %d, body: %s", resp.StatusCode(), resp.String())
+		}
+		d.startRenewal(renewDelay)
+		return nil
 	}
+
+	// Proactively renew the session so a configured Cookie that is still valid
+	// does not expire while the storage is running.
+	renewDelay, err := d.refreshSession(ctx)
+	if err != nil {
+		log.Warnf("wps: failed to renew session during init: %v", err)
+		renewDelay = wpsRenewalInitialRetryDelay
+	}
+	d.startRenewal(renewDelay)
 	return nil
 }
 
 func (d *Wps) Drop(ctx context.Context) error {
+	d.stopRenewal()
 	d.client = nil
 	d.login = nil
 	return nil
