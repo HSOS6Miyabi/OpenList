@@ -56,6 +56,12 @@ info:
       static: "KCloudChannelEncrypt wrapper holds algorithm object at [ecx], Key at [ecx+8], Iv at [ecx+0xc]; Alg=1 vtable 0x1004f610 -> KAesCbcEncrypt (RTTI). encrypt/decrypt at 0x10031bf0/0x10031b40 pass these QByteArrays to algorithm virtual methods (hex/length transform still un-recovered). KCloudNotify::sendData plaintext skip list observed: 0x1c00, 0x2001, 0x1c03 and type returned by 0x10009290."
       decrypt: "Fresh use_encrypt=1 Key/Iv on captured frame8/10 still bad decrypt (Key/Iv are per-request/session; captured token differs)."
       next: "Auth with fresh use_encrypt=1 Token (field7), then synthesize/probe msg_type 0x7 body; recover msg_type 0x7 plaintext Thrift from KConnection::_send/sendData call chain."
+    round20:
+      status: tcp-encrypt-path-located / msg7-caller-pending
+      auth_plaintext: "0x10009290() returns dynamic auth type 0x1c05 when flag [0x10063b80]!=0 else 1; sendData skips encryption for that dynamic type plus 0x1c00/0x2001/0x1c03. Hence Auth 0x1c05 is plaintext."
+      encrypt_path: "KCloudNotify::_send (0x10011670) copies Message body (+0x20), checks 0x10015e00(msg_type); if not skipped calls KCloudChannelEncrypt::encrypt on the whole QByteArray; writes ciphertext back, updates body length, serializes via Message::serialize (0x10036dd0), virtual send. 528B ciphertext => plaintext 513..527 bytes."
+      after_auth: "authSucc handler calls _setStatus(5) (0x10011820) and returns; msg_type 0x7 frame is sent by a state/timer follow-up not yet located."
+      live: "Fresh use_encrypt=1 Token Auth(frame4 field7 replaced) -> server OK (122B). Sending msg_type 7 with empty body, old frame8 ciphertext, msg_type1 empty, old frame8 as 0x3c00 all got 2.5s timeout (silently dropped). AES-encrypted candidate run incomplete."
 servers:
   - url: https://login.psvr.wps.cn
     description: Default/legacy connector service; returns UDP connectors.

@@ -512,3 +512,11 @@ Thrift compact 解析 consume 全部 229 字节（首字节 `18 00`：field 1，
 CloudSync `wps-cloudpush-probe` 已改为请求 `use_encrypt=1` 并解析 `EncryptInfo`；live 返回：
 `{"protocol":"tcp","endpoint":"124.70.93.189:11111","result":"OK","auth_bytes":262,"encryption_algorithm":1,"encryption_key_hex_len":32,"encryption_iv_hex_len":16}`。
 说明连接器、加密参数获取、未加密 Auth 握手已在独立 Rust 客户端中闭环；剩余是用该 Key/Iv 构造 frame8（解密值为 AES-CBC）并解析业务帧/推送事件。
+
+### 11.8 TCP `_send` 加密路径与 msg_type 0x7 探查（2026-12-22 夜）
+
+- **Auth 明文原因已闭合**：`0x10009290()` 返回动态认证类型：特性字节 `[0x10063b80]` 非 0 时为 `0x1c05`，否则为 `1`（0x100092dc）。`KCloudNotify::sendData`（0x10015b30）的明文跳过列表为 `0x10009290()`、`0x1c00`、`0x2001`、`0x1c03`；因此抓包中的 `0x1c05` Auth 是明文，符合观察。
+- **真正加密/发送在 `KCloudNotify::_send`（0x10011670）**：取 `Message` 对象（`[ebp+8]`）的 body `QByteArray`（`+0x20`）复制；调用 `0x10015e00(msg_type)` 判断是否需要加密；需要时调用单例 `KCloudChannelEncrypt::encrypt`（0x10031bf0）；成功后把密文写回 `Message` body、更新 body length，再由 `Message::serialize`（0x10036dd0）输出帧并经回调发送（0x1001175e 虚调用 `[eax+0x40]`）。加密输入/输出均为 `QByteArray`，密文即完整 Thrift 明文 body 的 AES-CBC/PKCS#7 结果；528B 密文对应明文 513–527B。
+- **Auth 成功后的直接动作**：`KCloudNotify::onDataRecieved` 在 `authSucc` 后仅调用 `_setStatus(5)`（0x10011820，日志 `cloud_notify::KCloudNotify::_setStatus`），随后清理并返回；`0x7` 帧（528B）不是在该函数内直接发送。`_setStatus` 会启动/停止定时器和调用 0x100158f0 等内部函数；`0x7` 的调用方（可能是状态切换后的缓存发送/握手定时器）本轮尚未闭合定位。
+- **在线试验**（`Temp\cloudpush-probe\live_after_auth_probe.py`）：`use_encrypt=1` 返回 `Token+EncryptInfo{1,32hex,16hex}`；用新 Token 替换 frame4 field7 → 服务端 122B `OK` 成功；紧接着发送 `msg_type=7,msg_id=2` 的以下候选：空 body、旧抓包 frame8 密文、msg_type1 空 body、旧 frame8 密文冒充 0x3c00 → 均 **2.5s 无响应/静默**（服务端不返回错误）。说明不合法加密帧被丢弃，需正确明文或正确的 Key/Iv 变换。
+- 用新 `Key/Iv` 对空 Thrift struct (`00`) 做 AES 候选发送的脚本（`live_encrypted_candidate.js`）已启动并发起 Auth，但因脚本事件循环缺陷超时，未取得各候选结论；留待下一轮修复。
