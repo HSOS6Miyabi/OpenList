@@ -242,6 +242,9 @@ x-kso-platform-type: pc
 | 2026-12-21 23:53 | CloudSync release/debug 代码按上述流程集成后，用新文件夹和已有 PDF 副本执行真实 `wps --once` | **PASS**：日志 `ACTIVITY uploaded rapid-copy.pdf size=4510618`；远端列出一个新 file ID、fver1、fsize4510618、fsha `<PDF SHA1>`；测试文件夹已清理 |
 | 2026-12-22 00:13 | CloudSync 更新路径实现上传前/commit 前 metadata `fver/fsize/fsha` 复核（未改变协议） | 主/mock/Cloud Files 回归通过；非服务端原子条件提交，RPC 入参仍未恢复 |
 | 2026-12-22 00:16 | 临时文件夹 `POST /api/v5/files/upload/block`，`file_id:"0", group_id, parent_id, name, hash, size, tried_store:[]`；4B 与 8MiB 明文负载 | 均 HTTP403 `BelowMultipartUploadMinSize`（`低于分块上传文件大小最低限制`）；证明 block create 请求体被接受且服务端有最小大小门槛；需更大文件/正确阈值继续 live。临时文件夹已清理 |
+| 2026-12-22 00:28 | 已有 PDF fcsync 探测：`PUT /api/v5/files/upload/fcsync_update`，上述 builder 字段但 `accept_fcsync_versions`/`secure_guid`/`mb_guid`/`mb_info_guid` 为空 | HTTP400 `InvalidArgument: value of required argument can't not be empty`；说明至少这些参数服务端要求非空 |
+| 同上 | 填 `accept_fcsync_versions:"1"|"2"|"1,2"`、三个 guid 为32位十六进制、`unlimited_size:false` | `"1.0"`/`"v1"` → HTTP400 `invalid int: AcceptFcsyncVersions`；`"1"`/`"2"`/`"1,2"` → HTTP403 `NotSupportFcsyncUpload: 文件不支持增量上传操作`（该 PDF 内容/类型不支持 fcsync，非路由/参数错误）。未提交/修改远端文件 |
+| 2026-12-22 00:30 | 分块上传（block）全链路 live | 见 [10-block-multipart-live-protocol.md](10-block-multipart-live-protocol.md) 与 CloudSync 实现；20MiB 上传通过 |
 | 未做 | `fcsync_update` live、block live、冲突强触发 | 本轮未执行，避免在未验证请求体/响应形状时创建远端上传会话；所有字段为 native-static |
 
 安全：Cookie 仅从 `D:\Users\azusa\AppData\Local\Temp\cloudsync-wps-login3\session_cookie.txt` 读取到进程内，未打印；探测只发送 GET/无副作用 POST，未创建/修改远端对象。

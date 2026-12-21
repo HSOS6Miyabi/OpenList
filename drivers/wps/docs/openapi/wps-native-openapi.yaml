@@ -4052,7 +4052,9 @@ paths:
                 $ref: '#/components/schemas/WpsResultError'
       x-confidence: native-static
       x-http-method-confidence: native-static (literal `put` at VA 0x1033a8bb/0x1033a9a3)
-      x-runtime-validation: not exercised
+      x-runtime-validation: 'live partial 2026-12-22: missing accept_fcsync_versions/guids -> HTTP400 required arg empty;
+        accept_fcsync_versions must be comma-separated integers; existing PDF returned HTTP403 NotSupportFcsyncUpload. No
+        patch upload succeeded yet.'
       x-evidence:
       - builder VA 0x10338430-0x10338c70 inserts file_id, group_id, full_size(string), optional mac, need_file_metadata(true),
         accept_fcsync_versions(string), full_checksums(object), accept_base_metadata_checksum_types(string "sha1,md5,sha256"),
