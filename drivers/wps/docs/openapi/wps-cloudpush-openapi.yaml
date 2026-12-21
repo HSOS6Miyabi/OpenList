@@ -69,6 +69,8 @@ info:
       frame8_plaintext: "514B JSON {body:<base64 of 336B binary>, header:{X-report:0}, operation:register, ver:1}."
       frame10_plaintext: "641B Thrift compact: field1 map {content_type:json, upmsgtype:7}; field2 binary 604B = base64 JSON {ver:1,operation:ack_status,body:<base64 opaque>,header:{X-report:0}}."
       replay: "Fresh use_encrypt=1 Token/Key/Iv + Auth OK; re-encrypting captured register plaintext with new key and sending msg_type7/msg_id2 yielded 528B but no response in 5s. Register body 336B likely session-bound; structure still unknown."
+      register_body_analysis: "336B=21*16, entropy 7.37, not Thrift/JSON; AES-256-CBC with same channel Key/Iv fails -> separate encryption/signature layer."
+      softbus_clues: "ksoftbusproxy.dll has matching schema X-report/body/operation/device_id/user_id/app_id/identify_info; ksoftbuscore.dll has SoftBus::headerEncrypt/headerDecrypt + AES_cbc and register_device_info operations; qingbangong.dll has ksoqing/KsoProtocolLocalKey + ksoqing pubkey/RSA/AES strings. Likely SoftBus/ksoqing encrypted register payload; cloudpush envelope is already understood."
 servers:
   - url: https://login.psvr.wps.cn
     description: Default/legacy connector service; returns UDP connectors.

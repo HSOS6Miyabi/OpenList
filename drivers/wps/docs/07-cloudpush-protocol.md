@@ -531,6 +531,12 @@ CloudSync `wps-cloudpush-probe` 已改为请求 `use_encrypt=1` 并解析 `Encry
 
 在线重放试验：用 `use_encrypt=1` 新取 Token(这次40字符)/Key/Iv → Auth 返回137B `OK` → 把已解 register 明文用新 Key/Iv 重新 AES-CBC 加密成528B，msg_type7/msg_id2 发送 → 5秒内无响应。说明 register body（336B）很可能会话绑定，或内部字段需按新会话生成；下一步需解析该336B body。
 
+### 11.10 Register body / ack body 属于第二层 SoftBus 封装（未解）
+
+- `register.body` 336B=21×16、熵约7.37，不是 Thrift/JSON；用同一通道 AES-256-CBC Key/Iv 解不开；`ack_status.body` 也高熵（24×16）。因此外层 CloudPush AES 通道已理解，内层是独立加密/签名载荷。
+- 静态线索：`cloudpushsdk.dll` 没有 `register`/`X-report` 字符串，外层 JSON 由上层组装；`ksoftbusproxy.dll` 含对应 schema（`X-report,body,operation,device_id,user_id,app_id,identify_info,...`）；`ksoftbuscore.dll` 有 `SoftBus::headerEncrypt/headerDecrypt` 与 OpenSSL AES_cbc、`register_device_info/update_device_info/get_device_info`；`qingbangong.dll` 有 `ksoqing/KsoProtocolLocalKey`、`KsoProtocolFixUrlPubKey`、RSA/AES 相关字符串，以及 `/office/v5/message/tools/ksoqing/pubkey` 请求。
+- 推断 336B 是 SoftBus/ksoqing 注册控制载荷（AES/RSA/签名），cloudpush 仅外层通道；尚未定位其构造点或本地 ksoqing key，因此新会话发送 register 仍无响应。下一步应逆向 `register_device_info` 构造及 `headerEncrypt`，或捕获同会话 HTTP pubkey 响应/本地 ksoqing key。
+
 ### 11.8 TCP `_send` 加密路径与 msg_type 0x7 探查（2026-12-22 夜）
 
 - **Auth 明文原因已闭合**：`0x10009290()` 返回动态认证类型：特性字节 `[0x10063b80]` 非 0 时为 `0x1c05`，否则为 `1`（0x100092dc）。`KCloudNotify::sendData`（0x10015b30）的明文跳过列表为 `0x10009290()`、`0x1c00`、`0x2001`、`0x1c03`；因此抓包中的 `0x1c05` Auth 是明文，符合观察。
