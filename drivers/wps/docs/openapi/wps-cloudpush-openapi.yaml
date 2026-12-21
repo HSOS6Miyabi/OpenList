@@ -12,6 +12,18 @@ info:
     binary: cloudpushsdk.dll
     sha256: c4dfcf3a193626370d51bebde21eb73a619cfa2af698a059e137fdf1c27f4ceb
     see: ../07-cloudpush-protocol.md
+  x-handshake-status:
+    date: 2026-12-22
+    connector: verified-live
+    raw-handshake: no-reply-negative
+    summary: >-
+      Connector GETs succeeded again. Raw UDP (26 attempts; magic 0x4b837900,
+      v2, msgType 0x3c00, empty/UdpAuth-guess body) and TCP (15 attempts;
+      msgType 0x1c00/0x3c00/0x2001/0x1c04, empty/Auth-guess/UdpAuth-guess body)
+      probes got only socket timeouts. WPS's wpscloudsvr had an established TCP
+      connection to 124.70.93.189:11111. Exact InitSession/Auth Thrift IDs and
+      the real msgId remain unknown; see 07-cloudpush-protocol.md section 10.
+      Prototype: Temp/cloudpush-probe/probe_cloudpush.py.
 servers:
   - url: https://login.psvr.wps.cn
     description: Default/legacy connector service; returns UDP connectors.

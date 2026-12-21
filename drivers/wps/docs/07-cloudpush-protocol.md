@@ -384,3 +384,34 @@ UDP 解析校验（`0x1001a9ff`–`0x1001aa78`）：magic 必须等于 `0x4b8379
 **实测**：2026-12-21 匿名/登录探测矩阵见 §2.3；connector 返回见 §2.4；CDN 参数见 §2.5。原始 JSON 仅含脱敏 Token/Cookie 不落库；样本文件位于 `docs/openapi/cloudpush-configs/`。
 
 **关联文档**：[03-file-ops-and-sync.md](03-file-ops-and-sync.md)（同步引擎/`folderHasChange` 本地信号）、[04-evidence-and-method.md](04-evidence-and-method.md)（二进制清单/方法）、[06-live-probe-results.md](06-live-probe-results.md)（真实会话只读探测基线）、[wps-cloudpush-openapi.yaml](openapi/wps-cloudpush-openapi.yaml)（本轮新增的 connector/CDN OpenAPI 草稿）。
+
+---
+
+## 10. 第二轮实测：独立客户端握手尝试（2026-12-22，阴性结果）
+
+原型与脱敏日志位于 `C:\Users\azusa\AppData\Local\Temp\cloudpush-probe\`（`probe_cloudpush.py`、`README.md`、`attempt_summary.json`、`last_run*.json`、`2026-12-22-handshake-notes.md`），未提交 Cookie/Token，未改仓库代码。
+
+### 10.1 结论
+
+- **connector 再次实测成功**：`logintcp.wps.cn/api/v1/connectors?protocol=udp|tcp`（三头 + 新鲜 Cookie）均 200、3 个 endpoint、32 字符 Token。
+- **UDP 初始握手未获响应**：对 `124.70.93.189:21111`、`123.249.42.199:21111` 共 26 次发送（2.5s 超时），**0 回复、全部 `socket.timeout`**。发送帧为恢复出的合法 UDP 头（magic `0x4b837900`、v2、hdrlen 33、`msg_type=0x3c00`、`msg_id=1`、`session_id=0`、flag 0/1）；body 依次尝试空 body 与 `UdpAuth` 形状紧凑 Thrift（字段 1=i32 version 1/8，2=string deviceID，3=string data 空；deviceID 试本机 `HKCU\Software\roamingdevice\deviceid`、其 MD5、占位串）。
+- **TCP 初始握手未获响应**：连接 `124.70.93.189:11111` 成功，发送 24 字节头（v1、hdrlen 24、msg_id 1），`msg_type=0x1c00/0x3c00/0x2001/0x1c04`，body 为空、`Auth` 九字符串猜测（字段 1..9，authToken=connector Token）或 `UdpAuth` 猜测（data=Token）；共 15 次（2–2.5s），**全部 timeout、0 回复**；连接保持打开，未被拒绝/RST。
+- **旁证**：本轮观测到 `wpscloudsvr.exe`（PID 40896）存在 TCP `10.105.10.241:58917 -> 124.70.93.189:11111` **ESTABLISHED**，说明 TCP connector 与 11111 端口在真实 WPS 客户端中活跃；我们的裸探针未达认证门槛。
+- `pktmon` 需要管理员权限；本会话非管理员（`拒绝访问` 于 PktMon 驱动），无法抓取 WPS 已有 TCP 流作 ground truth。这是本轮未闭环的主要原因。
+
+### 10.2 本轮新增静态证据（InitSession 构造与 msgId）
+
+- `_trySendInitSession`（0x1001dec0）对通用 UDP 包构建函数 `0x1001bb00` 的调用参数见 0x1001e0b9–0x1001e0f3：`out`；`arg2=0x3c00`（外层 msg_type）；`arg3/arg4 = u64 msgId`（来自 `0x10024600`）；`arg5=1`；`arg6=empty`；`session_id` 读取 `this+0x58`；`msg_id` 随后存到 `this+0xa8`。调用顺序与二进制一致。
+- 构建器 `0x1001bb00`：`arg5` 被写入 Thrift 整数型字段；仅当 `arg5==1 || arg5==8` 时把 `this+0x10` 作为字符串字段加入；`arg6` 作为另一字符串字段。此行为与 `.rdata` 中 `UdpAuth` 后紧随的字段名 `version, deviceID, data` 对应，**推断** InitSession 请求体是 `UdpAuth { version=1, deviceID=conn+0x10, data="" }`；字段序号 1/2/3 仍为推断（正是本轮尝试值）。
+- `KUdpConnection::setConnectionInfo`（0x1001fb10）：`conn+0xc = arg1`；`conn+0x14 = arg2`；`conn+0x10 = 0x10008e80(&arg2)`（派生字符串）；`conn+0x18 = host handler`。调用点 `KUdpNotify::_startUdp` 传 `[notify+0x48]`、`[notify+0x34]`、对象指针（0x100263fc）。arg1/arg2 哪个是 user/device 尚未最终确认；本轮试过把本机 registry deviceid 作为 `deviceID`。
+- `0x10024600` 跳转至 `0x10036db0`：对 `0x10063dd0` 处 u64 计数器递增，初值来自字面量 `"cloudpushsdk"` 的 32 位字节值（并由 `0x10063dd4` 高位初值）。**首次 `msgId` 不是 1**；本轮探针固定用 `msgId=1`，可能影响服务端校验/去重，是下一步调整点。
+
+### 10.3 阴性结果的合理解释与下一步
+
+1. 服务端可能静默丢弃 body 不符合 IDL 的 UDP/TCP 包；`UdpAuth` 字段号/类型或外层包装（`Message`/header）未知，空 body/猜测 body 都不够。
+2. `Auth` 猜测的 9 个字符串字段号可能与真实 Thrift IDL 不同；`appid`、device 字段、`extend` 的真实值未知。
+3. `msgId`、deviceID/派生 `conn+0x10` 必须与 WPS 会话一致；本轮未还原 `0x10008e80` 与 `0x10036db0` 初值。
+4. 服务端可能只在同一登录会话/源 IP/时机下接受 InitSession；本轮 connector 与探针同机，但使用独立临时 UDP/TCP 端口。
+5. **最有效下一步**：管理员 shell 用 Wireshark/pktmon 抓 `21111/udp`、`11111/tcp`（让 WPS 重新登录或重启 `wpscloudsvr`）；或 32 位 helper/调试器 hook `0x1001bb00`、`sendto`，直接 dump 真正 InitSession/Auth 字节。若抓包仍不可行，按本节 2/3 点调整 `msgId` 与字段号再试。
+
+> 本节记录的是**阴性实测**：不能据此宣称 UDP/TCP 已可用，也不能据未回复证明 plaintext `0x3c00` 被服务端拒绝；目前只证明“按上述猜测发送未被回应，可能是 body 不符，而非协议不存在”。connector 层继续为 `verified-live`。
