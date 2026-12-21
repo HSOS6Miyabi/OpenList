@@ -476,6 +476,30 @@ Thrift compact 解析 consume 全部 229 字节（首字节 `18 00`：field 1，
 - 尝试以 frame 4 字段作为 AES Key/Iv 穷举：100 组候选（`f2/f7/f9` 的 ASCII、hex 解码、base64 解码；zero IV、字段前 16 字节、frame8 前 16 字节作 IV；AES-128/192/256-CBC）→ 未得到可打印明文。故 Key/Iv 很可能来自缺失的 `EncryptInfo`，不是 Auth 字段直接值。
 - 下一步：抓原生 connector 的 HTTPS 响应（或浏览器/curl 登录态下带 WPS 真实请求头的 `EncryptInfo`），取 `AlgorithmType/Key/Iv` 后 AES-CBC 解密 frame8/10；或重放 Auth 成功连接并发送抓到的 frame8 看是否返回可识别错误（本轮时间已到，未及）。
 
+### 11.5 从 `wpscloudsvr` 内存提取 `EncryptInfo`（2026-12-22 夜，新证据但 Key 与抓包不配对）
+
+- 本会话仍以同一用户运行 `wpscloudsvr.exe`（PID 10424）；用 Python `ReadProcessMemory` 扫描其可读用户态内存（1894 个区域、约 394 MB），在地址 `0x0a09d29b` 找到一段 **UTF-8 connector JSON**，其尾部为：
+
+```json
+"EncryptInfo":{"AlgorithmType":1,"Key":"<32 hex，已脱敏>","Iv":"<16 hex，已脱敏>"}
+```
+
+- 该响应里 `Token`（32 hex，已脱敏）与抓包 frame4 field 7 的值**不同**，说明它是 WPS 之后又一次 connector 请求的响应（内存只保留了这一份），并非抓包当次会话的 `EncryptInfo`。原始记录在 `Temp\cloudpush-probe\memory_encryptinfo.json`；报告不复制明文 Key/Iv/Token。
+- **价值**：证实服务端真实返回的格式就是 `EncryptInfo:{AlgorithmType:int, Key:32-hex, Iv:16-hex}`，且典型为 `AlgorithmType=1`；`Iv` 只有 16 个 hex 字符（8 字节）而 Key 为 32 hex 字符（16 字节），**不必然按“ASCII 字符串直接当 AES key/IV”使用**，可能经 fromHex/截断/填充或它实际服务于 3DES 的 8 字节 IV。需结合 `KAesCbcEncrypt`/`KTripleDesCbcEncrypt` 实现确认。
+- **算法枚举得到 RTTI 确认**：vtable `0x1004f610` 的 type descriptor 为 `std::_Ref_count_obj2<KAesCbcEncrypt>`；`0x1004f624` → `KRc4Encrypt`；`0x1004f638` → `KTripleDesCbcEncrypt`。因此 `AlgorithmType 1=AES-CBC, 2=RC4, 3=3DES-CBC` 的映射升级为高置信（静态 RTTI 证实，非推断）。
+- 用该内存 `EncryptInfo` 尝试解密抓到的 frame8/frame10：AES-256-CBC（Key ASCII 32B + Iv ASCII 16B）、AES-128-CBC（Key hex→16B + Iv ASCII 16B）、IV hex→8B 补零/复制、IV=zero/frame 前 16B、3DES/2-key-3DES 多种 Key 组合，均 `bad decrypt`（填充不匹配）；Node 的 `rc4` 在当前 OpenSSL 3 不可用，未完成 RC4 试解。由于 Token 与抓包 field7 对不上，**Key/Iv 属于另一次会话**，解密失败不能否定 AES-CBC 判断。
+- 下一步：在 WPS **刚完成登录/重连**时同时抓 connector HTTPS 响应（需解密 TLS 或从内存取），并立刻读取同一时刻内存的 `EncryptInfo`；或重启 `wpscloudsvr` 触发新的登录并重抓这一对 (Token, Key, Iv, frame8, frame10)。当前 `wpscloudsvr` 已登出，但进程内仍留有该旧 JSON；若能在下一次登录瞬间暂停进程读内存，可直接配对该会话 Key/Iv。
+
 **追加管理员抓包尝试（2026-12-22 02:00–02:03）**：取得管理员权限后用 Wireshark 抓 Bridge 接口 TCP 443/11111 全量、登录 connector 主机以及 loopback SOCKS 端口，同时在启动 WPS 前设置 `SSLKEYLOGFILE`。TLS keylog 可成功解密 WPS 的 HTTPS（365.kdocs/account/clouddoc 等），但从完整捕获中未找到 `login.psvr` / `logintcp` 的 SNI、`Connectors` 响应或 `EncryptInfo` 字样，说明重启后原生客户端复用了缓存 connector/token，本轮没有重新拉取 connector JSON。因此 Key/Iv 仍缺失；需要触发一次真正的登录/connector 刷新（例如退出并重新登录新账号）后抓 connector 响应，或 hook `KLoginService::_doForSuc` 打印 EncryptInfo 字段。
 
 **尝试强制重新登录（2026-12-22 02:08–02:17）**：新账号 `neko@nwafu.edu.cn` 通过官方网页登录成功（`/api/v3/islogin` 返回 ok），但映射到同一 WPS userid1662033382；用新 Cookie 请求 fcsync 仍为 `NotSupportFcsyncUpload`。在管理员权限下成功操作原生 WPS 账号中心并选择退出登录（清空账号登录态），随后原生登录窗体（西北农林科技大学校园账号登录）输入邮箱/邮箱前缀及密码均提示“该账号非备用账号或用户名密码有误”/触发滑块验证仍未成功登录；本次登出期间抓到的 14.8MB 全流量仍无 `psvr`/`Connectors`/`EncryptInfo` 明文响应。因此 connector 的 `EncryptInfo` 尚未拿到；下一步需原生校园账号可接受的身份或 hook `KLoginService::_doForSuc`/`KCloudChannelEncrypt::init` 直接取 Key/Iv。
+
+### 11.6 PID10424 内存中查找配对密文（2026-12-22 夜，阴性）
+
+- 扫描 `wpscloudsvr.exe` PID 10424 约 394 MB 可读内存（1836 区域），搜索：
+  - frame8 body 前缀 `f232b6585a462854c811ea54fc8eb1aa` 及其后续片段；
+  - frame10 body 前缀 `830bbdd748965c6e2a37f36ff360282e`；
+  - `Token":"`、`EncryptInfo":{` 等 JSON 片段。
+- 结果：**0 个 frame8/frame10 密文命中**（无 528/656 字节缓冲保留）；`Token`/`EncryptInfo` 仅命中一份实体 connector JSON（Token 与抓包 field7 不一致，Key/Iv 见 §11.5）；另找到若干账号缓存 JSON（`idToken`/`refreshToken`/`ksoSid` 等，少量已脱敏到 `scan_ciphertext_mem.py` 输出），无其他 `EncryptInfo`。
+- 证据：`Temp\cloudpush-probe\memory_ciphertext_scan.json`、`scan_ciphertext_mem.py`、`memory_encryptinfo.json`。
+- 结论：进程内存已不保留抓包当次的密文/EncryptInfo；无法用现有内存 Key/Iv 与 frame8 配对。下一步必须在**新登录/重连的同一窗口**内同时抓取 connector 响应（或立即读内存）与对应的 frame8，再做 AES-CBC 解密。

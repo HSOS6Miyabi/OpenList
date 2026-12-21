@@ -39,6 +39,16 @@ info:
       replay: "exact frame4 with field7 replaced by current connector Token -> field2 'OK'; without replacement -> 'Client uid check fail'. Field 7 is authToken."
       crypto: "frame8 client msg_type=0x7 msg_id=2 body=528B; frame10 server msg_type=0x1c00 msg_id=2 body=656B; both multiples of 16 and not Thrift -> likely AES-CBC. Key/Iv are connector EncryptInfo.Key/Iv (static parser confirmed); our live connector responses lacked EncryptInfo, so frame8/10 not yet decrypted."
       evidence: "Temp/cloudpush-probe/native_handshake_sanitized.json; report section 11"
+    round17:
+      status: encryptinfo-format-confirmed / key-session-mismatch
+      memory_evidence: "wpscloudsvr PID 10424 readable memory contained a prior connector JSON with Token (different from captured field7) and EncryptInfo {AlgorithmType:1, Key:32 hex, Iv:16 hex}."
+      algorithm_mapping: "RTTI confirmed vtable 0x1004f610 -> KAesCbcEncrypt, 0x1004f624 -> KRc4Encrypt, 0x1004f638 -> KTripleDesCbcEncrypt => AlgorithmType 1=AES-CBC, 2=RC4, 3=3DES-CBC."
+      decrypt_attempt: "AES-128/256-CBC (Key ASCII or hex; Iv ASCII/hex-zero-padded/dup/zero/frame-prefix), 3DES variants: bad decrypt. Key/Iv belong to the other token/session, so failure does not disprove AES-CBC."
+      next: "Obtain the EncryptInfo paired with the captured Token (same login/reconnect); then AES-CBC decrypt frame8/10."
+    round18:
+      status: memory-ciphertext-scan-negative
+      scan: "PID 10424 ~394MB readable memory (1836 regions) searched for frame8 prefix f232b6585a462854c811ea54fc8eb1aa and frame10 prefix 830bbdd748965c6e2a37f36ff360282e: zero hits. Only one connector JSON with EncryptInfo exists (token 5b3c..., not capture field7 fc779...); other Token JSONs are account cache (idToken/refreshToken), no EncryptInfo."
+      conclusion: "Captured frame8/10 ciphertext is not retained in wpscloudsvr memory; memory Key/Iv cannot pair with captured ciphertext. Need connector response and frame8 from the same fresh login/reconnect window."
 servers:
   - url: https://login.psvr.wps.cn
     description: Default/legacy connector service; returns UDP connectors.
