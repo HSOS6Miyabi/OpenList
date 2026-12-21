@@ -1,0 +1,203 @@
+# WinFsp 原生挂载（`openlist mount`）
+
+OpenList 现在可以直接在 Windows 上把已配置的存储挂载成盘符或目录。挂载层在
+OpenList 进程内运行，使用 [WinFsp](https://winfsp.dev) 与纯 Go 的
+`github.com/winfsp/go-winfsp` 原生接口；不需要安装或调用 rclone 可执行文件，
+也不需要通过 WebDAV/FTP 中转。
+
+> 仅 Windows 支持挂载。其他平台仍可编译本项目，`mount` 会给出明确提示；缓存、
+> 选项调优和 VFS 核心是跨平台代码并有单元测试。
+
+## 快速开始
+
+先按现有方式在 OpenList 中配置存储（Web 管理界面或既有数据目录）。然后在
+OpenList 可执行文件所在机器上运行：
+
+```powershell
+# 默认：网络驱动器（Windows DriveType=4）
+.\openlist.exe --data data mount cloud: X:
+
+# 只挂载某个存储的子目录，并改为本地磁盘驱动器（DriveType=3）
+.\openlist.exe --data data mount cloud:Documents O: --network-mode=false
+
+# 若挂载点是目录，必须使用本地模式；目录在挂载前不能已存在
+.\openlist.exe --data data mount media: C:\mnt\media --network-mode=false
+
+# 不真正挂载，只显示解析后的参数、自动调优结果和后端能力
+.\openlist.exe --data data mount cloud: X: --dry-run
+```
+
+`remote` 的参数风格与 rclone 一致：`存储名:存储内路径`。存储名就是 OpenList
+中该存储 `mount_path` 去掉开头的 `/`；挂载根路径为 `/` 的存储使用 `root:`
+（也可以直接写 OpenList 绝对路径，例如 `cloud:Documents` 与
+`/cloud/Documents` 等价）。只挂载已启用的存储，路径大小写不敏感，但会保留
+服务端真实文件名。
+
+默认挂载是 **网络驱动器**。例如挂载到 `Z:` 时，`Get-PSDrive` 会显示
+`DisplayRoot = \\OpenList\OpenList-Z`，同时也可以通过该 UNC 路径访问。共享名
+包含盘符后缀，因此不同盘符可以同时挂载同一个存储而不会发生 WinFsp 前缀冲突。
+
+### 运行要求
+
+- Windows 10/11（测试环境：Windows amd64，WinFsp 2.1 SxS）。
+- 已安装 WinFsp 2.1 或更新版本。项目构建不需要 C 编译器（`go-winfsp` 是纯 Go
+  DLL 调用，可使用 `CGO_ENABLED=0`）。
+- 默认网络模式只支持盘符挂载点（如 `X:`）。需要挂载到目录时加
+  `--network-mode=false`，该目录必须尚不存在，WinFsp 会创建临时 junction 并在
+  卸载时删除。
+- 挂载盘符必须空闲；工具会在挂载前检查，避免覆盖已有盘符。
+- 结束挂载按 `Ctrl+C`。命令行收到中断后会卸载并清理缓存和暂存文件。
+
+## 自动调优
+
+`--vfs-cache-mode` 等参数未显式指定时，会按存储后端能力自动选择。可用
+`--dry-run` 查看当前后端实际采用的 profile 和每个参数。
+
+| 自动 profile | 触发条件（按顺序） | 缓存模式 | 读取块 | 预读 | 预读上限 | 目录 TTL | 属性 TTL | 缓存上限 | 缓存保留 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `local` | `Local` 驱动 / 后端标记为本地 | `off` | 256 KiB | 0 | 无 | 1s | 1s | 无限制 | 不保留 |
+| `streaming` | 仅流式或不能范围读取（非本地） | `full` | 8 MiB | 32 MiB | 256 MiB | 5m | 1s | 20 GiB | 24h |
+| `generic` | 支持范围读取，但使用代理、`PreferProxy` 或 `NoCache` | `full` | 8 MiB | 32 MiB | 256 MiB | 5m | 1s | 20 GiB | 24h |
+| `cloud` | 其余普通云端/网络后端 | `full` | 4 MiB | 16 MiB | 64 MiB | 1m | 1s | 10 GiB | 24h |
+
+选择依据来自驱动的 `driver.Config`（`NoUpload`、`OnlyProxy`、`PreferProxy`、
+`NoCache`、`OnlyIndices`、`NoLinkURL`）和解析出的存储驱动名称，不依赖存储账号
+或固定驱动白名单。
+
+任何自动值都可以手动覆盖；显式传入的值优先于 profile，包括显式的 0：
+
+```powershell
+# 关闭磁盘缓存（本地后端自动值），并强制 32 KiB 读取块
+openlist.exe --data data mount media: X: --vfs-cache-mode off --vfs-read-chunk-size 32Ki
+
+# 云端强制关闭读缓存（要求后端支持 RangeReader/范围下载）并关闭元数据缓存
+openlist.exe --data data mount cloud: X: --vfs-cache-mode off --dir-cache-time 0 --attr-timeout 0
+
+# 云端改成 64 MiB 块、128 MiB 预读、缓存最多 4 GiB、1 小时后过期
+openlist.exe --data data mount cloud: X: --vfs-read-chunk-size 64Mi --vfs-read-ahead 128Mi `
+  --vfs-cache-max-size 4Gi --vfs-cache-max-age 1h
+
+# 强制只读，或自定义网络盘卷标
+openlist.exe --data data mount cloud: X: --read-only --volname MyCloud
+```
+
+### 参数说明
+
+大小参数支持 `B`、`K`/`Ki`、`M`/`Mi`、`G`/`Gi`、`T`/`Ti`（单字母与 IEC 后缀
+均按 1024 进制），也接受小数和 `off`。时间参数支持 Go 风格时长（`500ms`、
+`30s`、`1.5h` 等）以及 `d`、`w`，`off`/`0` 表示禁用或永不过期。
+
+| 参数 | 默认 | 含义 |
+| --- | --- | --- |
+| `--vfs-cache-mode` | `auto` | `auto`、`off`、`minimal`、`writes`、`full`。显式非 `auto` 值立即覆盖自动选择。 |
+| `--vfs-cache-max-size` | 随 profile | 磁盘缓存上限；`0`/`off` 不限。实际缓存按 LRU 逐块淘汰。 |
+| `--vfs-cache-max-age` | 随 profile | 缓存块年龄上限；`0`/`off` 永不过期。 |
+| `--vfs-cache-dir` | `<系统临时目录>/openlist-vfs` | 本次挂载的块缓存与待上传暂存目录。每次挂载使用独立会话目录，卸载时清理。 |
+| `--vfs-read-chunk-size` | 随 profile | 读块大小，也是 `full` 模式稀疏块缓存的文件块大小。 |
+| `--vfs-read-ahead` | 随 profile | 每次请求结束后异步预读的字节数；`0` 关闭预读。 |
+| `--vfs-read-chunk-size-limit` | 随 profile | 预读窗口上限；`0` 不限。 |
+| `--buffer-size` | 随 profile | 非 `full` 模式的单句柄内存读窗口；`0` 表示使用读块大小。 |
+| `--dir-cache-time` | 随 profile | 目录列表缓存时间；`0` 禁用。 |
+| `--attr-timeout` | 随 profile | 文件属性缓存时间；`0` 禁用。 |
+| `--network-mode` | `true` | 默认网络盘；`--network-mode=false` 挂成本地磁盘。 |
+| `--volname` | `OpenList` | 卷标/文件系统显示名；网络共享名的 UNC 后缀另含盘符。 |
+| `--read-only` | `false` | 强制只读。后端标记为 `NoUpload` 时自动只读。 |
+| `--dry-run` | `false` | 只解析后端和参数并打印，不创建挂载。 |
+
+`--debug` 是根命令已有全局开关，也会传给 WinFsp 调试日志。
+
+## 缓存、读写与并发行为
+
+- **`full`（云端/流式自动选择）**：按块稀疏文件缓存读取内容，使用引用计数和
+  singleflight 合并同一块的并发未命中，后台预读由 2 个固定 worker 和有限队列
+  执行。块只在完整收到后原子落入缓存；损坏、短读和失败不会当作缓存命中。
+  支持 LRU 上限、年龄过期、块失效代际，取消/关闭会中止并等待后台工作。
+- **`off` / `minimal` / `writes`**：读取绕过磁盘缓存，直接用后端的 RangeReader
+  读取。每个句柄复用一个小读窗口（同时受 `--buffer-size` 和
+  `--vfs-read-chunk-size-limit` 约束），避免把每次 64 KiB 系统调用都变成一次
+  网络请求。当前实现中这三种模式的写入都暂存到本地临时文件并整文件上传，
+  因此 `minimal`/`writes` 相比 `off` 不会限制写入。
+- **写入**：新文件或已存在文件的写句柄使用独立暂存文件；对已存在文件的部分
+  覆写会先读取原内容，再合并修改。`Flush`/`Sync` 或关闭句柄时调用后端 `Put`
+  上传完整文件，然后更新元数据缓存并清除该文件的读块缓存。上传由驱动完成，
+  因此只有实现 `Put`（及对应目录/重命名/删除接口）的存储才可写；只读存储自动
+  变成只读挂载。
+- **元数据**：目录列表和属性按 TTL 缓存，目录/属性读取使用 singleflight 合并。
+  VFS 的路径查找大小写不敏感，但返回和传递给后端的文件名保留真实大小写。
+  重命名、创建、删除和上传会失效对应缓存。
+- **重命名替换**：OpenList 各驱动对覆盖目标的行为不一致，因此适配层会先检查
+  目标并在需要时显式删除旧目标，再调用驱动的 `Move`/`Rename`。Windows 上
+  大小写-only 的重命名按源目标同一文件处理，不会先删除源文件。
+
+### 需要注意的语义
+
+- 目前只支持普通文件和目录；没有符号链接、扩展属性、ACL、稀疏文件或
+  Alternate Data Stream 语义。
+- `go-winfsp/gofs` 的 `SetBasicInfo` 当前返回 `ACCESS_DENIED`。修改时间
+  属性会显示服务端/上传时的时间；`Set-Content`、`Copy-Item`、cmd 复制、
+  Go `os.WriteFile` 等常规写入不受影响，但显式 `Set-ItemProperty LastWriteTime`
+  或 `attrib +r` 会失败。
+- 写提交发生在 WinFsp 的 `Close` 回调中。VFS 会把仍在暂存的活动写会话覆盖到
+  目录枚举、属性和读路径上，因此 `CloseHandle` 返回后立刻通过挂载点重开/枚举
+  也能看到新内容，不需要等待上传完成；真正卸载或直接观察后端时，提交会在
+  `Close` 回调执行后完成。需要强制提交时可先 `Flush`/`Sync`；`VFS.Close`
+  也会先尝试提交仍有脏数据的暂存会话再关闭缓存。
+- 跨目录重命名要求后端实现 `Move`；仅支持同目录 `Rename` 的驱动可能返回
+  “not implement”。
+- 缓存只在本次挂载会话内有效，卸载时删除；`--vfs-cache-max-age` 约束会话内
+  缓存块寿命，不用于跨会话恢复。外部修改同一文件且大小不变时，需要在 TTL 内
+  刷新属性或重新挂载才会丢弃旧缓存。
+- 相对 URL 资源需要配置 OpenList 的 `site_url`；返回绝对 URL 或原生
+  RangeReader 的驱动不需要。只读/代理驱动可能要求 OpenList HTTP 服务提供
+  URL 中的代理端点。
+
+## 实现位置
+
+| 文件 | 作用 |
+| --- | --- |
+| `cmd/mount.go` | rclone 风格 `mount` 子命令、参数解析与覆盖表和信号退出 |
+| `internal/mount/options.go` | 参数校验、显式覆盖和后端 profile 自动调优 |
+| `internal/mount/cache.go` | 并发、稀疏、带预读与容量/年龄回收的磁盘块缓存 |
+| `internal/mount/vfs.go` | Windows 无关的 VFS：元数据缓存、读写、重命名等 |
+| `internal/mount/backend_openlist.go` | 将 OpenList 驱动、`op.Link`、`RangeReader`、`Put` 接到挂载后端 |
+| `internal/mount/winfs_windows.go` | WinFsp/go-winfsp 挂载适配、盘符/网络共享名、卸载校验 |
+| `internal/mount/winfs_other.go` | 非 Windows 平台占位（编译可用、挂载返回明确错误） |
+
+## 测试
+
+自动测试：
+
+```powershell
+# 选项、缓存、VFS、真实 Local 驱动的 OpenList 后端集成测试
+go test -count=1 ./internal/mount
+
+# 竞态检测
+go test -race -count=1 ./internal/mount
+
+# 真实 WinFsp 挂载（会占用一个空闲盘符并在测试后卸载）
+$env:OPENLIST_WINFSP_E2E = '1'
+go test -count=1 -run '^TestWinFSP' -v ./internal/mount
+
+go test -count=1 -run 'TestParseMount' ./cmd
+go vet ./internal/mount ./cmd
+```
+
+注意：在当前 Go/Windows 环境中，`-race` 构建与真实 WinFsp 挂载同时运行时，
+POSIX 测试进程会在第一次访问挂载点的 `CreateFile` 调用处阻塞（栈停在
+`go-winfsp` 的 syscall callback）；请把上面的真实 WinFsp 测试用
+`CGO_ENABLED=0` 单独运行，`-race` 用于其余单元/集成测试。本次验证的 race
+测试均在未设置 `OPENLIST_WINFSP_E2E` 的情况下运行。
+
+`TestWinFSPEndToEnd` 使用真实 WinFsp 2.1 验证：默认网络盘
+（`DRIVE_REMOTE`、UNC DisplayRoot）、跨块随机读、整文件读、创建/覆写/删除、
+跨目录移动、写穿到后端、卸载后盘符释放，以及 `--network-mode=false`
+（`DRIVE_FIXED`）与带尾斜杠盘符的兼容。`TestWinFSPDirectoryReadOnly` 验证
+目录挂载点和只读强制。`TestOpenListBackendLocalRoundTrip` 使用真实
+`Local` 驱动（不是 mock）验证 `op.Link` 范围读取、`Put` 上传、跨目录
+重命名、大小写-only 重命名和子目录挂载范围。
+
+命令行手工冒烟测试（2026-12-22，Windows amd64 / WinFsp 2.1 SxS）同样验证了：
+`--dry-run` 的 local profile 自动选择；默认网络挂载后盘符类型为 4、UNC 为
+`\\OpenList\OpenList-Z`，可通过盘符创建/追加文件，Ctrl+C 后优雅卸载并落盘；
+`--network-mode=false` 加 `--vfs-cache-mode full` 时盘符类型为 3，显式缓存参数
+生效，写入后卸载仍保留在存储根目录中。

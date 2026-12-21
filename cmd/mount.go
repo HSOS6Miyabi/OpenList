@@ -1,0 +1,389 @@
+package cmd
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"math"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+	"unicode"
+
+	"github.com/OpenListTeam/OpenList/v4/cmd/flags"
+	"github.com/OpenListTeam/OpenList/v4/internal/bootstrap"
+	"github.com/OpenListTeam/OpenList/v4/internal/db"
+	"github.com/OpenListTeam/OpenList/v4/internal/mount"
+	"github.com/OpenListTeam/OpenList/v4/internal/op"
+	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
+)
+
+type mountCLI struct {
+	opts               mount.Options
+	cacheMode          string
+	cacheMaxSize       string
+	cacheMaxAge        string
+	readAhead          string
+	readChunkSize      string
+	readChunkSizeLimit string
+	bufferSize         string
+	dirCacheTime       string
+	attrTimeout        string
+	dryRun             bool
+}
+
+var mountCLIState mountCLI
+
+var MountCmd = &cobra.Command{
+	Use:   "mount <remote:path> <mountpoint>",
+	Short: "Mount an OpenList storage as a native Windows drive using WinFsp",
+	Long: `Mount an enabled OpenList storage through WinFsp, without an external rclone
+executable. The remote syntax follows rclone: <storage>:<path>, where <storage>
+is the OpenList mount path without its leading slash (the root storage is
+"root"). An OpenList absolute path such as /storage/subdir is also accepted.
+
+Examples:
+  openlist mount cloud: X:
+  openlist mount cloud:Documents O: --network-mode=false
+  openlist mount media: X: --vfs-cache-mode off --vfs-read-chunk-size 1Mi
+  openlist mount cloud: X: --dry-run
+
+The default network mode exposes a network drive; pass --network-mode=false to
+expose a local disk drive instead. By default, cache mode, chunk sizes,
+read-ahead and metadata TTLs are selected from the storage backend. Any of the
+--vfs-* or cache-related flags explicitly overrides the corresponding default.`,
+	Args: cobra.ExactArgs(2),
+	RunE: runMount,
+}
+
+func init() {
+	addMountFlags(MountCmd.Flags(), &mountCLIState)
+	RootCmd.AddCommand(MountCmd)
+}
+
+func addMountFlags(fs *pflag.FlagSet, c *mountCLI) {
+	c.opts = mount.DefaultOptions()
+	fs.StringVar(&c.cacheMode, "vfs-cache-mode", string(mount.CacheModeAuto),
+		"VFS cache mode: auto, off, minimal, writes or full (default auto, chosen from the backend)")
+	fs.StringVar(&c.cacheMaxSize, "vfs-cache-max-size", "",
+		"maximum VFS disk cache size, e.g. 10Gi (0/off = unlimited; default auto)")
+	fs.StringVar(&c.cacheMaxAge, "vfs-cache-max-age", "",
+		"maximum age of VFS disk cache entries, e.g. 24h or 7d (0/off = never expire; default auto)")
+	fs.StringVar(&c.opts.CacheDir, "vfs-cache-dir", c.opts.CacheDir, "directory for the VFS disk cache and staged uploads")
+	fs.StringVar(&c.readAhead, "vfs-read-ahead", "",
+		"extra bytes to read ahead per request, e.g. 16Mi (0 = disabled; default auto)")
+	fs.StringVar(&c.readChunkSize, "vfs-read-chunk-size", "",
+		"VFS read block size, e.g. 4Mi (default auto per backend)")
+	fs.StringVar(&c.readChunkSizeLimit, "vfs-read-chunk-size-limit", "",
+		"upper bound for the read-ahead window, e.g. 64Mi (0 = unlimited; default auto)")
+	fs.StringVar(&c.bufferSize, "buffer-size", "",
+		"per-handle buffer for direct-read modes, e.g. 1Mi (0 = use the read chunk size; default auto)")
+	fs.StringVar(&c.dirCacheTime, "dir-cache-time", "",
+		"how long directory listings are cached, e.g. 1m or 30s (0 = disabled; default auto)")
+	fs.StringVar(&c.attrTimeout, "attr-timeout", "",
+		"how long file attributes are cached, e.g. 1s (0 = disabled; default auto)")
+	fs.BoolVar(&c.opts.NetworkMode, "network-mode", true,
+		"expose the mount as a Windows network drive (default true); use --network-mode=false for a local drive")
+	fs.StringVar(&c.opts.VolumeName, "volname", c.opts.VolumeName, "volume label / filesystem name shown for the mount")
+	fs.BoolVar(&c.opts.ReadOnly, "read-only", false, "force the mount to be read-only")
+	fs.BoolVar(&c.dryRun, "dry-run", false, "resolve the storage and print effective tuning without mounting")
+}
+
+func runMount(cmd *cobra.Command, args []string) error {
+	c := &mountCLIState
+	opts := c.opts
+	opts.Remote = args[0]
+	opts.MountPoint = args[1]
+	opts.Debug = flags.Debug
+	opts.Explicit = make(map[string]bool)
+	changed := cmd.Flags()
+	for _, name := range []string{
+		"vfs-cache-mode", "vfs-cache-max-size", "vfs-cache-max-age", "vfs-cache-dir",
+		"vfs-read-ahead", "vfs-read-chunk-size", "vfs-read-chunk-size-limit", "buffer-size",
+		"dir-cache-time", "attr-timeout", "read-only", "network-mode", "volname", "debug",
+	} {
+		if changed.Changed(name) {
+			opts.Explicit[name] = true
+		}
+	}
+	opts.CacheMode = mount.CacheMode(strings.ToLower(strings.TrimSpace(c.cacheMode)))
+	var err error
+	if opts.Explicit["vfs-cache-max-size"] {
+		if opts.CacheMaxSize, err = parseMountSize(c.cacheMaxSize); err != nil {
+			return fmt.Errorf("--vfs-cache-max-size: %w", err)
+		}
+	}
+	if opts.Explicit["vfs-cache-max-age"] {
+		if opts.CacheMaxAge, err = parseMountDuration(c.cacheMaxAge); err != nil {
+			return fmt.Errorf("--vfs-cache-max-age: %w", err)
+		}
+	}
+	if opts.Explicit["vfs-read-ahead"] {
+		if opts.ReadAhead, err = parseMountSize(c.readAhead); err != nil {
+			return fmt.Errorf("--vfs-read-ahead: %w", err)
+		}
+	}
+	if opts.Explicit["vfs-read-chunk-size"] {
+		if opts.ReadChunkSize, err = parseMountSize(c.readChunkSize); err != nil {
+			return fmt.Errorf("--vfs-read-chunk-size: %w", err)
+		}
+	}
+	if opts.Explicit["vfs-read-chunk-size-limit"] {
+		if opts.ReadChunkSizeLimit, err = parseMountSize(c.readChunkSizeLimit); err != nil {
+			return fmt.Errorf("--vfs-read-chunk-size-limit: %w", err)
+		}
+	}
+	if opts.Explicit["buffer-size"] {
+		if opts.BufferSize, err = parseMountSize(c.bufferSize); err != nil {
+			return fmt.Errorf("--buffer-size: %w", err)
+		}
+	}
+	if opts.Explicit["dir-cache-time"] {
+		if opts.DirCacheTime, err = parseMountDuration(c.dirCacheTime); err != nil {
+			return fmt.Errorf("--dir-cache-time: %w", err)
+		}
+	}
+	if opts.Explicit["attr-timeout"] {
+		if opts.AttrTimeout, err = parseMountDuration(c.attrTimeout); err != nil {
+			return fmt.Errorf("--attr-timeout: %w", err)
+		}
+	}
+
+	bootstrap.Init()
+	defer bootstrap.Release()
+	storages, err := db.GetEnabledStorages()
+	if err != nil {
+		return fmt.Errorf("query enabled storages: %w", err)
+	}
+	resolved, err := mount.ResolveRemote(opts.Remote, storages)
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := op.LoadStorage(ctx, resolved.Storage); err != nil {
+		return fmt.Errorf("initialize storage %q: %w", mount.StorageRemoteName(&resolved.Storage), err)
+	}
+	storageDriver, err := op.GetStorageByMountPath(resolved.Storage.MountPath)
+	if err != nil {
+		return fmt.Errorf("get initialized storage: %w", err)
+	}
+	backend := mount.NewOpenListBackend(storageDriver, resolved.SubPath)
+	defer backend.Close()
+	if _, err := backend.Stat(ctx, "."); err != nil {
+		return fmt.Errorf("remote path %s:%s is not accessible: %w", mount.StorageRemoteName(&resolved.Storage), resolved.SubPath, err)
+	}
+	caps := backend.Capabilities()
+	effective, err := opts.Resolve(caps)
+	if err != nil {
+		return err
+	}
+	out := cmd.OutOrStdout()
+	printEffective := func() {
+		fmt.Fprintf(out, "remote: %s (%s: %s, path %s)\n", opts.Remote, caps.Name, resolved.Storage.Driver, resolved.SubPath)
+		fmt.Fprintf(out, "profile: %s\n", effective.Profile)
+		fmt.Fprintf(out, "vfs-cache-mode: %s (requested %s)\n", effective.CacheMode, opts.CacheMode)
+		fmt.Fprintf(out, "vfs-cache-dir: %s\n", effective.CacheDir)
+		fmt.Fprintf(out, "vfs-cache-max-size: %s\n", formatMountBytes(effective.CacheMaxSize, "unlimited"))
+		fmt.Fprintf(out, "vfs-cache-max-age: %s\n", formatMountDuration(effective.CacheMaxAge, "never expires"))
+		fmt.Fprintf(out, "vfs-read-chunk-size: %s\n", formatMountBytes(effective.ReadChunkSize, "unlimited"))
+		fmt.Fprintf(out, "vfs-read-chunk-size-limit: %s\n", formatMountBytes(effective.ReadChunkSizeLimit, "unlimited"))
+		fmt.Fprintf(out, "vfs-read-ahead: %s\n", formatMountBytes(effective.ReadAhead, "disabled"))
+		fmt.Fprintf(out, "buffer-size: %s\n", formatMountBytes(effective.BufferSize, "disabled"))
+		fmt.Fprintf(out, "dir-cache-time: %s\n", formatMountDuration(effective.DirCacheTime, "disabled"))
+		fmt.Fprintf(out, "attr-timeout: %s\n", formatMountDuration(effective.AttrTimeout, "disabled"))
+		fmt.Fprintf(out, "read-only: %t\n", effective.ReadOnly)
+		fmt.Fprintf(out, "network-mode: %t\n", effective.NetworkMode)
+		fmt.Fprintf(out, "volname: %s\n", effective.VolumeName)
+	}
+	if c.dryRun {
+		printEffective()
+		enc := json.NewEncoder(out)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(map[string]any{
+			"effective": effective,
+			"backend":   caps,
+		})
+		return nil
+	}
+	vfs, err := mount.NewVFS(backend, effective)
+	if err != nil {
+		return err
+	}
+	defer vfs.Close()
+	settings := mount.MountSettings{
+		MountPoint:  opts.MountPoint,
+		NetworkMode: effective.NetworkMode,
+		VolumeName:  effective.VolumeName,
+		Debug:       effective.Debug,
+		ReadOnly:    effective.ReadOnly,
+	}
+	handle, err := mount.MountFS(vfs, settings)
+	if err != nil {
+		return err
+	}
+	printEffective()
+	mode := "local disk"
+	if effective.NetworkMode {
+		mode = "network"
+	}
+	fmt.Fprintf(out, "mounted %s at %s as %s drive; press Ctrl+C to unmount\n", opts.Remote, opts.MountPoint, mode)
+	<-ctx.Done()
+	if err := handle.Unmount(); err != nil {
+		return fmt.Errorf("unmount %s: %w", opts.MountPoint, err)
+	}
+	fmt.Fprintf(out, "unmounted %s\n", opts.MountPoint)
+	return nil
+}
+
+// parseMountSize parses rclone-like byte sizes. Single-letter and IEC
+// suffixes are binary, matching rclone's SizeSuffix flags.
+func parseMountSize(s string) (int64, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, fmt.Errorf("empty size")
+	}
+	if strings.EqualFold(s, "off") {
+		return 0, nil
+	}
+	if s == "0" {
+		return 0, nil
+	}
+	lower := strings.ToLower(s)
+	i := 0
+	for i < len(lower) && (unicode.IsDigit(rune(lower[i])) || lower[i] == '.') {
+		i++
+	}
+	if i == 0 {
+		return 0, fmt.Errorf("invalid size %q", s)
+	}
+	numStr := lower[:i]
+	suffix := strings.TrimSpace(lower[i:])
+	var num float64
+	if _, err := fmt.Sscanf(numStr, "%g", &num); err != nil || math.IsNaN(num) || math.IsInf(num, 0) {
+		return 0, fmt.Errorf("invalid size %q", s)
+	}
+	mult := float64(1)
+	switch suffix {
+	case "", "b", "byte", "bytes":
+	case "k", "kb", "ki", "kib":
+		mult = 1 << 10
+	case "m", "mb", "mi", "mib":
+		mult = 1 << 20
+	case "g", "gb", "gi", "gib":
+		mult = 1 << 30
+	case "t", "tb", "ti", "tib":
+		mult = 1 << 40
+	case "p", "pb", "pi", "pib":
+		mult = 1 << 50
+	default:
+		return 0, fmt.Errorf("unknown size suffix %q", suffix)
+	}
+	val := num * mult
+	if val > float64(math.MaxInt64) || val < 0 {
+		return 0, fmt.Errorf("size %q out of range", s)
+	}
+	return int64(val + 0.5), nil
+}
+
+// parseMountDuration accepts Go durations plus day/week units commonly used
+// with rclone. "off" means zero (which the VFS interprets as disabled or
+// never-expiring depending on the field).
+func parseMountDuration(s string) (time.Duration, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, fmt.Errorf("empty duration")
+	}
+	if strings.EqualFold(s, "off") {
+		return 0, nil
+	}
+	if s == "0" {
+		return 0, nil
+	}
+	neg := strings.HasPrefix(s, "-")
+	body := strings.TrimPrefix(strings.TrimPrefix(s, "-"), "+")
+	if body == "" {
+		return 0, fmt.Errorf("invalid duration %q", s)
+	}
+	var total float64
+	for len(body) > 0 {
+		i := 0
+		for i < len(body) && (unicode.IsDigit(rune(body[i])) || body[i] == '.') {
+			i++
+		}
+		if i == 0 {
+			return 0, fmt.Errorf("invalid duration %q", s)
+		}
+		var v float64
+		if _, err := fmt.Sscanf(body[:i], "%g", &v); err != nil {
+			return 0, fmt.Errorf("invalid duration %q", s)
+		}
+		body = body[i:]
+		j := 0
+		for j < len(body) && unicode.IsLetter(rune(body[j])) {
+			j++
+		}
+		if j == 0 {
+			return 0, fmt.Errorf("invalid duration %q: missing unit", s)
+		}
+		unit := strings.ToLower(body[:j])
+		body = body[j:]
+		var mult time.Duration
+		switch unit {
+		case "ns":
+			mult = time.Nanosecond
+		case "us", "µs":
+			mult = time.Microsecond
+		case "ms":
+			mult = time.Millisecond
+		case "s":
+			mult = time.Second
+		case "m":
+			mult = time.Minute
+		case "h":
+			mult = time.Hour
+		case "d":
+			mult = 24 * time.Hour
+		case "w":
+			mult = 7 * 24 * time.Hour
+		default:
+			return 0, fmt.Errorf("unknown duration unit %q", unit)
+		}
+		total += v * float64(mult)
+	}
+	if total > float64(math.MaxInt64) {
+		return 0, fmt.Errorf("duration %q out of range", s)
+	}
+	d := time.Duration(total)
+	if neg {
+		d = -d
+	}
+	return d, nil
+}
+
+func formatMountBytes(v int64, zero string) string {
+	if v == 0 {
+		return zero + " (0)"
+	}
+	units := []string{"B", "KiB", "MiB", "GiB", "TiB"}
+	f := float64(v)
+	i := 0
+	for f >= 1024 && i < len(units)-1 {
+		f /= 1024
+		i++
+	}
+	if i == 0 {
+		return fmt.Sprintf("%d B", v)
+	}
+	return fmt.Sprintf("%.2f %s (%d bytes)", f, units[i], v)
+}
+
+func formatMountDuration(v time.Duration, zero string) string {
+	if v == 0 {
+		return zero + " (0s)"
+	}
+	return v.String()
+}

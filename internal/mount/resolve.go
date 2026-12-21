@@ -1,0 +1,112 @@
+package mount
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/OpenListTeam/OpenList/v4/internal/model"
+	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
+)
+
+// ResolvedRemote identifies one enabled OpenList storage and a subdirectory
+// inside it. SubPath is an actual driver path (leading slash, cleaned).
+type ResolvedRemote struct {
+	Storage model.Storage
+	SubPath string
+	Remote  string
+}
+
+// StorageRemoteName returns the short, rclone-style remote name for an
+// OpenList storage. OpenList mount paths are unique, so they are natural
+// remote names: "/drive" -> "drive", and "/" -> "root".
+func StorageRemoteName(st *model.Storage) string {
+	name := strings.Trim(utils.FixAndCleanPath(st.MountPath), "/")
+	if name == "" {
+		return "root"
+	}
+	return name
+}
+
+// ResolveRemote parses rclone-style "remote:path" or an OpenList absolute
+// path such as "/drive/subdir". The returned SubPath is relative to the
+// selected storage's root and always starts with "/".
+func ResolveRemote(remote string, storages []model.Storage) (*ResolvedRemote, error) {
+	remote = strings.TrimSpace(remote)
+	if remote == "" {
+		return nil, fmt.Errorf("remote is required (use storage:path, for example onedrive: or onedrive:Documents)")
+	}
+	if name, sub, ok := strings.Cut(remote, ":"); ok {
+		name = strings.Trim(name, "/")
+		if name == "" {
+			// An empty remote is ambiguous unless there is exactly one
+			// configured storage. It is useful for scripted single-storage use.
+			if len(storages) != 1 {
+				return nil, fmt.Errorf("empty remote name is only allowed with exactly one storage; got %d", len(storages))
+			}
+			return resolved(&storages[0], sub, remote)
+		}
+		matches := make([]*model.Storage, 0, 1)
+		for i := range storages {
+			if strings.EqualFold(StorageRemoteName(&storages[i]), name) {
+				matches = append(matches, &storages[i])
+			}
+		}
+		if len(matches) == 0 {
+			return nil, fmt.Errorf("storage %q is not configured or is disabled (available: %s)", name, remoteNames(storages))
+		}
+		if len(matches) > 1 {
+			return nil, fmt.Errorf("storage remote name %q is ambiguous; rename one mount path", name)
+		}
+		return resolved(matches[0], sub, remote)
+	}
+
+	if !strings.HasPrefix(remote, "/") {
+		return nil, fmt.Errorf("invalid remote %q: use rclone syntax storage:path or an OpenList path starting with /", remote)
+	}
+	want := utils.FixAndCleanPath(remote)
+	var best *model.Storage
+	bestLen := -1
+	for i := range storages {
+		mp := utils.FixAndCleanPath(storages[i].MountPath)
+		if want == mp || mp == "/" || strings.HasPrefix(want, strings.TrimSuffix(mp, "/")+"/") {
+			if len(mp) > bestLen {
+				best = &storages[i]
+				bestLen = len(mp)
+			}
+		}
+	}
+	if best == nil {
+		return nil, fmt.Errorf("no enabled storage covers path %q (available: %s)", remote, remoteNames(storages))
+	}
+	mp := strings.TrimSuffix(utils.FixAndCleanPath(best.MountPath), "/")
+	sub := strings.TrimPrefix(want, mp)
+	if sub == "" {
+		sub = "/"
+	}
+	return resolved(best, sub, remote)
+}
+
+func resolved(st *model.Storage, sub, original string) (*ResolvedRemote, error) {
+	if st.Disabled {
+		return nil, fmt.Errorf("storage %q is disabled", StorageRemoteName(st))
+	}
+	// The colon syntax mirrors rclone: "remote:dir/file". Backslashes are
+	// accepted for convenience on Windows. Clean before joining so remote
+	// subpaths can never escape the mounted storage root.
+	sub = strings.ReplaceAll(sub, "\\", "/")
+	clean := utils.FixAndCleanPath("/" + strings.TrimLeft(sub, "/"))
+	return &ResolvedRemote{Storage: *st, SubPath: clean, Remote: original}, nil
+}
+
+func remoteNames(storages []model.Storage) string {
+	if len(storages) == 0 {
+		return "(none)"
+	}
+	names := make([]string, 0, len(storages))
+	for i := range storages {
+		names = append(names, StorageRemoteName(&storages[i]))
+	}
+	sort.Strings(names)
+	return strings.Join(names, ", ")
+}

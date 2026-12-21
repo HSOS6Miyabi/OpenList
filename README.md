@@ -114,6 +114,7 @@ Thank you for your support and understanding of the OpenList project.
 - [x] Offline download
 - [x] Copy files between two storage
 - [x] Multi-thread downloading acceleration for single-thread download/stream
+- [x] Native Windows drive mounting through WinFsp (`openlist mount`, rclone-style flags, backend-aware cache tuning, local or network drive)
 
 ## Document
 
@@ -121,6 +122,7 @@ Thank you for your support and understanding of the OpenList project.
 - 🌏 [CN Mirror](https://doc.oplist.org.cn)
 - ⚖️ [Terms of Use](https://doc.oplist.org/terms)
 - 🔒 [Privacy Policy](https://doc.oplist.org/privacy)
+- 🪟 [WinFsp native mount guide (Chinese)](./docs/winfsp-mount.md)
 
 ## Demo
 
@@ -172,4 +174,3 @@ We sincerely thank the author [Xhofe](https://github.com/Xhofe) of the original 
 Thanks goes to these wonderful people:
 
 [![Contributors](https://contrib.rocks/image?repo=OpenListTeam/OpenList)](https://github.com/OpenListTeam/OpenList/graphs/contributors)
-

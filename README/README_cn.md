@@ -114,6 +114,7 @@ OpenList 是一个由 OpenList 团队独立维护的开源项目，遵循 AGPL-3
 - [x] 离线下载
 - [x] 跨存储复制文件
 - [x] 单文件多线程下载/流式加速
+- [x] 基于 WinFsp 的 Windows 原生盘符挂载（`openlist mount`，兼容 rclone 风格参数，按存储后端自动优化缓存，可选本地盘或网络盘）
 
 ## 文档
 
@@ -121,6 +122,7 @@ OpenList 是一个由 OpenList 团队独立维护的开源项目，遵循 AGPL-3
 - 🌏 [中国镜像](https://doc.oplist.org.cn)
 - ⚖️ [使用条款](https://doc.oplist.org/terms)
 - 🔒 [隐私政策](https://doc.oplist.org/privacy)
+- 🪟 [WinFsp 原生挂载文档](../docs/winfsp-mount.md)
 
 ## Demo
 
