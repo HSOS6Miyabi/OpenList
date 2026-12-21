@@ -22,6 +22,11 @@ var wpsAuthExpiredResults = map[string]struct{}{
 	"loginrequired":     {},
 	"tokeninvalid":      {},
 	"invalidtoken":      {},
+	"tokenexpired":      {},
+	"invalidwpssid":     {},
+	"poptokeninvalid":   {},
+	"sessionidnotexist": {},
+	"invalidgrant":      {},
 	"invalidsessionid":  {},
 	"invalidsession":    {},
 	"sessionexpired":    {},
@@ -48,7 +53,7 @@ func wpsResponseAuthExpired(resp *resty.Response) bool {
 		}
 		if status == http.StatusForbidden {
 			msg := strings.ToLower(result.Msg)
-			for _, marker := range []string{"login again", "not login", "session expired", "token invalid", "unauthorized"} {
+			for _, marker := range []string{"login again", "not login", "session expired", "token invalid", "token expired", "invalid token", "unauthorized"} {
 				if strings.Contains(msg, marker) {
 					return true
 				}
