@@ -49,6 +49,10 @@ info:
       status: memory-ciphertext-scan-negative
       scan: "PID 10424 ~394MB readable memory (1836 regions) searched for frame8 prefix f232b6585a462854c811ea54fc8eb1aa and frame10 prefix 830bbdd748965c6e2a37f36ff360282e: zero hits. Only one connector JSON with EncryptInfo exists (token 5b3c..., not capture field7 fc779...); other Token JSONs are account cache (idToken/refreshToken), no EncryptInfo."
       conclusion: "Captured frame8/10 ciphertext is not retained in wpscloudsvr memory; memory Key/Iv cannot pair with captured ciphertext. Need connector response and frame8 from the same fresh login/reconnect window."
+    round19:
+      status: encryptinfo-via-use_encrypt-confirmed
+      connector_flag: "GET /api/v1/connectors?protocol=tcp&use_encrypt=1 returns Connectors+Token+Timeout+is_mark_chan+EncryptInfo{AlgorithmType:1,Key:<32 hex>,Iv:<16 hex>}; without use_encrypt (or with encrypt=1 / encrypttype=1) EncryptInfo is absent."
+      consequence: "The Token and EncryptInfo Key/Iv in one response belong to the same new session; native src/wps/cloudpush.rs now requests use_encrypt=1, parses EncryptInfo and completes unencrypted Auth against the returned Token (live result OK, algorithm=1, key hex len 32, iv hex len16). Next is AES-CBC frame8/10 encryption/decryption."
 servers:
   - url: https://login.psvr.wps.cn
     description: Default/legacy connector service; returns UDP connectors.

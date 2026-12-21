@@ -503,3 +503,12 @@ Thrift compact 解析 consume 全部 229 字节（首字节 `18 00`：field 1，
 - 结果：**0 个 frame8/frame10 密文命中**（无 528/656 字节缓冲保留）；`Token`/`EncryptInfo` 仅命中一份实体 connector JSON（Token 与抓包 field7 不一致，Key/Iv 见 §11.5）；另找到若干账号缓存 JSON（`idToken`/`refreshToken`/`ksoSid` 等，少量已脱敏到 `scan_ciphertext_mem.py` 输出），无其他 `EncryptInfo`。
 - 证据：`Temp\cloudpush-probe\memory_ciphertext_scan.json`、`scan_ciphertext_mem.py`、`memory_encryptinfo.json`。
 - 结论：进程内存已不保留抓包当次的密文/EncryptInfo；无法用现有内存 Key/Iv 与 frame8 配对。下一步必须在**新登录/重连的同一窗口**内同时抓取 connector 响应（或立即读内存）与对应的 frame8，再做 AES-CBC 解密。
+
+### 11.7 Connector 返回 EncryptInfo 的实测开关（2026-12-22 02:26）
+
+**关键发现**：connector 请求加查询参数 `use_encrypt=1` 后，线上立即返回加密参数。实测 `GET https://login.psvr.wps.cn/api/v1/connectors?protocol=tcp&use_encrypt=1`（正确 Cookie+client 三个请求头）HTTP200 的 JSON 增加 `EncryptInfo`：
+`{"AlgorithmType":1,"Key":"<32 hex>","Iv":"<16 hex>"}`，同时仍返回 `Connectors/Token/Timeout/is_mark_chan`。不加 `use_encrypt` 或传 `encrypt=1`/`encrypttype=1` 均不返回该字段；曾试 `auth-key` 头但非关键。因一次 connector 请求的 Token/Key/Iv 属于同一会话，后续只需用该次 Token 的 Auth + 同一 Key/Iv，即可针对新连接解密/加密 frame8/10，不再依赖进程内存。
+
+CloudSync `wps-cloudpush-probe` 已改为请求 `use_encrypt=1` 并解析 `EncryptInfo`；live 返回：
+`{"protocol":"tcp","endpoint":"124.70.93.189:11111","result":"OK","auth_bytes":262,"encryption_algorithm":1,"encryption_key_hex_len":32,"encryption_iv_hex_len":16}`。
+说明连接器、加密参数获取、未加密 Auth 握手已在独立 Rust 客户端中闭环；剩余是用该 Key/Iv 构造 frame8（解密值为 AES-CBC）并解析业务帧/推送事件。
