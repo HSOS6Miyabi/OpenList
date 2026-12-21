@@ -1035,6 +1035,20 @@ def build() -> None:
             "report": "../08-upload-resume-conflict-protocol.md",
             "status": _overlay.get("info", {}).get("description", "").strip(),
         }
+    SPEC.setdefault("x-wps-research", {})["implementation-status-2026-12-22"] = {
+        "implemented_live": [
+            "rapid upload", "native multipart block upload with conservative part cache",
+            "file history list/download/recover CLI", "optimistic fver/fsize/fsha recheck",
+            "CloudPush connector + use_encrypt=1 EncryptInfo + unencrypted Auth handshake",
+        ],
+        "skipped_documented_non_blocking": {
+            "fcsync_update": "HTTP403 NotSupportFcsyncUpload for PDF, uploaded DOCX, native PPTX and campus account; no patch ticket, not enabled.",
+            "checkConflictBeforeCommit2Server": "internal Yunkit RPC arguments/atomicity not captured; client uses pre-upload and pre-commit metadata recheck.",
+            "cloudpush_subscription": "outer AES-256-CBC frame8/frame10 decrypted; 336B SoftBus register.body remains a separate encrypted layer; HTTP events cursor remains the active trigger.",
+            "zero_retransmit_cache": "best-effort state/wps-block-cache.json + stale-session clear and fresh retry.",
+            "history_gui": "CLI/library only.",
+        },
+    }
 
     def normalize_schema_examples(value):
         # OpenAPI 3.0 Schema Objects use singular `example`, not JSON Schema `examples`.

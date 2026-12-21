@@ -1,5 +1,7 @@
 # WPS 365 驱动逆向研究文档
 
+> **当前落地边界（非阻塞）**：已实现并 live 验证 rapid upload、原生 multipart block 上传与保守分片缓存、文件历史 `list/download/recover`、更新前乐观 `fver/fsize/fsha` 复核、CloudPush connector + `use_encrypt=1` EncryptInfo + 未加密 Auth 握手。`fcsync_update` 在当前账号、PDF/DOCX/真实 PPTX 上均返回 `NotSupportFcsyncUpload`（未取得补丁票）；`checkConflictBeforeCommit2Server` 内部 RPC 需原生抓包，由客户端乐观复核替代；CloudPush 外层 AES-256-CBC 配对解密已成功，但内层 SoftBus `register.body` 尚未解出，因此不接入推送事件源，继续使用原生 HTTP events 游标。以上均已标记为跳过/未启用，不阻塞同步功能。
+
 本研究针对本机安装的 WPS Office 与 OpenList WPS 驱动的真实行为，目标是回答三个问题：
 
 1. 截图中展示的 WPS 365 是独立的网页端，还是桌面客户端？团队文档与凭据续期分别由哪一层负责？
