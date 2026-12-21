@@ -237,6 +237,9 @@ x-kso-platform-type: pc
 | --- | --- | --- |
 | 2026-12-21 23:34 | `GET https://drive.wps.cn/api/v5/files/rapidupload?size=12345&md5=<32×0>&sha1=<40×0>&sha256=<64×0>` + 新会话 `Cookie` + `x-kso-app-name: pc-office` 等 WPS 客户端头 | **HTTP 403** `{"result":"fileNotExists","msg":"文件(夹)不存在"}`。说明 GET 路由存在、假哈希按 miss (`fileNotExists`) 返回；HTTP 状态非 200 是正常业务 miss |
 | 同上 | 同 query 改 `POST` + `Content-Type: application/json`、body `{}` | **HTTP 404** `{"result":"ok"}`。不是 rapid 的正常命中入口；支持使用 GET |
+| 2026-12-21 23:47 | 用已有 4,510,618B PDF 的 `size/md5/sha1/sha256` GET `rapidupload` | **HTTP 200 命中**：`{"etag":"<MD5>","key":"<SHA1>","result":"ok","store":"obscn"}`；MD5 与文件 etag 一致、key 与 SHA1 一致 |
+| 同上 | 临时文件夹中 `PUT create_update`（含 `with_rapid:true` 的 body）→ 用 rapid 三字段直接 `POST /api/v5/files/file` commit | create_update 返回普通上传票据（`rapid_upload_checksums:["md5","sha1","sha256"]`）；直接 commit 200 返回完整 fileinfo（新 ID、fver1、fsize/fsha 匹配）；列表可见该文件。随后 batch/delete 清理测试文件夹 |
+| 2026-12-21 23:53 | CloudSync release/debug 代码按上述流程集成后，用新文件夹和已有 PDF 副本执行真实 `wps --once` | **PASS**：日志 `ACTIVITY uploaded rapid-copy.pdf size=4510618`；远端列出一个新 file ID、fver1、fsize4510618、fsha `<PDF SHA1>`；测试文件夹已清理 |
 | 未做 | `fcsync_update` live、block live、冲突强触发 | 本轮未执行，避免在未验证请求体/响应形状时创建远端上传会话；所有字段为 native-static |
 
 安全：Cookie 仅从 `D:\Users\azusa\AppData\Local\Temp\cloudsync-wps-login3\session_cookie.txt` 读取到进程内，未打印；探测只发送 GET/无副作用 POST，未创建/修改远端对象。

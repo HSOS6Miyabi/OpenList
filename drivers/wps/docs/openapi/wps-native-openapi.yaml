@@ -576,7 +576,9 @@ paths:
                 type: object
                 additionalProperties: true
       x-confidence: native-static
-      x-runtime-validation: not exercised with with_rapid this round
+      x-runtime-validation: 'rapid hit path live-verified 2026-12-21: create_update accepted with_rapid:true and md5/sha1/sha256;
+        direct commit using rapid etag/key/store returned matching fileinfo. Rapid miss falls back to ordinary PUT object
+        -> commit.'
       x-evidence:
       - builder VA 0x103424xx-0x103428b1 inserts group_id, parent_id, name, sha1, sha256, size, mac, tried_store, with_rapid;
         with_rapid is boolean at VA 0x103428b1
@@ -4109,8 +4111,9 @@ paths:
               schema:
                 $ref: '#/components/schemas/WpsResultError'
       x-confidence: verified (route) + native-static (fields)
-      x-runtime-validation: live-miss-verified 2026-12-21 (HTTP 403 result=fileNotExists); POST same URL returned HTTP 404
-        {"result":"ok"} so use GET
+      x-runtime-validation: 'live-verified 2026-12-21: miss HTTP403 result=fileNotExists; existing 4.5MB PDF hashes returned
+        HTTP200 {etag:<md5>,key:<sha1>,result:ok,store:obscn}; CloudSync reused the rapid hit with a real new upload. POST
+        same URL returned 404 so use GET.'
       x-evidence:
       - query format strings size=%1, &md5=%1, &sha1=%1, &sha256=%1 at VA 0x1034377a/0x103437f4/0x1034385f/0x103438ca and
         0x1034809c-0x10348224
@@ -10263,7 +10266,8 @@ x-wps-research:
 
       Derived from qingbangong.dll 12.1.0.20784 (SHA-256 ea6c610fc236d723a8ae273202854cc4d7a52fa9659502bb0e69087e3259343c)
 
-      by reading Qt QJsonObject builders/parsers; rapidupload GET route live-probed read-only (miss only).
+      by reading Qt QJsonObject builders/parsers; rapidupload GET live-verified for both miss and hit; rapid hit direct commit
+      verified live.
 
       Confidence: verified = live; native-static = QJson builder/parser + string refs; hypothesis = inferred; unknown = not
       recovered.
