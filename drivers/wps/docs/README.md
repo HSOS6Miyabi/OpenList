@@ -19,6 +19,7 @@
 - [06-live-probe-results.md](06-live-probe-results.md)：真实登录后的只读端点演练结果（含支持/404/403/方法纠错）、2026-12-21 事件形状与 cloudpush connector/配置探测、logintcp/logintcpnv 负结果及未验证边界（明确持久推送通道未 live 测试），以及本轮测试发现并修复的账户续期主机、Cookie 轮换问题。
 - [07-cloudpush-protocol.md](07-cloudpush-protocol.md)：WPS CloudPush 原生推送协议（`cloudpushsdk.dll` / `qingbangong`）：connector 请求头与 `protocol` 查询参数实测、CDN 配置、帧格式、Thrift Compact、`KAuth` 与 `KCloudChannelEncrypt`、`folderHasChange` 信号归属及 Rust 实现/桥接可行性；附独立草稿 [openapi/wps-cloudpush-openapi.yaml](openapi/wps-cloudpush-openapi.yaml)（OpenAPI 3.1，connector/CDN 端点）。
 - [08-upload-resume-conflict-protocol.md](08-upload-resume-conflict-protocol.md)：上传协议校正与深入分析（`fcsync_update` 请求/响应、`rapidupload` GET、`with_rapid` 位置、block create/part/merge/续传 `.cache`、`checkConflictBeforeCommit2Server` 的 RPC 边界、`fileVerConflict`/本地版本比较）；附 [openapi/wps-upload-protocol-extra.yaml](openapi/wps-upload-protocol-extra.yaml)，并已叠加进主 OpenAPI（替换旧候选字段，不把未验证算法伪装为已实现）。
+- [09-file-history-protocol.md](09-file-history-protocol.md)：WPS 上游文件历史版本 API 实测与 CloudSync `wps-history` 集成（列表、详情、历史版本签名下载校验、恢复）；OpenAPI 中四个 histories 路由已标 `verified-live`。
 
 ## 证据标记
 

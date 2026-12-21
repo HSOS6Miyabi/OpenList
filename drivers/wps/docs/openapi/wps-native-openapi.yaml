@@ -4720,7 +4720,7 @@ paths:
     get:
       tags:
       - Files & Folders
-      summary: List historical versions
+      summary: List historical versions (newest first; current version has id 0)
       operationId: fileHistoriesList
       servers:
       - *id003
@@ -4734,7 +4734,7 @@ paths:
           type: string
       - name: groupid
         in: query
-        required: false
+        required: true
         description: Group context
         schema:
           type: string
@@ -4759,16 +4759,18 @@ paths:
                 $ref: '#/components/schemas/NativeFreeformResponse'
         default:
           $ref: '#/components/responses/WpsErrorResponse'
-      x-confidence: native-static
+      x-confidence: verified-live
       x-evidence:
       - qingbangong.dll raw 0x1580ce0,0x1580f50,0x1682d??; params offset,count,groupid.
-      x-runtime-validation: not exercised by this research
+      x-runtime-validation: 'live-verified 2026-12-21: GET histories?groupid=<gid>&offset=0&count=20 returned HTTP200 histories[]
+        newest-first: current fver3 id0 plus old fver2 id452917389721 and fver1 id452913551111; each has fileid,fver,fsize,mtime,fsha,store,devicename,reason,creator/modifier,tag_info.
+        Response schema in docs/09-file-history-protocol.md.'
       x-http-method-confidence: inferred unless stated in evidence
   /api/v3/files/{file_id}/histories/{version_id}:
     get:
       tags:
       - Files & Folders
-      summary: Get one historical version metadata
+      summary: Get one historical version metadata (version_id is opaque history id, not fver)
       operationId: fileHistoryDetail
       servers:
       - *id003
@@ -4783,7 +4785,13 @@ paths:
       - name: version_id
         in: path
         required: true
-        description: History version id
+        description: History version id (opaque nonzero id from histories list; 0/fver returns 403 InvalidArgument)
+        schema:
+          type: string
+      - name: groupid
+        in: query
+        required: true
+        description: Group context
         schema:
           type: string
       responses:
@@ -4795,10 +4803,11 @@ paths:
                 $ref: '#/components/schemas/NativeFreeformResponse'
         default:
           $ref: '#/components/responses/WpsErrorResponse'
-      x-confidence: native-static
+      x-confidence: verified-live
       x-evidence:
       - qingbangong.dll raw 0x1682db8
-      x-runtime-validation: not exercised by this research
+      x-runtime-validation: 'live-verified 2026-12-21: HTTP200 {history:{Id,UserId,GroupId,Name,Size,CTime,MTime,StoreType,Version,BinFSha,HexSha1},devicename,creator,modifier,tag_info};
+        missing groupid returned 403 InvalidArgument; using fver or id0 as path returned 403/404.'
       x-http-method-confidence: inferred unless stated in evidence
   /api/v3/files/{file_id}/histories/{version_id}/download:
     get:
@@ -4822,6 +4831,12 @@ paths:
         description: History version id
         schema:
           type: string
+      - name: groupid
+        in: query
+        required: true
+        description: Group context
+        schema:
+          type: string
       responses:
         '200':
           description: Observed success response
@@ -4831,16 +4846,18 @@ paths:
                 $ref: '#/components/schemas/DownloadTicket'
         default:
           $ref: '#/components/responses/WpsErrorResponse'
-      x-confidence: native-static
+      x-confidence: verified-live
       x-evidence:
       - qingbangong.dll raw 0x157b834 /0x157ce34
-      x-runtime-validation: not exercised by this research
+      x-runtime-validation: 'live-verified 2026-12-21: HTTP200 {fileinfo:{url,signed query,sha1,md5(observed equal to sha1
+        in this response),store,real_store,...},result:ok}; signed URL needs no WPS Cookie. GET blob returned HTTP200, 19
+        bytes, SHA1 matched history; missing groupid returned 403 InvalidArgument.'
       x-http-method-confidence: inferred unless stated in evidence
   /api/v3/files/{file_id}/histories/{version_id}/recover:
     post:
       tags:
       - Files & Folders
-      summary: Restore a historical version
+      summary: Restore a historical version as a new/current revision
       operationId: fileHistoryRecover
       servers:
       - *id003
@@ -4858,6 +4875,12 @@ paths:
         description: History version id
         schema:
           type: string
+      - name: groupid
+        in: query
+        required: true
+        description: Group context
+        schema:
+          type: string
       requestBody:
         required: true
         content:
@@ -4873,10 +4896,13 @@ paths:
                 $ref: '#/components/schemas/NativeFreeformResponse'
         default:
           $ref: '#/components/responses/WpsErrorResponse'
-      x-confidence: native-static
+      x-confidence: verified-live
       x-evidence:
       - qingbangong.dll raw 0x15803d0
-      x-runtime-validation: not exercised by this research
+      x-runtime-validation: 'live-verified 2026-12-21: POST .../recover?groupid=<gid> JSON {} returned HTTP200 top-level fileinfo-like
+        object with id0,fileid,fver4 (previous current fver3),fsize19/fsha=old fver2 content; subsequent v5 listing showed
+        fver4 with restored SHA1. Restoring content identical to current did not bump observed fver. Old versions require
+        opaque history id, not fver.'
       x-http-method-confidence: inferred unless stated in evidence
   /api/v5/statistics/client/download:
     post:
