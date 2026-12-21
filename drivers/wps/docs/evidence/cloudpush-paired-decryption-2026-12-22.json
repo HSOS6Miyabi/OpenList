@@ -1,0 +1,11 @@
+{
+  "date": "2026-12-22",
+  "source": "native campus login capture wps-campus-login-snapshot.pcapng + wpscloudsvr PID15524 memory",
+  "session_token_prefix": "6937caf4",
+  "auth": {"msg_type": "0x1c05", "result": "OK", "reply_len": 123},
+  "encryption": {"AlgorithmType": 1, "cipher": "AES-256-CBC", "padding": "PKCS7", "key_encoding": "ASCII bytes of 32-char hex Key", "iv_encoding": "ASCII bytes of 16-char hex Iv"},
+  "frame8": {"msg_type": "0x7", "msg_id": 2, "cipher_len": 528, "plaintext_len": 514, "plaintext_shape": "JSON", "operation": "register", "ver": 1, "header": {"X-report": 0}, "body": "base64 of 336-byte binary (structure unknown)"},
+  "frame10": {"msg_type": "0x1c00", "msg_id": 2, "cipher_len": 656, "plaintext_len": 641, "plaintext_shape": "Thrift compact map", "field1": {"content_type": "json", "upmsgtype": "7"}, "field2": "base64 of 604 bytes = JSON ack_status"},
+  "ack_status": {"ver": 1, "operation": "ack_status", "body": "base64 opaque", "header": {"X-report": 0}},
+  "reencrypt_attempt": {"result": "timeout after 5s", "note": "Fresh use_encrypt=1 Token/Key/Iv Auth OK; captured register plaintext re-encrypted under new key (528B ciphertext) and sent as msg_type 7/msg_id 2 got no reply. Register body likely session-bound."}
+}
