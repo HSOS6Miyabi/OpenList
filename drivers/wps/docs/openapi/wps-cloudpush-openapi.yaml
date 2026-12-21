@@ -53,6 +53,9 @@ info:
       status: encryptinfo-via-use_encrypt-confirmed
       connector_flag: "GET /api/v1/connectors?protocol=tcp&use_encrypt=1 returns Connectors+Token+Timeout+is_mark_chan+EncryptInfo{AlgorithmType:1,Key:<32 hex>,Iv:<16 hex>}; without use_encrypt (or with encrypt=1 / encrypttype=1) EncryptInfo is absent."
       consequence: "The Token and EncryptInfo Key/Iv in one response belong to the same new session; native src/wps/cloudpush.rs now requests use_encrypt=1, parses EncryptInfo and completes unencrypted Auth against the returned Token (live result OK, algorithm=1, key hex len 32, iv hex len16). Next is AES-CBC frame8/10 encryption/decryption."
+      static: "KCloudChannelEncrypt wrapper holds algorithm object at [ecx], Key at [ecx+8], Iv at [ecx+0xc]; Alg=1 vtable 0x1004f610 -> KAesCbcEncrypt (RTTI). encrypt/decrypt at 0x10031bf0/0x10031b40 pass these QByteArrays to algorithm virtual methods (hex/length transform still un-recovered). KCloudNotify::sendData plaintext skip list observed: 0x1c00, 0x2001, 0x1c03 and type returned by 0x10009290."
+      decrypt: "Fresh use_encrypt=1 Key/Iv on captured frame8/10 still bad decrypt (Key/Iv are per-request/session; captured token differs)."
+      next: "Auth with fresh use_encrypt=1 Token (field7), then synthesize/probe msg_type 0x7 body; recover msg_type 0x7 plaintext Thrift from KConnection::_send/sendData call chain."
 servers:
   - url: https://login.psvr.wps.cn
     description: Default/legacy connector service; returns UDP connectors.
