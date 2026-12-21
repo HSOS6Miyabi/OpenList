@@ -1,0 +1,37 @@
+{
+  "date": "2026-12-22",
+  "capture": "D:\\Users\\azusa\\AppData\\Local\\Temp\\cloudpush-native-handshake.pcapng",
+  "interpretation": {"header_version": 3, "header_len": 25, "intranet_flag_byte": 1, "note": "All four payload frames from native WPS use TCP header version 3 / hdrlen 25 (intranet layout), not v1/24."},
+  "frames": [
+    {"frame": 4, "dir": "client->server", "tcp_payload_len": 254, "header": {"magic": "0x4b837900", "version": 3, "header_len": 25, "body_len": 229, "msg_type": "0x1c05", "msg_id": 1, "extra_byte_0x18": 1}, "body": "Thrift compact struct (11 fields, no truncation)", "fields": [
+      {"id": 1, "type": "string", "len": 0, "value": "", "label_guess": "appid?"},
+      {"id": 2, "type": "string", "len": 32, "value": "<redacted 32-hex>", "label_guess": "opaque hex id / possibly device/auth"},
+      {"id": 3, "type": "string", "len": 10, "value": "wps-office", "label_guess": "clientType"},
+      {"id": 4, "type": "string", "len": 2, "value": "pc", "label_guess": "clientChannel/device type"},
+      {"id": 5, "type": "string", "len": 14, "value": "00051.00000720", "label_guess": "build/dist id"},
+      {"id": 6, "type": "string", "len": 12, "value": "12.1.0.20784", "label_guess": "clientVersion"},
+      {"id": 7, "type": "string", "len": 32, "value": "<redacted 32-hex; THIS FIELD MUST BE CURRENT CONNECTOR Token>", "label_guess": "authToken"},
+      {"id": 8, "type": "map", "len": 0, "value": {}, "label_guess": "extend"},
+      {"id": 9, "type": "string", "len": 44, "value": "<redacted base64; decodes to 32-hex>", "label_guess": "accountDeviceId (base64)"},
+      {"id": 10, "type": "string", "len": 4, "value": "<redacted base64; decodes to ASCII WVM>", "label_guess": "accountDeviceName?"},
+      {"id": 11, "type": "string", "len": 56, "value": "<redacted base64; decodes to UUID-...>", "label_guess": "roamingDeviceId (base64)"}
+    ]},
+    {"frame": 6, "dir": "server->client", "tcp_payload_len": 122, "header": {"magic": "0x4b837900", "version": 3, "header_len": 25, "body_len": 97, "msg_type": "0x1c00", "msg_id": 1, "extra_byte_0x18": 1}, "body": {"field1_map": {"content_type": "text", "channel_name": "tcp_<client-ip>:<ephemeral-port>_<timestamp>_<random>_hw"}, "field2_string": "OK"}},
+    {"frame": 8, "dir": "client->server", "tcp_payload_len": 553, "header": {"magic": "0x4b837900", "version": 3, "header_len": 25, "body_len": 528, "msg_type": "0x7", "msg_id": 2, "extra_byte_0x18": 1}, "body": "528 bytes = 33*16; random; not valid Thrift compact; likely encrypted (AES-CBC)"},
+    {"frame": 10, "dir": "server->client", "tcp_payload_len": 681, "header": {"magic": "0x4b837900", "version": 3, "header_len": 25, "body_len": 656, "msg_type": "0x1c00", "msg_id": 2, "extra_byte_0x18": 1}, "body": "656 bytes = 41*16; random; not valid Thrift compact; likely encrypted (AES-CBC)"}
+  ],
+  "replay": {
+    "send_exact_frame4_to_124.70.93.189:11111": {"reply_len": 141, "msg_type": "0x1c00", "msg_id": 1, "field2_result": "Client uid check fail"},
+    "send_exact_frame4_to_123.249.42.199:11111": {"reply_len": 142, "msg_type": "0x1c00", "msg_id": 1, "field2_result": "Client uid check fail"},
+    "replace_field2_with_current_connector_token": {"reply_len": 141, "field2_result": "Client uid check fail"},
+    "replace_field7_with_current_connector_token": {"reply_len": 122, "field2_result": "OK"},
+    "replace_field2_and_field7_with_current_token": {"reply_len": 122, "field2_result": "OK"},
+    "conclusion": "Field 7 is authToken. Fresh connector Token + captured Auth structure is accepted by live server (HTTP-equivalent OK)."
+  },
+  "encryption": {
+    "static_origin": "KLoginService::_doForSuc parses connector JSON EncryptInfo: AlgorithmType (int), Key (string), Iv (string) [strings at 0x1004ef5c 'AlgorithmType', 0x1004e888 'Key', 0x1004ef6c 'Iv'] and KCloudNotify::onLoginServiceFinished calls KCloudChannelEncrypt::init(AlgorithmType, Key, Iv) at 0x10018e80.",
+    "current_live_connector": "Our connector requests returned only Connectors/Token/Timeout/is_mark_chan; no EncryptInfo (tested login.psvr and logintcp, protocols tcp/udp, several client-chan/client-type).",
+    "native_capture": "Frames 8/10 bodies are multiples of 16 and unparseable as Thrift; AES-CBC plausible. Tried AES-128/192/256-CBC with 100 key/IV pairs from frame4 fields (ASCII/hex/base64-decoded, zero IV, body-prefix IV): no printable plaintext. Key/Iv likely from EncryptInfo, which was not captured. RSA-OAEP may be unused in this exchange; no 256-byte RSA blob in frame4.",
+    "next": "Capture native connector HTTPS response (or admin tshark with TLS keylog) to obtain EncryptInfo.Key/Iv; then AES-CBC decrypt frames 8/10 and/or forge encrypted continuation. Or replay auth-success connection and send captured frame8/10; server may use per-session key so old ciphertext unlikely to decrypt."
+  }
+}
