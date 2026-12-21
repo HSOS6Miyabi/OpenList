@@ -240,6 +240,8 @@ x-kso-platform-type: pc
 | 2026-12-21 23:47 | 用已有 4,510,618B PDF 的 `size/md5/sha1/sha256` GET `rapidupload` | **HTTP 200 命中**：`{"etag":"<MD5>","key":"<SHA1>","result":"ok","store":"obscn"}`；MD5 与文件 etag 一致、key 与 SHA1 一致 |
 | 同上 | 临时文件夹中 `PUT create_update`（含 `with_rapid:true` 的 body）→ 用 rapid 三字段直接 `POST /api/v5/files/file` commit | create_update 返回普通上传票据（`rapid_upload_checksums:["md5","sha1","sha256"]`）；直接 commit 200 返回完整 fileinfo（新 ID、fver1、fsize/fsha 匹配）；列表可见该文件。随后 batch/delete 清理测试文件夹 |
 | 2026-12-21 23:53 | CloudSync release/debug 代码按上述流程集成后，用新文件夹和已有 PDF 副本执行真实 `wps --once` | **PASS**：日志 `ACTIVITY uploaded rapid-copy.pdf size=4510618`；远端列出一个新 file ID、fver1、fsize4510618、fsha `<PDF SHA1>`；测试文件夹已清理 |
+| 2026-12-22 00:13 | CloudSync 更新路径实现上传前/commit 前 metadata `fver/fsize/fsha` 复核（未改变协议） | 主/mock/Cloud Files 回归通过；非服务端原子条件提交，RPC 入参仍未恢复 |
+| 2026-12-22 00:16 | 临时文件夹 `POST /api/v5/files/upload/block`，`file_id:"0", group_id, parent_id, name, hash, size, tried_store:[]`；4B 与 8MiB 明文负载 | 均 HTTP403 `BelowMultipartUploadMinSize`（`低于分块上传文件大小最低限制`）；证明 block create 请求体被接受且服务端有最小大小门槛；需更大文件/正确阈值继续 live。临时文件夹已清理 |
 | 未做 | `fcsync_update` live、block live、冲突强触发 | 本轮未执行，避免在未验证请求体/响应形状时创建远端上传会话；所有字段为 native-static |
 
 安全：Cookie 仅从 `D:\Users\azusa\AppData\Local\Temp\cloudsync-wps-login3\session_cookie.txt` 读取到进程内，未打印；探测只发送 GET/无副作用 POST，未创建/修改远端对象。
