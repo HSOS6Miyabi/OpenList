@@ -477,3 +477,5 @@ Thrift compact 解析 consume 全部 229 字节（首字节 `18 00`：field 1，
 - 下一步：抓原生 connector 的 HTTPS 响应（或浏览器/curl 登录态下带 WPS 真实请求头的 `EncryptInfo`），取 `AlgorithmType/Key/Iv` 后 AES-CBC 解密 frame8/10；或重放 Auth 成功连接并发送抓到的 frame8 看是否返回可识别错误（本轮时间已到，未及）。
 
 **追加管理员抓包尝试（2026-12-22 02:00–02:03）**：取得管理员权限后用 Wireshark 抓 Bridge 接口 TCP 443/11111 全量、登录 connector 主机以及 loopback SOCKS 端口，同时在启动 WPS 前设置 `SSLKEYLOGFILE`。TLS keylog 可成功解密 WPS 的 HTTPS（365.kdocs/account/clouddoc 等），但从完整捕获中未找到 `login.psvr` / `logintcp` 的 SNI、`Connectors` 响应或 `EncryptInfo` 字样，说明重启后原生客户端复用了缓存 connector/token，本轮没有重新拉取 connector JSON。因此 Key/Iv 仍缺失；需要触发一次真正的登录/connector 刷新（例如退出并重新登录新账号）后抓 connector 响应，或 hook `KLoginService::_doForSuc` 打印 EncryptInfo 字段。
+
+**尝试强制重新登录（2026-12-22 02:08–02:17）**：新账号 `neko@nwafu.edu.cn` 通过官方网页登录成功（`/api/v3/islogin` 返回 ok），但映射到同一 WPS userid1662033382；用新 Cookie 请求 fcsync 仍为 `NotSupportFcsyncUpload`。在管理员权限下成功操作原生 WPS 账号中心并选择退出登录（清空账号登录态），随后原生登录窗体（西北农林科技大学校园账号登录）输入邮箱/邮箱前缀及密码均提示“该账号非备用账号或用户名密码有误”/触发滑块验证仍未成功登录；本次登出期间抓到的 14.8MB 全流量仍无 `psvr`/`Connectors`/`EncryptInfo` 明文响应。因此 connector 的 `EncryptInfo` 尚未拿到；下一步需原生校园账号可接受的身份或 hook `KLoginService::_doForSuc`/`KCloudChannelEncrypt::init` 直接取 Key/Iv。
