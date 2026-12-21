@@ -244,6 +244,7 @@ x-kso-platform-type: pc
 | 2026-12-22 00:16 | 临时文件夹 `POST /api/v5/files/upload/block`，`file_id:"0", group_id, parent_id, name, hash, size, tried_store:[]`；4B 与 8MiB 明文负载 | 均 HTTP403 `BelowMultipartUploadMinSize`（`低于分块上传文件大小最低限制`）；证明 block create 请求体被接受且服务端有最小大小门槛；需更大文件/正确阈值继续 live。临时文件夹已清理 |
 | 2026-12-22 00:28 | 已有 PDF fcsync 探测：`PUT /api/v5/files/upload/fcsync_update`，上述 builder 字段但 `accept_fcsync_versions`/`secure_guid`/`mb_guid`/`mb_info_guid` 为空 | HTTP400 `InvalidArgument: value of required argument can't not be empty`；说明至少这些参数服务端要求非空 |
 | 同上 | 填 `accept_fcsync_versions:"1"|"2"|"1,2"`、三个 guid 为32位十六进制、`unlimited_size:false` | `"1.0"`/`"v1"` → HTTP400 `invalid int: AcceptFcsyncVersions`；`"1"`/`"2"`/`"1,2"` → HTTP403 `NotSupportFcsyncUpload: 文件不支持增量上传操作`（该 PDF 内容/类型不支持 fcsync，非路由/参数错误）。未提交/修改远端文件 |
+| 2026-12-22 01:00 | 新建最小 `.docx`（ZIP/OpenXML，通过 CloudSync 普通上传，fver1/875B），修改本地内容后用相同 fcsync 请求探测 | 三种 `accept_fcsync_versions` 仍 HTTP403 `NotSupportFcsyncUpload`。说明 fcsync 不是对所有 Office 文件默认启用；可能需要原生客户端创建的文件元数据/策略开关或受支持服务端类型。未获得补丁票，不能继续 live patch 阶段；测试目录已清理 |
 | 2026-12-22 00:30 | 分块上传（block）全链路 live | 见 [10-block-multipart-live-protocol.md](10-block-multipart-live-protocol.md) 与 CloudSync 实现；20MiB 上传通过 |
 | 未做 | `fcsync_update` live、block live、冲突强触发 | 本轮未执行，避免在未验证请求体/响应形状时创建远端上传会话；所有字段为 native-static |
 
