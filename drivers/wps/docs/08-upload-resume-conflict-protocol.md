@@ -245,6 +245,7 @@ x-kso-platform-type: pc
 | 2026-12-22 00:28 | 已有 PDF fcsync 探测：`PUT /api/v5/files/upload/fcsync_update`，上述 builder 字段但 `accept_fcsync_versions`/`secure_guid`/`mb_guid`/`mb_info_guid` 为空 | HTTP400 `InvalidArgument: value of required argument can't not be empty`；说明至少这些参数服务端要求非空 |
 | 同上 | 填 `accept_fcsync_versions:"1"|"2"|"1,2"`、三个 guid 为32位十六进制、`unlimited_size:false` | `"1.0"`/`"v1"` → HTTP400 `invalid int: AcceptFcsyncVersions`；`"1"`/`"2"`/`"1,2"` → HTTP403 `NotSupportFcsyncUpload: 文件不支持增量上传操作`（该 PDF 内容/类型不支持 fcsync，非路由/参数错误）。未提交/修改远端文件 |
 | 2026-12-22 01:00 | 新建最小 `.docx`（ZIP/OpenXML，通过 CloudSync 普通上传，fver1/875B），修改本地内容后用相同 fcsync 请求探测 | 三种 `accept_fcsync_versions` 仍 HTTP403 `NotSupportFcsyncUpload`。说明 fcsync 不是对所有 Office 文件默认启用；可能需要原生客户端创建的文件元数据/策略开关或受支持服务端类型。未获得补丁票，不能继续 live patch 阶段；测试目录已清理 |
+| 2026-12-22 01:17 | 对真实 WPS 既有演示文稿 `苏武.pptx`（id410587359817，80,567,611B，已下载且 SHA1 与远端 fsha 一致）用当前 full_checksums+accept_fcsync_versions=1 再试 fcsync_update | 仍 HTTP403 `NotSupportFcsyncUpload`；三种已测文件（现有 PDF、CloudSync 上传 docx、真实 WPS pptx）均未获补丁票。推测该账号/版本服务端未开 fcsync 灰度，或需原生上传会话/策略参数；需要能触发 fcsync 的客户端抓包继续。未改动远端文件 |
 | 2026-12-22 00:30 | 分块上传（block）全链路 live | 见 [10-block-multipart-live-protocol.md](10-block-multipart-live-protocol.md) 与 CloudSync 实现；20MiB 上传通过 |
 | 未做 | `fcsync_update` live、block live、冲突强触发 | 本轮未执行，避免在未验证请求体/响应形状时创建远端上传会话；所有字段为 native-static |
 
