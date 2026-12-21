@@ -2,7 +2,7 @@
 openapi: 3.0.3
 info:
   title: WPS 365 native client protocol (reverse-engineered)
-  version: 12.1.0.20784-research.3
+  version: 12.1.0.20784-research.4
   description: Evidence-annotated catalogue of WPS account, drive, team-document and synchronization HTTP interfaces. It is
     intended for protocol research and OpenList driver development, not as a claim that every route is a supported public
     API. Each operation carries x-evidence, x-confidence and x-runtime-validation. Operations tagged 'verified-live' were
