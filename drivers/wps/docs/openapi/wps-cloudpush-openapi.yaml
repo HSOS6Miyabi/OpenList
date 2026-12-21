@@ -31,6 +31,14 @@ info:
       timeouts. Both TCP endpoints show no banner and reject TLS ClientHello
       (WinError 10054), confirming a plaintext framed protocol. pktmon/netsh
       trace both require elevation. Still negative; see report section 10.4.
+    native-capture-2026-12-22:
+      status: auth-replay-ok / encrypted-frame8-keys-pending
+      header: "TCP version 3, header_len 25 (intranet layout), 1 extra byte at 0x18"
+      auth_request: "frame 4 client -> server: msg_type=0x1c05, msg_id=1, Thrift Auth 11 fields; field7=authToken; field3=wps-office; field4=pc; field5=00051.00000720; field6=12.1.0.20784"
+      auth_ack: "frame 6 server -> client: msg_type=0x1c00, msg_id=1, field1 map {content_type:text, channel_name:tcp_<ip>:<port>_<ts>_<rand>_hw}, field2='OK'"
+      replay: "exact frame4 with field7 replaced by current connector Token -> field2 'OK'; without replacement -> 'Client uid check fail'. Field 7 is authToken."
+      crypto: "frame8 client msg_type=0x7 msg_id=2 body=528B; frame10 server msg_type=0x1c00 msg_id=2 body=656B; both multiples of 16 and not Thrift -> likely AES-CBC. Key/Iv are connector EncryptInfo.Key/Iv (static parser confirmed); our live connector responses lacked EncryptInfo, so frame8/10 not yet decrypted."
+      evidence: "Temp/cloudpush-probe/native_handshake_sanitized.json; report section 11"
 servers:
   - url: https://login.psvr.wps.cn
     description: Default/legacy connector service; returns UDP connectors.
@@ -190,9 +198,11 @@ components:
         is_mark_chan: { type: integer, examples: [0], description: Meaning unknown. }
         EncryptInfo:
           type: object
-          description: Optional in binary parser; absent in current live responses. Contains at least AlgorithmType.
+          description: Optional in binary parser; absent in current live responses. When present, provides the symmetric channel cipher parameters; KCloudChannelEncrypt::init(AlgorithmType, Key, Iv) is called with them. Key/Iv are typically strings (possibly hex/base64).
           properties:
             AlgorithmType: { type: integer, enum: [1, 2, 3], description: "KCloudChannelEncrypt algorithm: 1/2/3 -> AES-CBC/RC4/3DES-CBC (mapping inferred)." }
+            Key: { type: string, description: "Static parser reads JSON object key length 3 'Key'; symmetric key material. Treat as secret." }
+            Iv: { type: string, description: "Static parser reads JSON object key length 2 'Iv'; initialisation vector." }
           additionalProperties: true
     LoginParams:
       type: object

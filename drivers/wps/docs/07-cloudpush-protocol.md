@@ -426,3 +426,54 @@ UDP 解析校验（`0x1001a9ff`–`0x1001aa78`）：magic 必须等于 `0x4b8379
 - **TCP 套接字行为**：两个 endpoint 连接后均无 banner；用 `ssl.wrap_socket` 发 TLS ClientHello（SNI `logintcp.wps.cn` / `push.psvr.wps.cn` / `login.psvr.wps.cn`）均在发送后收到 `WinError 10054`（远端关闭），**判定 11111 为明文帧协议，不是 TLS**。超时不是由于 TLS 包装缺失。
 - **抓包权限**：`pktmon` 与 `netsh trace start capture=yes` 均提示需要管理员/elevation（当前非管理员），本轮仍未能抓取 WPS 现有 TCP 流。
 - **当前判断**：`msgId` 初值并非障碍；更可能是 InitSession/Auth 的 Thrift 结构（或外层 `Message` 包装）与字段号仍是错的，或服务端只对真实客户端/特定时机（如已注册会话/源端口）回复。下一步仍以管理员抓包/调试器 hook 为最高优先级；否则需从 `0x1001bb00` 完整还原 Thrift 写入顺序与字段号（本轮时间不足）。
+
+---
+
+## 11. 原生 TCP 握手抓包解码（2026-12-22 夜，订正先前假设）
+
+管理员抓包：`D:\Users\azusa\AppData\Local\Temp\cloudpush-native-handshake.pcapng`（6604B，WPS 原生登录会话；`tshark` 位于 `C:\Program Files\Wireshark\tshark.exe`）。四个 payload 帧均使用 **TCP 头 version=3、header_len=25（内网布局，+0x18 多 1 字节，实际值 1）**；此前探针用 v1/24 是错误方向之一。完整的脱敏字段表、报文参数和重放结果已存 `Temp\cloudpush-probe\native_handshake_sanitized.json`，原始帧在 `native_frames.tsv`。
+
+### 11.1 帧级事实（`tcp.stream==0`，来源 10.105.10.241:49291 → 124.70.93.189:11111）
+
+| 帧 | 方向 | 总长 | body_len | msg_type | msg_id | 关键内容 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 4 | C→S | 254 | 229 | **`0x1c05`** | 1 | Thrift compact **Auth 请求**（11 字段，见 11.2） |
+| 6 | S→C | 122 | 97 | **`0x1c00`** | 1 | field1 map `{content_type:"text", channel_name:"tcp_<clientip>:<port>_<ts>_<rand>_hw"}`；field2 string **`"OK"`**（认证成功；失败时此字段为 `Client uid check fail` 等） |
+| 8 | C→S | 553 | 528 | **`0x7`** | 2 | 528=33×16 字节随机体；不是合法 Thrift compact；推测为 **AES-CBC 加密帧**（密钥交换后的首个加密消息） |
+| 10 | S→C | 681 | 656 | **`0x1c00`** | 2 | 656=41×16 字节随机体；同样非 Thrift；推测为加密应答 |
+
+> 订正：之前把“认证请求”?假设为 `0x1c00`；实际**客户端 Auth 请求是 `0x1c05`**，`0x1c00` 是服务端 ack/应答的类型。`0x1c05` 需补入实现的发送分支。
+
+### 11.2 Frame 4 Auth 的精确 Thrift Compact 字段（逐字节解析，无截断）
+
+Thrift compact 解析 consume 全部 229 字节（首字节 `18 00`：field 1，type string，长度 0）。字段均为 string，除 field 8 是空 map：
+
+| 字段号 | 类型 | 长度 | 值（脱敏说明） | 推断语义 |
+| --- | --- | --- | --- | --- |
+| 1 | string | 0 | `""` | appid（空） |
+| 2 | string | 32 | `<32 位十六进制，已脱敏>` | 不透明 hex 标识（可能与 uid/auth 相关） |
+| 3 | string | 10 | **`wps-office`** | clientType |
+| 4 | string | 2 | **`pc`** | clientChannel / 设备形态 |
+| 5 | string | 14 | **`00051.00000720`** | build/dist id |
+| 6 | string | 12 | **`12.1.0.20784`** | clientVersion |
+| 7 | string | 32 | `<32 位十六进制，已脱敏；**必须是当前 connector 返回的 Token**>` | **authToken**（已由重放证实） |
+| 8 | map | 0 | `{}` | extend |
+| 9 | string | 44 | `<base64；解码为 32 位 hex，已脱敏>` | accountDeviceId（base64 包装） |
+| 10 | string | 4 | `<base64；解码为 ASCII "WVM"，已脱敏>` | accountDeviceName?（base64） |
+| 11 | string | 56 | `<base64；解码为 UUID-939A...，已脱敏>` | roamingDeviceId（base64） |
+
+字段 3/4/5/6 的字面值不是秘密；2/7/9/10/11 具体值在原始抓包/`native_frames.tsv` 中，报告不复制。字段号 3/4/5/6 与 9/10/11 的语义命名是结合 `.rdata` 中 `Auth` 字段名（`appid, clientType, clientChannel, clientVersion, authToken, extend, accountDeviceId, accountDeviceName, roamingDeviceId`，VA 0x1004f408 起）的**推断**；field 7 = authToken 已由在线重放证实。
+
+### 11.3 在线重放验证（已成功）
+
+把抓到的 frame 4 原样重放到 `124.70.93.189:11111` 与 `123.249.42.199:11111`，服务端均回 141/142 字节、`msg_type=0x1c00`、`msg_id=1`、field2 = `"Client uid check fail"`（旧 Token 已过期但帧格式/IDL 正确）。将 **field 7** 替换为**当前** connector `Token` 后重放，服务端回 122 字节、field2 = **`"OK"`**；仅替换 field 2 仍报 `Client uid check fail`；同时替换 2 与 7 也 `OK`。→ **框架/字段号已验证，Auth 可用当前 Token 通过在线认证。** 原型见 `Temp\cloudpush-probe\replay_frame4_token.py`（读取抓包模板并以当前 Token 替换 field 7）。本项未写出 Cookie/Token。
+
+### 11.4 Frame 8/10 加密判定与 Key/Iv 来源（尚未闭环）
+
+- Frame 8 体：528 字节 = 33×16；Frame 10：656 = 41×16。两者用通用 Thrift compact 解析很快在随机字节处失败（首字节分别为 `f2`/`83`，读出的 type 为 2/13 等不合法组合）。结合导入表（AES-CBC/RC4/3DES + RSA-OAEP）与长度对齐，**推断为 AES-CBC 密文**（PKCS#7 填充）；RSA-OAEP 在这些帧中未见 256 字节 RSA 密文，可能仅用于别处/加密通道初始化；本轮四帧内没有直接可识别的 RSA 密钥交换字段。
+- 静态确认 **`EncryptInfo` 的字段是 `AlgorithmType`、`Key`、`Iv`**：`KLoginService::_doForSuc` 在 `0x1002a4a9` 读取 connector JSON 的 `EncryptInfo`；`0x1002a4fc`–`0x1002a65c` 读取 `AlgorithmType` (int) 与长度 3/2 的键名（原始字节 `Key` @0x1004e888、`Iv` @0x1004ef6c），写入 `KLoginService+0x5c/0x60/0x64`；随后 `KCloudNotify::onLoginServiceFinished` 在 `0x10018e80` 调用 `KCloudChannelEncrypt::init(AlgorithmType, Key, Iv)`。即**对称 Key/Iv 是服务端在 connector JSON 的 `EncryptInfo` 中下发的**（Alg=1 推定为 AES-CBC）。
+- **但**本轮多次请求 `login.psvr`/`logintcp`（tcp/udp，多种 `client-type/client-chan`）均只返回 `Connectors/Token/Timeout/is_mark_chan`，**没有 `EncryptInfo`**；当前在线 connector 默认不开启该字段。原生抓包中的 WPS 使用了某个带 `EncryptInfo` 的会话/下发（或另一 host/auth-key 分支），未抓到其 HTTP 响应。
+- 尝试以 frame 4 字段作为 AES Key/Iv 穷举：100 组候选（`f2/f7/f9` 的 ASCII、hex 解码、base64 解码；zero IV、字段前 16 字节、frame8 前 16 字节作 IV；AES-128/192/256-CBC）→ 未得到可打印明文。故 Key/Iv 很可能来自缺失的 `EncryptInfo`，不是 Auth 字段直接值。
+- 下一步：抓原生 connector 的 HTTPS 响应（或浏览器/curl 登录态下带 WPS 真实请求头的 `EncryptInfo`），取 `AlgorithmType/Key/Iv` 后 AES-CBC 解密 frame8/10；或重放 Auth 成功连接并发送抓到的 frame8 看是否返回可识别错误（本轮时间已到，未及）。
+
+**追加管理员抓包尝试（2026-12-22 02:00–02:03）**：取得管理员权限后用 Wireshark 抓 Bridge 接口 TCP 443/11111 全量、登录 connector 主机以及 loopback SOCKS 端口，同时在启动 WPS 前设置 `SSLKEYLOGFILE`。TLS keylog 可成功解密 WPS 的 HTTPS（365.kdocs/account/clouddoc 等），但从完整捕获中未找到 `login.psvr` / `logintcp` 的 SNI、`Connectors` 响应或 `EncryptInfo` 字样，说明重启后原生客户端复用了缓存 connector/token，本轮没有重新拉取 connector JSON。因此 Key/Iv 仍缺失；需要触发一次真正的登录/connector 刷新（例如退出并重新登录新账号）后抓 connector 响应，或 hook `KLoginService::_doForSuc` 打印 EncryptInfo 字段。
