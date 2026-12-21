@@ -31,7 +31,7 @@ wpscloudsvr.exe + qingbangong.dll + ksyncengine.dll
 
 - `wpscloudsvr.exe`（PID 40896）由主 `wps.exe` 启动，命令行 `/qingbangong /start_from=qingipc … silentautologin`。
 - 已加载：`addons\qing\qingbangong.dll`、`qingipc.dll`、`addons\ksyncengine\ksyncengine.dll`、`addons\ksoftbus\ksoftbus.dll`、`addons\ksoftbuscore\ksoftbuscore.dll`、`kaccountsdk.dll`、`kqingaccountsdk.dll`、`qingnse.dll`、`qingbatchupload.dll`、`kdownload.dll`、`kwpsserver.dll`（来自 `%APPDATA%\Kingsoft\wps_international\addons\pool\win-i386\kwpsserver_3.1.0.8253\`）、`kccsdk.dll/kccservice.dll`、`kcefwebview.dll`、`jscefserviceipc.dll`。
-- `cloudpushsdk.dll` 位于 `addons\cloudpushsdk\cloudpushsdk.dll`（458,112 字节，SHA-256 `c4dfcf3a…4ceb`）；`qingbangong` 动态加载 `CloudNotifyManagerInstance` 并调用 `KCloudPushBizSdkInstance::registerPush`，推送代理包括 `KDirectPushMsgAgent`/`KCloudFileoplogAgent`/`KCloudDocAgent`。该模块不在上一条早期模块快照中，属后续静态分析补入；未对连接做 live 验证。
+- `cloudpushsdk.dll` 位于 `addons\cloudpushsdk\cloudpushsdk.dll`（458,112 字节，SHA-256 `c4dfcf3a…4ceb`）；`qingbangong` 动态加载 `CloudNotifyManagerInstance` 并调用 `KCloudPushBizSdkInstance::registerPush`，推送代理包括 `KDirectPushMsgAgent`/`KCloudFileoplogAgent`/`KCloudDocAgent`。该模块不在上一条早期模块快照中，属后续静态分析补入；connector/配置 HTTP 已 live 验证，持久 TCP/UDP 通道未 live 验证。
 - 实际同步根配置：`%LOCALAPPDATA%\kingsoft\WPS Cloud Files\userdata\qing\filecache\configbackup\config_<userid>` 包含 `syncFileRoot`、`cacheFileRoot`；本机分别指向 `WPS Cloud Files\<userid>` 与隐藏缓存目录 `.‌<userid>`。另观察到 `WPSDrive\<userid>` 下的 `WPS云盘` 与企业云盘目录，说明客户端正在同步/缓存账户文件。
 - `userdata\qing\config.ini` 的 `[General] autologin=1`；注册表 `HKCU\Software\Kingsoft\wpscloud\userinfo` 有活动账号、`autologin`/登录状态。
 - `%APPDATA%\kingsoft\kaccountsdk\tokenTable.ini` 可见不透明 `IdentifierKey=…` 形式令牌缓存；另有加密账户数据与 CEF Cookie 数据库。内容未解密，不应把磁盘 token 当作可移植凭据。
@@ -257,10 +257,10 @@ _fetchLocalDiff          读取本地 VFS/文件系统差异
 
 ### 6.6 原生云端推送（cloudpushsdk）与拉取回退
 
-以下为 `cloudpushsdk.dll`（`addons\cloudpushsdk\cloudpushsdk.dll`，458,112 字节，SHA-256 `c4dfcf3a193626370d51bebde21eb73a619cfa2af698a059e137fdf1c27f4ceb`）及调用方的静态证据；**没有对持久连接做 live 握手、抓包或解密**，连接是否当前可用、帧格式与加密算法均待动态验证。
+以下为 `cloudpushsdk.dll`（`addons\cloudpushsdk\cloudpushsdk.dll`，458,112 字节，SHA-256 `c4dfcf3a193626370d51bebde21eb73a619cfa2af698a059e137fdf1c27f4ceb`）及调用方证据。**connector/配置 HTTP 已于 2026-12-21 live 验证；没有对持久 TCP/UDP 连接做 live 握手、抓包或解密**，持久连接是否当前可用、帧格式与加密算法均待动态验证。
 
 - **连接实现**：`KCloudNotifyManagerPrivate::_initPushConnection` 管理 `KConnection`；`KConnection::connectToServer`、`onReadyRead`、`reconnect` 与 heartbeat 表明它是长连接（`QAbstractSocket`，TCP/UDP 加密通道；`KAuth`/`KCloudChannelEncrypt`）。不是一次性 HTTP 请求。
-- **端点与配置**：`login.psvr.wps.cn/api/v1/connectors`、`logintcp.wps.cn/api/v1/connectors`、`logintcpnv.wps.cn/api/v1/connectors`、`push.psvr.wps.cn`；配置 `login.wpscdn.cn/params/login_params_tcp.json`、`login_params_udp.json`、`public_keys.json`。OpenAPI 中以 native-static 候选收录（GET 为占位动词，未实测）。
+- **端点与配置（live 2026-12-21 + 负结果）**：`GET login.psvr.wps.cn/api/v1/connectors` 带 `client-type: wps-pc`、`client-chan: wps-pc`（`client-chan` 仅校验非空）、`client-ver: 12.1.0.20784` 与 Cookie，返回 HTTP 200 JSON：`Connectors[{Weight,Addr,Protocol:"udp"}]`、`Token`（不透明十六进制临时值，32–40 hex 观察值，已脱敏）、`Timeout:150`、`is_mark_chan:0`。`logintcp.wps.cn/api/v1/connectors` 与 `logintcpnv.wps.cn/api/v1/connectors` 必须带小写 `?protocol=tcp|udp`：200 返回 TCP（:11111）或 UDP（:21111）connector 列表；缺 query 或 `Protocol` 大小写错误返回 400 非 JSON（缺 `LoginReq.Protocol`），POST 返回 404。`GET login_params_tcp.json` / `login_params_udp.json` 返回 200 `{"login_retry_rate":100}`；`public_keys.json` 匿名 200 返回 keys。`push.psvr.wps.cn` 仍只有主机字面量；以上均已反映到 OpenAPI（connector/配置为 verified-live，`/api/v1/pull` 回退保持 native-static），完整帧/握手静态分析见 [07](07-cloudpush-protocol.md)。
 - **鉴权相关字面量**：Cookie，`wps_sid_auth=%1;wps_sids_auth=%2`，以及 `auth-key`、`client-type`、`client-ver`、`Auth`、`sid`、`authToken`、`KAuth`、`KCloudChannelEncrypt`；具体值/派生公式未恢复。
 - **与同步集成**：`qingbangong.dll` 动态加载 `CloudNotifyManagerInstance`，调用 `KCloudPushBizSdkInstance::registerPush`；推送代理 `KDirectPushMsgAgent`/`KCloudFileoplogAgent`/`KCloudDocAgent`。`ksyncengine.dll` 的 `KSyncEngineNotifySyncTask`、`cloudNotify` 任务类型与 `slot_folderHasChange` 把通知接入同步任务。**因此原生同步拥有真实的服务器推送通道，并保留拉取与离线回退，不能概括为“仅轮询”。**
 - **不等于本地通知**：`KQingNotifyServices`（77 个 Thrift 通知方法）与 `\\.\pipe\QingBanGong_LocalPush` 只做本机 IPC 通知，不承载云端长连接。
@@ -363,7 +363,7 @@ Authorization = "WPS-2:" + AppId + ":" + lowercase_hex(SHA1(canonical))
 ### 可继续实现（协议候选，需逐项实测）
 
 - 原生完整上传：秒传策略/快速上传、分块/合并、fcsync_update、uploadPing、版本冲突前检查。
-- 事件增量拉取：`/api/v3/events`、`/api/v3/groups/{gid}/events` 与 `/api/v3/events/status_info` 已完成 2026-12-21 live 形状验证（组/全局事件支持 `offset`/`count` 且新→旧），可作为驱动的轻量变更感知；实测类型仅 `file_create/file_delete/file_update`，非穷举。原生 `cloudpushsdk` 云端推送是持久加密 TCP/UDP 通道，本轮未 live 验证，暂不直接复用。
+- 事件增量拉取：`/api/v3/events`、`/api/v3/groups/{gid}/events` 与 `/api/v3/events/status_info` 已完成 2026-12-21 live 形状验证（组/全局事件支持 `offset`/`count` 且新→旧），可作为驱动的轻量变更感知；实测类型仅 `file_create/file_delete/file_update`，非穷举。原生 `cloudpushsdk` 的 connector/配置 HTTP 已 live 验证，但持久加密 TCP/UDP 通道仍未 live 验证，暂不直接复用。
 - 回收站/历史/收藏/搜索/共享权限高级管理。
 - 云同步状态只读查询：需要原生 Thrift 或私有 HTTP `/drive/v1/user/sync/...` 实测；不能在 Go 进程直接使用内存 Cookie 更新回调。
 

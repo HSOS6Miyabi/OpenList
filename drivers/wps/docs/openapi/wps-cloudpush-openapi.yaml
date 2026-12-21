@@ -1,0 +1,192 @@
+openapi: 3.1.0
+info:
+  title: WPS CloudPush connector and CDN config (research draft)
+  version: 0.1.0
+  description: |
+    New, separate draft for the native CloudPush login/connector endpoints and
+    CDN parameter files recovered from cloudpushsdk.dll (12.1.0.20784) and live
+    probes on 2026-12-21. This file does not modify the existing WPS OpenAPI.
+    Tokens and cookies are session credentials and are not recorded here.
+    `x-confidence` records evidence level: verified-live, native-static, inferred.
+  x-evidence:
+    binary: cloudpushsdk.dll
+    sha256: c4dfcf3a193626370d51bebde21eb73a619cfa2af698a059e137fdf1c27f4ceb
+    see: ../07-cloudpush-protocol.md
+servers:
+  - url: https://login.psvr.wps.cn
+    description: Default/legacy connector service; returns UDP connectors.
+  - url: https://logintcp.wps.cn
+    description: TCP/UDP-aware connector service; lowercase `protocol` query is required.
+  - url: https://logintcpnv.wps.cn
+    description: Alternate connector service; same observed query contract as logintcp.
+  - url: https://login.wpscdn.cn
+    description: CDN parameter JSON files.
+tags:
+  - name: cloudpush-login
+  - name: cloudpush-config
+paths:
+  /api/v1/connectors:
+    get:
+      tags: [cloudpush-login]
+      summary: Fetch push connectors and a short-lived token
+      description: |
+        All three hosts accept lowercase query `protocol=tcp|udp` and return TCP
+        connectors on 11111 or UDP connectors on 21111. For `login.psvr.wps.cn`,
+        `protocol` is optional; omitting it returns UDP. For `logintcp.wps.cn` and
+        `logintcpnv.wps.cn`, `protocol` is required (uppercase `Protocol` fails).
+        All require Cookie containing `wps_sid` and the three client headers.
+        Anonymous requests are rejected before the handler (missing header 400;
+        missing cookie 401, or gateway `x-kso-auth-status: notLogin` on logintcp*).
+      operationId: getCloudPushConnectors
+      parameters:
+        - in: header
+          name: client-type
+          required: true
+          schema: { type: string, examples: [wps-pc] }
+          description: Required; binary hardcodes `wps-pc`; server checks presence.
+        - in: header
+          name: client-ver
+          required: true
+          schema: { type: string, examples: [12.1.0.20784] }
+          description: Required; WPS client version (binary reads configured Version).
+        - in: header
+          name: client-chan
+          required: true
+          schema: { type: string, examples: [wps-pc] }
+          description: Required non-empty. Live `wps-pc` accepted; arbitrary non-empty values were also accepted. Binary helper falls back to `unknown`.
+        - in: header
+          name: auth-key
+          required: false
+          schema: { type: string }
+          description: Optional legacy branch; live request succeeded without it. In the direct legacy branch Cookie is built as `wps_sid_auth=...; wps_sids_auth=...`; otherwise the account auth provider supplies the Cookie.
+        - in: header
+          name: Cookie
+          required: true
+          schema: { type: string }
+          description: Full logged-in cookie jar containing wps_sid (and typically kso_sid/rtk/itk). Do not log.
+        - in: query
+          name: protocol
+          required: false
+          schema: { type: string, enum: [tcp, udp] }
+          description: Lowercase and case-sensitive. Required by logintcp.wps.cn and logintcpnv.wps.cn; optional on login.psvr (omitted = UDP). Uppercase `Protocol` fails Go validation (`LoginReq.Protocol required`).
+      responses:
+        '200':
+          description: Connector list.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ConnectorsResponse' }
+              examples:
+                udp:
+                  value:
+                    Connectors:
+                      - { Weight: 20, Addr: 123.249.42.199:21111, Protocol: udp }
+                      - { Weight: 20, Addr: 124.70.93.189:21111, Protocol: udp }
+                      - { Weight: 20, Addr: 123.249.42.199:21111, Protocol: udp }
+                    Token: <redacted hex token>
+                    Timeout: 150
+                    is_mark_chan: 0
+                tcp:
+                  value:
+                    Connectors:
+                      - { Weight: 20, Addr: 124.70.93.189:11111, Protocol: tcp }
+                      - { Weight: 20, Addr: 123.249.42.199:11111, Protocol: tcp }
+                      - { Weight: 20, Addr: 124.70.93.189:11111, Protocol: tcp }
+                    Token: <redacted hex token>
+                    Timeout: 150
+                    is_mark_chan: 0
+        '400':
+          description: |
+            text/plain. Missing header: `header client-type is required`,
+            `header client-ver is required`, `header client-chan is required`.
+            Missing/invalid query on logintcp*: Go validator text
+            `Key: 'LoginReq.Protocol' Error:Field validation for 'Protocol' failed on the 'required' tag`.
+          content:
+            text/plain:
+              schema: { type: string }
+        '401':
+          description: Cookie missing/expired; login.psvr returns text `cookie wps_sid is required`.
+          content:
+            text/plain:
+              schema: { type: string }
+  /params/login_params_tcp.json:
+    get:
+      tags: [cloudpush-config]
+      summary: TCP login retry parameter JSON
+      responses:
+        '200':
+          description: Live 24-byte JSON. Content-Type was application/octet-stream; Cache-Control max-age=60.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LoginParams' }
+              example: { login_retry_rate: 100 }
+        '504':
+          description: Observed transient CDN gateway error (plain `Gateway Timeout`).
+  /params/login_params_udp.json:
+    get:
+      tags: [cloudpush-config]
+      summary: UDP login retry parameter JSON
+      responses:
+        '200':
+          description: Same live 24-byte JSON as tcp params.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/LoginParams' }
+              example: { login_retry_rate: 100 }
+  /params/public_keys.json:
+    get:
+      tags: [cloudpush-config]
+      summary: RSA public keys for CloudChannel encryption
+      description: |
+        Observed 200 with len 1849 on one probe and 504 Gateway Timeout on another.
+        Three `keys` entries, each only `pkey1`, 600 base64 chars decoding to PEM.
+        Sanitized sample: cloudpush-configs/public_keys.sanitized.json.
+      responses:
+        '200':
+          description: Public keys; safe to cache, but value may vary by deployment.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PublicKeysResponse' }
+        '504':
+          description: Gateway Timeout (transient).
+components:
+  schemas:
+    Connector:
+      type: object
+      required: [Weight, Addr, Protocol]
+      properties:
+        Weight: { type: integer, examples: [20], description: Selection weight; duplicates may appear. }
+        Addr: { type: string, examples: ["123.249.42.199:21111"], description: host:port; parse IPv4/hostname + port. }
+        Protocol: { type: string, enum: [udp, tcp] }
+    ConnectorsResponse:
+      type: object
+      required: [Connectors, Token, Timeout]
+      properties:
+        Connectors:
+          type: array
+          items: { $ref: '#/components/schemas/Connector' }
+        Token:
+          type: string
+          description: Opaque short-lived authentication token; observed 32 hex chars on logintcp and 40 hex on login.psvr. Redact in logs.
+        Timeout: { type: integer, examples: [150], description: Likely seconds; units not statically proven. }
+        is_mark_chan: { type: integer, examples: [0], description: Meaning unknown. }
+        EncryptInfo:
+          type: object
+          description: Optional in binary parser; absent in current live responses. Contains at least AlgorithmType.
+          properties:
+            AlgorithmType: { type: integer, enum: [1, 2, 3], description: "KCloudChannelEncrypt algorithm: 1/2/3 -> AES-CBC/RC4/3DES-CBC (mapping inferred)." }
+          additionalProperties: true
+    LoginParams:
+      type: object
+      properties:
+        login_retry_rate: { type: integer, examples: [100], description: Login re-request/retry rate; exact units/semantics not yet proven. }
+    PublicKeysResponse:
+      type: object
+      required: [keys]
+      properties:
+        keys:
+          type: array
+          items:
+            type: object
+            properties:
+              pkey1: { type: string, description: "Base64-encoded PEM public key (600 base64 chars in live sample)." }
+            additionalProperties: false

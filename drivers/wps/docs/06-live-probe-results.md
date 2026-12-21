@@ -81,7 +81,7 @@ OpenAPI 的对应成功操作已提升 `x-confidence: verified-live`，并记录
 
 ## 5. 2026-12-21 事件形状只读探测与未验证边界
 
-本轮在既有会话上追加只读事件接口探测，**不计入 §1 的 120 次统计**。所有请求仅 GET，无写入；没有连接 `cloudpushsdk` 的 TCP/UDP 推送通道，因此下文的 cloudpush 端点仍为 native-static，不是 live 结果。
+本轮在既有会话上追加只读事件接口探测，**不计入 §1 的 120 次统计**。所有请求仅 GET，无写入；已对 cloudpush connector 与配置做只读 HTTP 探测（§5.3），但**没有连接 `cloudpushsdk` 的持久 TCP/UDP 推送通道**，因此持久通道行为仍未 live 验证。
 
 ### 5.1 成功探测与响应形状
 
@@ -113,14 +113,23 @@ OpenAPI 对应更新（已重新生成并校验）：新增 `WpsEvent`/`EventDat
 | --- | --- |
 | `GET /api/v3/files/{file_id}/events` | 本轮**未实测**，保留 native-static 候选；不能把组/全局事件成功外推到文件事件。 |
 | `GET /api/v1/pull`、`pullInterval` | 原生静态字面量，作为离线回退候选收录；**未 live 请求**，`pullInterval` 是 query/body/响应字段未验证，OpenAPI 标 native-static。 |
-| `login.psvr.wps.cn/api/v1/connectors`、`logintcp.wps.cn/api/v1/connectors`、`logintcpnv.wps.cn/api/v1/connectors` | `cloudpushsdk.dll` 静态字面量；**无 live cloudpush 测试**（未发请求、未建立连接）。OpenAPI 的 GET 为占位动词，`x-confidence=native-static`。 |
-| `login.wpscdn.cn/params/login_params_tcp.json`、`login_params_udp.json`、`public_keys.json` | 同为 cloudpushsdk 静态配置字面量；未 GET 验证内容或 HTTP 动词。 |
+| `login.psvr.wps.cn/api/v1/connectors` | **live 2026-12-21：GET HTTP 200 JSON**（需 Cookie 与 `client-type`/`client-chan`/`client-ver` 头；`client-type` 需 `wps-pc`、`client-chan` 仅校验非空；忽略 `protocol` query，默认 UDP）；响应 `Connectors[{Weight,Addr,Protocol:'udp'}]`、`Token`（不透明十六进制临时值，32–40 hex 观察值，已脱敏）、`Timeout:150`、`is_mark_chan:0`。OpenAPI 为 `verified-live`。 |
+| `logintcp.wps.cn/api/v1/connectors`、`logintcpnv.wps.cn/api/v1/connectors` | **live 2026-12-21：必须带小写 `?protocol=tcp|udp`**，200 返回 3 个 TCP（:11111）或 UDP（:21111）connector；缺 query 或 `Protocol` 大写返回 400 非 JSON（缺 `LoginReq.Protocol`），POST JSON `{"Protocol":"tcp"}` 返回 404。OpenAPI 同一 `pushConnectors` 操作标 `verified-live`，含 `protocol` query。 |
+| `login.wpscdn.cn/params/login_params_tcp.json`、`login_params_udp.json` | **live 2026-12-21：GET HTTP 200 `{"login_retry_rate":100}`**；OpenAPI 为 `verified-live`。 |
+| `login.wpscdn.cn/params/public_keys.json` | **live（匿名）2026-12-21：GET HTTP 200 返回 keys**；具体 key 名/内容不在文档复述；OpenAPI 为 `verified-live`。 |
 | `push.psvr.wps.cn` | 仅恢复主机字面量，未恢复路径；未连接；记录在 `x-wps-research.native-push`，不伪造 OpenAPI path。 |
 | `cookieCheck` | 可选网页/校验参数，不是原生 `kaccountsdk`/`kqingaccountsdk` 字面量；未作为必需字段加入原生登录契约。 |
 | 原生登录 URL `https://account.wps.cn/v1/accountlogin?hidetitle=true` | 2026-12-21 匿名 GET HTTP 200（WebView2 官方页可达）；**只证明页面可达**，未提交凭据/验证码，未证明登录成功。 |
 | §4 既有负结果 | 仍有效；本次新增事件探测不改变任何既有 403/404/405/503 结论。 |
 
-**未测试 cloudpush 的明确含义**：`cloudpushsdk` 的持久加密 TCP/UDP 连接、`KConnection::connectToServer/onReadyRead/reconnect`、heartbeat、`KAuth`/`KCloudChannelEncrypt` 的线上行为均未动态验证；文档与 OpenAPI 中相关内容仅是静态符号/字符串与调用方证据。不得描述为“已实测推送成功”或“已解密推送帧”。
+### 5.3 cloudpush connector / 配置 HTTP 实测（2026-12-21）
+
+- **成功**：`GET https://login.psvr.wps.cn/api/v1/connectors`，请求头 `client-type: wps-pc`、`client-chan: wps-pc`（`client-chan` 仅校验非空）、`client-ver: 12.1.0.20784`，携带有效会话 Cookie；返回 **HTTP 200 JSON**：`Connectors: [{Weight, Addr, Protocol: "udp"}]`、`Token`（不透明十六进制临时值，32–40 hex；**实际值已脱敏，不写入报告**）、`Timeout: 150`、`is_mark_chan: 0`。`Connectors` 的具体地址/权重属于运行时临时数据，本文不复述。
+- **TCP connector**：`GET https://logintcp.wps.cn/api/v1/connectors?protocol=tcp` 与 `logintcpnv` 同路径返回 200，3 个 `Protocol:"tcp"` 端点（当前端口 :11111）；`?protocol=udp` 返回 3 个 UDP（:21111）端点。**query 名必须小写**：缺 query 或 `Protocol=tcp` 返回 400 非 JSON（缺 `LoginReq.Protocol`，`x-kso-auth-status: notLogin`）；`POST` JSON `{"Protocol":"tcp"}` 返回 404。缺少三个客户端头依次报 400（`client-type`/`client-ver`/`client-chan is required`）；无 `wps_sid` Cookie 为 401。
+- **配置**：`GET https://login.wpscdn.cn/params/login_params_tcp.json` 与 `.../login_params_udp.json` 均返回 **HTTP 200 `{"login_retry_rate":100}`**（24 字节，`application/octet-stream`，`Cache-Control: max-age=60`）；`.../public_keys.json` 匿名 GET 返回 **HTTP 200** `{"keys":[{"pkey1":"<base64 PEM>"},...]}`（3 个 pkey1；另一次 504 网关超时，需容错；未复述 key 内容）。
+- **仍未验证**：拿到 ephemeral `Token`/`Connectors` 后未建立持久 TCP/UDP 连接，未做 `KConnection::connectToServer/onReadyRead/reconnect`、heartbeat、`KAuth`/`KCloudChannelEncrypt` 握手/解密；`push.psvr.wps.cn` 路径仍未恢复。OpenAPI 中 4 个 HTTP 操作已提升 `verified-live`（`pushConnectors`、`pushConfigLoginTcp`、`pushConfigLoginUdp`、`pushConfigPublicKeys`），新增 `PushConnector`/`PushConnectorsResponse`/`PushLoginParams`；持久通道仍非 live 结果。完整帧/握手静态协议与负向矩阵见 [07-cloudpush-protocol.md](07-cloudpush-protocol.md)。
+
+**未测试持久 cloudpush 通道的明确含义**：`cloudpushsdk` 的加密 TCP/UDP 长连接、`KConnection::connectToServer/onReadyRead/reconnect`、heartbeat、`KAuth`/`KCloudChannelEncrypt` 的线上行为均未动态验证；文档与 OpenAPI 中关于长连接的内容仍是静态符号/字符串与调用方证据。不得描述为“已实测推送通道可用”或“已解密推送帧”。
 
 ## 6. 测试完整性说明
 

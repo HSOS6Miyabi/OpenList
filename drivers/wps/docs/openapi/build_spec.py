@@ -81,8 +81,8 @@ SERVERS = {
     "telemetry_dyn": {"url": "http://dyn.wps.cn", "description": "wpscloudsvrimp dynamic telemetry/config host."},
     "telemetry_ic": {"url": "http://ic.wps.cn", "description": "wpscloudsvrimp info/ads/config host."},
     "push_login_psvr": {"url": "https://login.psvr.wps.cn", "description": "cloudpushsdk connector host; GET /api/v1/connectors live-verified HTTP200 JSON on 2026-12-21."},
-    "push_logintcp": {"url": "https://logintcp.wps.cn", "description": "cloudpushsdk connector host literal; live GET /api/v1/connectors returned non-JSON missing LoginReq.Protocol on 2026-12-21."},
-    "push_logintcpnv": {"url": "https://logintcpnv.wps.cn", "description": "cloudpushsdk connector host literal; live GET /api/v1/connectors returned non-JSON missing LoginReq.Protocol on 2026-12-21."},
+    "push_logintcp": {"url": "https://logintcp.wps.cn", "description": "cloudpushsdk TCP connector host; live GET /api/v1/connectors?protocol=tcp|udp returned HTTP200 on 2026-12-21. Missing lowercase protocol query returns 400 non-JSON missing LoginReq.Protocol."},
+    "push_logintcpnv": {"url": "https://logintcpnv.wps.cn", "description": "cloudpushsdk TCP connector host variant; live GET /api/v1/connectors?protocol=tcp|udp returned HTTP200 on 2026-12-21. Missing lowercase protocol query returns 400 non-JSON missing LoginReq.Protocol."},
     "push": {"url": "https://push.psvr.wps.cn", "description": "Push service host literal from cloudpushsdk; no path recovered and no live connection attempted."},
     "login_cdn": {"url": "https://login.wpscdn.cn", "description": "Host for cloudpushsdk configs; login_params_tcp/udp returned 200 {login_retry_rate:100} and public_keys returned 200 keys (anonymous) on 2026-12-21."},
 }
@@ -182,9 +182,9 @@ SPEC["x-wps-research"]["native-push"] = {
         "KSyncEngineNotifySyncTask", "cloudNotify", "slot_folderHasChange",
     ],
     "connector_endpoints": [
-        "https://login.psvr.wps.cn/api/v1/connectors",
-        "https://logintcp.wps.cn/api/v1/connectors",
-        "https://logintcpnv.wps.cn/api/v1/connectors",
+        "https://login.psvr.wps.cn/api/v1/connectors (default/legacy; returns UDP connectors)",
+        "https://logintcp.wps.cn/api/v1/connectors?protocol=tcp|udp (lowercase protocol query required)",
+        "https://logintcpnv.wps.cn/api/v1/connectors?protocol=tcp|udp (lowercase protocol query required)",
     ],
     "push_host": "push.psvr.wps.cn",
     "config_urls": [
@@ -206,19 +206,22 @@ SPEC["x-wps-research"]["native-push"] = {
     },
     "local_ipc_distinction": "KQingNotifyServices (77 methods) and the QingBanGong_LocalPush named pipe are local IPC only and are not the cloudpushsdk network transport.",
     "live_probe_2026_12_21": {
-        "login_psvr_connectors": {"status": 200, "url": "https://login.psvr.wps.cn/api/v1/connectors", "method": "GET", "request_headers": {"client-type": "wps-pc", "client-chan": "wps-pc", "client-ver": "12.1.0.20784", "Cookie": "<session cookie, redacted>"}, "response_shape": {"Connectors": [{"Weight": "integer", "Addr": "string", "Protocol": "udp"}], "Token": "32-hex ephemeral token; redacted", "Timeout": 150, "is_mark_chan": 0}, "notes": "Any non-empty client-type/client-chan values were accepted per probe; observed values shown. Token is ephemeral and must not be logged."},
+        "login_psvr_connectors": {"status": 200, "url": "https://login.psvr.wps.cn/api/v1/connectors", "method": "GET", "request_headers": {"client-type": "wps-pc", "client-chan": "wps-pc", "client-ver": "12.1.0.20784", "Cookie": "<session cookie, redacted>"}, "response_shape": {"Connectors": [{"Weight": "integer", "Addr": "string", "Protocol": "udp"}], "Token": "opaque hex token (32-40 hex observed across hosts); redacted", "Timeout": 150, "is_mark_chan": 0}, "notes": "client-chan only checks non-empty; login.psvr ignores protocol query and returns UDP connectors. Token is ephemeral and must not be logged."},
+        "logintcp_connectors": {"status": 200, "urls": ["https://logintcp.wps.cn/api/v1/connectors?protocol=tcp", "https://logintcp.wps.cn/api/v1/connectors?protocol=udp"], "notes": "Lowercase protocol query required; returns three tcp (:11111) or udp (:21111) connectors with opaque token, Timeout 150, is_mark_chan 0. Missing/wrong-case query or POST returns 400/404 non-JSON/404."},
+        "logintcpnv_connectors": {"status": 200, "urls": ["https://logintcpnv.wps.cn/api/v1/connectors?protocol=tcp", "https://logintcpnv.wps.cn/api/v1/connectors?protocol=udp"], "notes": "Same shape as logintcp in live probe; current DNS/gateway results identical."},
         "login_params_tcp": {"status": 200, "url": "https://login.wpscdn.cn/params/login_params_tcp.json", "body": {"login_retry_rate": 100}},
         "login_params_udp": {"status": 200, "url": "https://login.wpscdn.cn/params/login_params_udp.json", "body": {"login_retry_rate": 100}},
         "public_keys": {"status": 200, "url": "https://login.wpscdn.cn/params/public_keys.json", "notes": "Anonymous GET returned 200 with keys; key names/values not reproduced."},
-        "negative_connector_hosts": {"logintcp.wps.cn/api/v1/connectors": "GET returned non-JSON missing LoginReq.Protocol", "logintcpnv.wps.cn/api/v1/connectors": "GET returned non-JSON missing LoginReq.Protocol"},
-        "persistent_channel": "Not live-tested: no socket handshake, heartbeat capture or KCloudChannelEncrypt decryption.",
+        "negative_connector_requests": {"logintcp/logintcpnv without lowercase protocol query": "HTTP400 non-JSON missing LoginReq.Protocol (x-kso-auth-status: notLogin); protocol=Protocol uppercase also 400", "POST logintcp/api/v1/connectors JSON Protocol": "HTTP404 404 page not found", "missing headers": "400 client-type/client-ver/client-chan required in order; missing wps_sid Cookie returns 401"},
+        "persistent_channel": "Not live-tested: no socket handshake, heartbeat capture or KCloudChannelEncrypt decryption. Live connector response had no EncryptInfo.",
     },
     "open_questions": [
-        "login.psvr connector GET response shape is live-verified; what logintcp/logintcpnv require (POST/LoginReq.Protocol body or TCP-only usage) and their relationship to the three connector literals remain unresolved.",
+        "login.psvr and logintcp/logintcpnv connector GETs are live-verified (logintcp* need lowercase ?protocol=tcp|udp); host selection/fallback policy remains unverified.",
         "No path was recovered for push.psvr.wps.cn.",
-        "Encrypted channel framing, KAuth/KCloudChannelEncrypt algorithms, heartbeat interval and reconnect/backoff values were not recovered.",
-        "Whether login.psvr/logintcp/logintcpnv are fallback hosts, protocol variants or environment-selected hosts is unverified; only login.psvr returned the documented JSON connector list.",
+        "Encrypted channel framing, KAuth/KCloudChannelEncrypt algorithms, heartbeat interval and reconnect/backoff values were not live-tested; static protocol analysis is in ../07-cloudpush-protocol.md.",
+        "Timeout:150 units, is_mark_chan semantics, EncryptInfo/AlgorithmType handling and actual TCP/UDP session establishment remain unverified; live connector responses contained no EncryptInfo.",
     ],
+    "detailed_report": "../07-cloudpush-protocol.md",
 }
 SPEC["x-wps-research"]["native-login"] = {
     "login_url": "https://account.wps.cn/v1/accountlogin?hidetitle=true",
@@ -472,16 +475,16 @@ SCHEMAS = {
         "properties": {
             "Weight": {"type": "integer", "description": "Connector weight; integer inferred from live JSON."},
             "Addr": {"type": "string", "description": "Connector address (host:port form observed); exact transport framing not tested."},
-            "Protocol": {"type": "string", "example": "udp", "description": "Observed value 'udp'; other protocol values not observed exhaustively."},
+            "Protocol": {"type": "string", "example": "udp", "description": "Observed values 'udp' and 'tcp'; login.psvr defaults to udp, logintcp/logintcpnv select via lowercase ?protocol=tcp|udp."},
         },
         "additionalProperties": True,
     },
     "PushConnectorsResponse": {
         "type": "object",
-        "description": "Live 2026-12-21 response from GET https://login.psvr.wps.cn/api/v1/connectors with client-type/client-chan/client-ver headers and session Cookie: top-level Connectors, Token, Timeout, is_mark_chan. Token is a 32-hex ephemeral value and is redacted in documentation.",
+        "description": "Live 2026-12-21 response from GET https://login.psvr.wps.cn/api/v1/connectors and logintcp/logintcpnv ?protocol=tcp|udp with client-type/client-chan/client-ver headers and session Cookie: top-level Connectors, Token, Timeout, is_mark_chan. Token is an opaque ephemeral hex value (32-40 hex observed across hosts) and is redacted in documentation.",
         "properties": {
             "Connectors": {"type": "array", "items": {"$ref": "#/components/schemas/PushConnector"}, "description": "Connector list; observed entries included Weight, Addr and Protocol:'udp'."},
-            "Token": {"type": "string", "description": "Ephemeral 32-hex token; redacted from all reports and examples."},
+            "Token": {"type": "string", "description": "Ephemeral opaque hex token (32-40 hex observed); redacted from all reports and examples."},
             "Timeout": {"type": "integer", "example": 150},
             "is_mark_chan": {"type": "integer", "example": 0, "description": "Observed value 0; boolean/int semantics not further verified."},
         },
@@ -890,12 +893,12 @@ candidate("/api/ping", "get", "syncUploadPing", "Auxiliary Network & Telemetry",
 # 2026-12-21: cloudpushsdk candidates and live event-shape probes. The existing GET /v1/accountlogin
 # candidate (loginAccountPasswordPage) is upgraded below after live anonymous page probing.
 add("/api/v1/connectors", "get", "pushConnectors", "Native Push", "Fetch push connector endpoints/credentials",
-    description="Live-verified on login.psvr.wps.cn (2026-12-21): GET with headers client-type: wps-pc, client-chan: wps-pc (any nonempty accepted), client-ver: 12.1.0.20784 and Cookie returns HTTP200 JSON {Connectors:[{Weight,Addr,Protocol:'udp'}], Token:<32-hex ephemeral, redacted>, Timeout:150, is_mark_chan:0}. The same GET on logintcp.wps.cn and logintcpnv.wps.cn returned non-JSON missing LoginReq.Protocol; their required request shape is unresolved. The native push transport is a persistent encrypted TCP/UDP QAbstractSocket channel, not this HTTP request; that channel itself was not live-tested.",
-    servers=["push_login_psvr"], params=[header_param("client-type", "Observed value wps-pc; any non-empty value accepted per probe"), header_param("client-chan", "Observed value wps-pc; any non-empty value accepted per probe"), header_param("client-ver", "Observed value 12.1.0.20784")],
+    description="Live-verified 2026-12-21 on all three hosts: login.psvr.wps.cn (default/legacy; returns UDP connectors) and logintcp.wps.cn / logintcpnv.wps.cn with required lowercase query protocol=tcp|udp return HTTP200 JSON {Connectors:[{Weight,Addr,Protocol}], Token:<opaque hex, redacted>, Timeout:150, is_mark_chan:0}. Requests need Cookie and headers client-type, client-ver, client-chan (client-chan only checks non-empty; observed wps-pc). Missing headers give 400; missing wps_sid gives 401. For logintcp/logintcpnv, missing or wrong-case protocol query returns 400 non-JSON missing LoginReq.Protocol; POST returns 404. The native push transport is a persistent encrypted TCP/UDP QAbstractSocket channel, not this HTTP request; that channel itself was not live-tested.",
+    servers=["push_login_psvr", "push_logintcp", "push_logintcpnv"], params=[header_param("client-type", "Observed value wps-pc; required"), header_param("client-chan", "Observed value wps-pc; only non-empty is checked"), header_param("client-ver", "Observed value 12.1.0.20784; required"), query("protocol", "Lowercase protocol selector tcp|udp; required by logintcp/logintcpnv and ignored/default-UDP by login.psvr. Uppercase Protocol= is rejected (400).")],
     response_schema="PushConnectorsResponse",
     confidence="verified-live",
-    evidence=["cloudpushsdk.dll literal endpoints: login.psvr.wps.cn/api/v1/connectors, logintcp.wps.cn/api/v1/connectors, logintcpnv.wps.cn/api/v1/connectors.", "Live 2026-12-21 GET https://login.psvr.wps.cn/api/v1/connectors with Cookie + client-type/client-chan/client-ver returned HTTP200 JSON (Connectors, Token, Timeout, is_mark_chan; Token redacted).", "Same-day GET on logintcp/logintcpnv returned non-JSON missing LoginReq.Protocol."],
-    runtime="Live 2026-12-21: login.psvr HTTP200 JSON (Token redacted); logintcp/logintcpnv GET non-JSON missing LoginReq.Protocol. Persistent TCP/UDP channel not live-tested.", extensions={"x-http-method-confidence": "GET confirmed live on login.psvr.wps.cn; other hosts unresolved"})
+    evidence=["cloudpushsdk.dll literal endpoints: login.psvr.wps.cn/api/v1/connectors, logintcp.wps.cn/api/v1/connectors, logintcpnv.wps.cn/api/v1/connectors.", "Live 2026-12-21 GET login.psvr.wps.cn/api/v1/connectors with Cookie + client-type/client-chan/client-ver returned HTTP200 JSON (Connectors, Token, Timeout, is_mark_chan; Token redacted).", "Live 2026-12-21 GET logintcp/logintcpnv with ?protocol=tcp|udp returned HTTP200 connector lists (:11111 TCP, :21111 UDP); missing lowercase protocol query returned 400 missing LoginReq.Protocol; POST returned 404."],
+    runtime="Live 2026-12-21: login.psvr HTTP200 JSON (returns UDP connectors); logintcp/logintcpnv with lowercase protocol=tcp|udp HTTP200; missing query 400; POST 404. Token redacted. Persistent TCP/UDP channel not live-tested; static protocol details in ../07-cloudpush-protocol.md.", extensions={"x-http-method-confidence": "GET confirmed live on all three hosts; protocol query required on logintcp/logintcpnv"})
 add("/params/login_params_tcp.json", "get", "pushConfigLoginTcp", "Native Push", "cloudpushsdk TCP login parameter config",
     description="cloudpushsdk config URL on login.wpscdn.cn. Live GET on 2026-12-21 returned HTTP200 {\"login_retry_rate\":100}.",
     servers=["login_cdn"], response_schema="PushLoginParams", confidence="verified-live",
@@ -912,7 +915,7 @@ add("/params/public_keys.json", "get", "pushConfigPublicKeys", "Native Push", "c
     evidence=["cloudpushsdk.dll literal login.wpscdn.cn/params/public_keys.json; KAuth/KCloudChannelEncrypt symbols.", "Anonymous live GET 2026-12-21 returned HTTP200 with keys (not reproduced)."],
     runtime="Live 2026-12-21: anonymous GET HTTP200 with keys; key format and usage not asserted.")
 add("/api/v3/groups/{group_id}/events", "get", "eventsGroup", "Sync & Roaming", "Pull group changes/events (newest-first)",
-    description="Group event pull API; also called by the native client. Live probe with offset=0&count=3 returned top-level events newest-first. Event.type values observed only file_create, file_delete, file_update; not exhaustive. Cloud push via cloudpushsdk is a separate native channel (not live-tested).",
+    description="Group event pull API; also called by the native client. Live probe with offset=0&count=3 returned top-level events newest-first. Event.type values observed only file_create, file_delete, file_update; not exhaustive. Cloud push via cloudpushsdk is a separate persistent native channel (connector HTTP live-verified; persistent channel not live-tested).",
     servers=["drive", "v365"], params=[path_param("group_id", "Group id, e.g. 2438391622"), query("offset", "Pagination offset (0 observed)", schema="integer"), query("count", "Page size (3 observed; larger page sizes not asserted)", schema="integer")],
     response_schema="EventsEnvelope", confidence="verified-live",
     evidence=["Live read-only GET https://drive.wps.cn/api/v3/groups/2438391622/events?offset=0&count=3 returned HTTP200 on 2026-12-21; top-level events newest-first.", "qingbangong.dll raw 0x1682fc4 /api/v3/groups/%1/events."],
@@ -981,7 +984,6 @@ mark_live({
     "searchFilesV3", "searchFilesV5", "filesPath", "companiesSpace",
 }, "Fresh native password-login session live read-only probe on drive.wps.cn and 365.kdocs.cn/3rd/drive: expected GET returned HTTP200; response top-level keys and sanitized collections recorded in 06-live-probe-results.md.")
 note_runtime({"eventsFile"}, "Not re-probed with the 2026-12-21 event-shape probes; remains native-static. Only status_info, group events and global events were live-verified that day.")
-note_runtime({"eventsPullOffline"}, "Native-static offline fallback candidate; not live-tested. Whether pullInterval is a query, body or response field is unresolved.")
 note_runtime({"eventsPullOffline"}, "Native-static offline fallback candidate; not live-tested. Whether pullInterval is a query, body or response field is unresolved.")
 note_runtime({"filesFullPath"}, "Fresh probes: GET /api/v5/files/fullpath returned403 ApiAccessDenied on both hosts; POST with minimal/serialnum body returned404 result=ok. The current web client uses verified GET /api/v6/files/fullpath; keep this v5 POST only as legacy static candidate.")
 note_runtime({"syncFolderList"}, "Fresh-session GET /drive/v1/user/sync/folder/list returned HTTP404 (empty/fault filter abort) on both hosts; alternate /3rd/drive/... and /v1/user/... prefixes also404. Route literal is native-static but unavailable as tested; may require runtime host/feature/context.")

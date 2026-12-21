@@ -89,10 +89,10 @@ wps.exe (PID 31948，原生主进程)
 
 ## 云端推送与变更通知（原生）
 
-**原生客户端存在真正的服务器推送通道，并非只轮询 `/api/v3/events*`。** 以下为 `cloudpushsdk.dll` 与调用方的静态观察；**本轮没有对推送连接做 live 握手、抓包或解密验证**，所以动词、帧格式与连接成功与否仍属未动态验证范围。
+**原生客户端存在真正的服务器推送通道，并非只轮询 `/api/v3/events*`。** `cloudpushsdk.dll` 的 connector/配置 HTTP 端点已于 2026-12-21 做只读 live 验证；**持久 TCP/UDP 推送通道本身仍未做 live 握手、抓包或解密验证**，故连接是否当前可用、帧格式与加密细节仍待验证。
 
 - `addons\cloudpushsdk\cloudpushsdk.dll`（458,112 字节，SHA-256 `c4dfcf3a…4ceb`）包含 `KCloudNotifyManagerPrivate::_initPushConnection`、`KConnection::connectToServer`、`KConnection::onReadyRead`、`KConnection::reconnect`、heartbeat 等符号，以及基于 `QAbstractSocket` 的持久 TCP/UDP 通道和 `KAuth`/`KCloudChannelEncrypt` 加密/认证符号。它是长连接实现，不是一次性 HTTP 请求。
-- 连接器/推送端点字面量：`login.psvr.wps.cn/api/v1/connectors`、`logintcp.wps.cn/api/v1/connectors`、`logintcpnv.wps.cn/api/v1/connectors`、`push.psvr.wps.cn`。配置字面量：`login.wpscdn.cn/params/login_params_tcp.json`、`login_params_udp.json`、`public_keys.json`。
+- 连接器/推送端点字面量：`login.psvr.wps.cn/api/v1/connectors`、`logintcp.wps.cn/api/v1/connectors`、`logintcpnv.wps.cn/api/v1/connectors`、`push.psvr.wps.cn`。配置字面量：`login.wpscdn.cn/params/login_params_tcp.json`、`login_params_udp.json`、`public_keys.json`。**live 2026-12-21：**`GET login.psvr.wps.cn/api/v1/connectors` 带 `client-type: wps-pc`、`client-chan: wps-pc`（`client-chan` 仅校验非空）、`client-ver: 12.1.0.20784` 和 Cookie 返回 HTTP 200 JSON：`Connectors[{Weight,Addr,Protocol:"udp"}]`、`Token`（不透明十六进制临时值，32–40 hex，已脱敏）、`Timeout:150`、`is_mark_chan:0`。`logintcp/logintcpnv` 必须带小写 `?protocol=tcp|udp`，返回 200 TCP（:11111）或 UDP（:21111）connector 列表；缺该 query 或大小写写错返回 400 非 JSON（缺 `LoginReq.Protocol`），POST 返回 404。`login_params_tcp/udp` 返回 200 `{"login_retry_rate":100}`；`public_keys.json` 匿名 200 返回 keys。详见 [07-cloudpush-protocol.md](07-cloudpush-protocol.md)。
 - 鉴权相关名称：Cookie，以及 `wps_sid_auth=%1;wps_sids_auth=%2`、`auth-key`、`client-type`、`client-ver`、`Auth`、`sid`、`authToken`、`KAuth`、`KCloudChannelEncrypt`；实际令牌值未从二进制中还原。
 - 业务接线：`qingbangong.dll` 动态加载 `CloudNotifyManagerInstance`，并调用 `KCloudPushBizSdkInstance::registerPush`；推送代理包括 `KDirectPushMsgAgent`、`KCloudFileoplogAgent`、`KCloudDocAgent`。`ksyncengine.dll` 中可见 `KSyncEngineNotifySyncTask`、`cloudNotify` 任务类型与 `slot_folderHasChange`，说明推送/通知会进入同步任务调度。
 - 拉取与回退：`/api/v3/events`、`/api/v3/events/status_info`、`/api/v3/groups/{gid}/events` 是原生也调用的 pull 接口；`/api/v1/pull` 是离线回退候选，相关字面量为 `pullInterval`。实测事件响应形状见 [06-live-probe-results.md](06-live-probe-results.md)。
@@ -135,4 +135,4 @@ WPS 首页与 kdocs/WPS365 页面在 CEF 中运行。下载的 `www.kdocs.cn/lat
 - 未运行时抓包，因此无法给某次实际刷新归因到 `kaccountsdk` 还是 CEF 内账户 JS；两者端点与请求体相同且本机均有触发条件证据。
 - 原生加密记录未解密；未读取或记录真实令牌原文。
 - 团队文档部分页面仍是远程 kdocs 应用，原生侧重模型、权限、同步与导航；不能将全部 UI 都归为 Qt。
-- 未对 `cloudpushsdk` 的连接器、持久 TCP/UDP 通道做 live 连接、TLS/加密帧解密或心跳抓包；推送端点的 HTTP 动词、返回结构和 `KCloudChannelEncrypt` 算法仍需动态验证。`/api/v1/pull` 与 `pullInterval` 也没有 live 样本。
+- 已 live 验证三个 connector 主机（`login.psvr` 默认 UDP；`logintcp/logintcpnv` 需小写 `protocol=tcp|udp`）与 `login.wpscdn.cn` 三个配置；**仍未对 `cloudpushsdk` 的持久 TCP/UDP 通道做 live 连接、TLS/加密帧解密或心跳抓包**，`KCloudChannelEncrypt` 算法未恢复。`push.psvr.wps.cn` 路径未解；`/api/v1/pull` 与 `pullInterval` 也没有 live 样本。
