@@ -196,6 +196,10 @@ POSIX 测试进程会在第一次访问挂载点的 `CreateFile` 调用处阻塞
 `Local` 驱动（不是 mock）验证 `op.Link` 范围读取、`Put` 上传、跨目录
 重命名、大小写-only 重命名和子目录挂载范围。
 
+仓库级 `go test ./...` 也已运行：除 `pkg/aria2/rpc` 的 3 个测试因本机没有
+在 `localhost:6800` 启动 aria2 RPC 而连接失败外，其余包（包括
+`internal/mount`、`cmd`、`internal/op`、`internal/fs`、`server/*`）全部通过。
+
 命令行手工冒烟测试（2026-12-22，Windows amd64 / WinFsp 2.1 SxS）同样验证了：
 `--dry-run` 的 local profile 自动选择；默认网络挂载后盘符类型为 4、UNC 为
 `\\OpenList\OpenList-Z`，可通过盘符创建/追加文件，Ctrl+C 后优雅卸载并落盘；
