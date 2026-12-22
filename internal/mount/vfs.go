@@ -119,6 +119,8 @@ type VFS struct {
 	writeMu                  sync.RWMutex
 	writes                   map[string]*writeSession
 	opening                  map[string]*pendingWriteOpen
+	aliasCleanup             map[string]struct{}
+	aliasCleanupWG           sync.WaitGroup
 	writeView                atomic.Pointer[writeSessionView]
 	sessionEpoch             atomic.Uint64
 	readMu                   sync.Mutex
@@ -232,6 +234,9 @@ func (v *VFS) Close() error {
 		v.writes = make(map[string]*writeSession)
 		v.publishWriteViewLocked()
 		v.writeMu.Unlock()
+		// Wait for post-commit alias-backup cleanup that releases writeMu
+		// early, so the backend is not closed underneath it.
+		v.aliasCleanupWG.Wait()
 		v.cancel()
 		if v.rangeCache != nil {
 			if err := v.rangeCache.Close(); first == nil {
@@ -1032,6 +1037,10 @@ func (v *VFS) acquireWrite(req writeOpenRequest) (*writeSession, error) {
 	const maxAttempts = 6
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		v.writeMu.Lock()
+		if v.aliasCleanupReservedLocked(rel) {
+			v.writeMu.Unlock()
+			return nil, os.ErrNotExist
+		}
 		if s := v.writes[rel]; s != nil {
 			if v.writeOpenToken(rel).namespace != req.namespace {
 				v.writeMu.Unlock()
@@ -3043,6 +3052,11 @@ func (v *VFS) Rename(source, target string) error {
 	}
 	if aliasBackup != "" {
 		v.invalidateSubtree(aliasBackup)
+		if v.aliasCleanup == nil {
+			v.aliasCleanup = make(map[string]struct{})
+		}
+		v.aliasCleanup[aliasBackup] = struct{}{}
+		v.aliasCleanupWG.Add(1)
 	}
 	v.publishWriteViewLocked()
 	// Release writeMu before touching read handles: a read holding f.mu may
@@ -3066,6 +3080,19 @@ func (v *VFS) Rename(source, target string) error {
 				cleanupErr = &renameCleanupError{Err: aliasErr}
 			}
 		}
+		// Reacquire writeMu to release the cleanup reservation and discard any
+		// session that raced with the reservation window.
+		v.writeMu.Lock()
+		for _, session := range v.sessionsUnderLocked(aliasBackup) {
+			v.discardSessionLocked(session.s)
+		}
+		delete(v.aliasCleanup, aliasBackup)
+		v.publishWriteViewLocked()
+		v.writeMu.Unlock()
+		// A concurrent listing may have observed the hidden backup while it
+		// was being removed; evict any such transient metadata.
+		v.invalidateSubtree(aliasBackup)
+		v.aliasCleanupWG.Done()
 	}
 	if cleanupErr != nil {
 		// The namespace change happened. Keep VFS session/metadata state in
@@ -3093,6 +3120,15 @@ func (v *VFS) uniqueRenameBackupRel(ctx context.Context, target string) (string,
 		}
 	}
 	return "", errors.New("could not allocate a unique rename backup name")
+}
+
+func (v *VFS) aliasCleanupReservedLocked(rel string) bool {
+	for backup := range v.aliasCleanup {
+		if rel == backup || strings.HasPrefix(rel, backup+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 func (v *VFS) removeBackupTree(ctx context.Context, rel string) error {

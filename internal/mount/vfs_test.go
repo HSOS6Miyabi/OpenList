@@ -2082,6 +2082,34 @@ func (b *renameFaultBackend) Rename(ctx context.Context, oldRel, newRel string) 
 	return b.memBackend.Rename(ctx, oldRel, newRel)
 }
 
+type blockingAliasCleanupBackend struct {
+	*memBackend
+	once    sync.Once
+	started chan struct{}
+	release chan struct{}
+	mu      sync.Mutex
+	removed string
+}
+
+func (b *blockingAliasCleanupBackend) Remove(ctx context.Context, rel string) error {
+	if strings.HasPrefix(rel, ".openlist-rename-") {
+		b.mu.Lock()
+		b.removed = rel
+		b.mu.Unlock()
+		b.once.Do(func() {
+			close(b.started)
+			<-b.release
+		})
+	}
+	return b.memBackend.Remove(ctx, rel)
+}
+
+func (b *blockingAliasCleanupBackend) blockedRel() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.removed
+}
+
 func (b *blockingMakeDirBackend) MakeDir(ctx context.Context, rel string) error {
 	if rel == b.blockRel {
 		b.once.Do(func() {
@@ -2474,6 +2502,102 @@ func TestVFSRenameReplacesCaseAliasDirectoryTarget(t *testing.T) {
 	mb.mu.Unlock()
 	if oldFooDir || oldFooChild || !newFooDir || !newFooChild || barDir || leftovers != 0 {
 		t.Fatalf("directory alias replacement: oldFoo=%v/%v newFoo=%v/%v bar=%v leftovers=%d", oldFooDir, oldFooChild, newFooDir, newFooChild, barDir, leftovers)
+	}
+}
+
+func TestVFSRenameAliasCleanupBlocksBackupWrites(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["foo"] = []byte("old-target")
+	mb.files["bar"] = []byte("source")
+	bb := &blockingAliasCleanupBackend{memBackend: mb, started: make(chan struct{}), release: make(chan struct{})}
+	v, err := NewVFS(bb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(bb.release) }) }
+	defer v.Close()
+	defer release()
+	renameDone := make(chan error, 1)
+	go func() { renameDone <- v.Rename("/bar", "/FOO") }()
+	select {
+	case <-bb.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("alias backup cleanup did not reach backend Remove")
+	}
+	backupRel := bb.blockedRel()
+	if backupRel == "" {
+		release()
+		t.Fatal("blocked cleanup did not record backup path")
+	}
+	f, err := v.OpenFile("/"+backupRel, os.O_CREATE|os.O_RDWR, 0o666)
+	if err == nil {
+		_ = f.Close()
+		release()
+		t.Fatalf("write open on backup path %q succeeded during cleanup", backupRel)
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		release()
+		t.Fatalf("write open on backup path during cleanup = %v, want os.ErrNotExist", err)
+	}
+	release()
+	if err := <-renameDone; err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	mb.mu.Lock()
+	_, hidden := mb.files[backupRel]
+	upper := append([]byte(nil), mb.files["FOO"]...)
+	mb.mu.Unlock()
+	if hidden || string(upper) != "source" {
+		t.Fatalf("after cleanup: hidden=%v FOO=%q; want hidden=false FOO=source", hidden, upper)
+	}
+}
+
+func TestVFSCloseWaitsForAliasBackupCleanup(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["foo"] = []byte("old-target")
+	mb.files["bar"] = []byte("source")
+	bb := &blockingAliasCleanupBackend{memBackend: mb, started: make(chan struct{}), release: make(chan struct{})}
+	v, err := NewVFS(bb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(bb.release) }) }
+	defer release()
+	renameDone := make(chan error, 1)
+	go func() { renameDone <- v.Rename("/bar", "/FOO") }()
+	select {
+	case <-bb.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("alias backup cleanup did not reach backend Remove")
+	}
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- v.Close() }()
+	select {
+	case err := <-closeDone:
+		release()
+		t.Fatalf("Close returned while alias backup cleanup was blocked: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	release()
+	if err := <-renameDone; err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	if err := <-closeDone; err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	mb.mu.Lock()
+	hidden := false
+	for key := range mb.files {
+		if strings.HasPrefix(key, ".openlist-rename-") {
+			hidden = true
+		}
+	}
+	upper := append([]byte(nil), mb.files["FOO"]...)
+	mb.mu.Unlock()
+	if hidden || string(upper) != "source" {
+		t.Fatalf("after rename+Close: hidden=%v FOO=%q; want hidden=false FOO=source", hidden, upper)
 	}
 }
 
