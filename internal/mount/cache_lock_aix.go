@@ -4,25 +4,47 @@ package mount
 
 import (
 	"os"
+	"path/filepath"
+	"sync"
 
 	"golang.org/x/sys/unix"
 )
 
 type cacheSessionLease struct {
-	f *os.File
+	f    *os.File
+	path string
 }
 
+var aixLeaseRegistry = struct {
+	sync.Mutex
+	held map[string]struct{}
+}{held: make(map[string]struct{})}
+
 func acquireCacheSessionLease(path string) (*cacheSessionLease, error) {
+	path = filepath.Clean(path)
+	aixLeaseRegistry.Lock()
+	if _, busy := aixLeaseRegistry.held[path]; busy {
+		aixLeaseRegistry.Unlock()
+		return nil, os.ErrExist
+	}
+	aixLeaseRegistry.held[path] = struct{}{}
+	aixLeaseRegistry.Unlock()
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
+		aixLeaseRegistry.Lock()
+		delete(aixLeaseRegistry.held, path)
+		aixLeaseRegistry.Unlock()
 		return nil, err
 	}
 	lk := unix.Flock_t{Type: unix.F_WRLCK}
 	if err := unix.FcntlFlock(f.Fd(), unix.F_SETLK, &lk); err != nil {
 		_ = f.Close()
+		aixLeaseRegistry.Lock()
+		delete(aixLeaseRegistry.held, path)
+		aixLeaseRegistry.Unlock()
 		return nil, err
 	}
-	return &cacheSessionLease{f: f}, nil
+	return &cacheSessionLease{f: f, path: path}, nil
 }
 
 func (l *cacheSessionLease) release() error {
@@ -33,5 +55,10 @@ func (l *cacheSessionLease) release() error {
 	_ = unix.FcntlFlock(l.f.Fd(), unix.F_SETLK, &lk)
 	err := l.f.Close()
 	l.f = nil
+	// F_SETLK locks are process-scoped; the in-process registry is what keeps
+	// a second newRangeCache in the same process from reaping a live session.
+	aixLeaseRegistry.Lock()
+	delete(aixLeaseRegistry.held, filepath.Clean(l.path))
+	aixLeaseRegistry.Unlock()
 	return err
 }
