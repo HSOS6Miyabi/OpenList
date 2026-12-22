@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -262,8 +263,8 @@ func parseMountSize(s string) (int64, error) {
 	}
 	numStr := lower[:i]
 	suffix := strings.TrimSpace(lower[i:])
-	var num float64
-	if _, err := fmt.Sscanf(numStr, "%g", &num); err != nil || math.IsNaN(num) || math.IsInf(num, 0) {
+	num, err := strconv.ParseFloat(numStr, 64)
+	if err != nil || math.IsNaN(num) || math.IsInf(num, 0) {
 		return 0, fmt.Errorf("invalid size %q", s)
 	}
 	mult := float64(1)
@@ -279,6 +280,8 @@ func parseMountSize(s string) (int64, error) {
 		mult = 1 << 40
 	case "p", "pb", "pi", "pib":
 		mult = 1 << 50
+	case "e", "eb", "ei", "eib":
+		mult = 1 << 60
 	default:
 		return 0, fmt.Errorf("unknown size suffix %q", suffix)
 	}
@@ -317,8 +320,8 @@ func parseMountDuration(s string) (time.Duration, error) {
 		if i == 0 {
 			return 0, fmt.Errorf("invalid duration %q", s)
 		}
-		var v float64
-		if _, err := fmt.Sscanf(body[:i], "%g", &v); err != nil {
+		v, err := strconv.ParseFloat(body[:i], 64)
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
 			return 0, fmt.Errorf("invalid duration %q", s)
 		}
 		body = body[i:]

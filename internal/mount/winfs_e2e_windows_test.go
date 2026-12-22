@@ -302,3 +302,42 @@ func slicesEqual(a, b []string) bool {
 	}
 	return true
 }
+
+func TestNormalizeWinFSPMountPoint(t *testing.T) {
+	tests := []struct {
+		raw       string
+		want      string
+		wantDrive bool
+		wantErr   bool
+	}{
+		{raw: "x:", want: "X:", wantDrive: true},
+		{raw: `X:\`, want: "X:", wantDrive: true},
+		{raw: `X:/`, want: "X:", wantDrive: true},
+		{raw: `\\?\X:\`, want: "X:", wantDrive: true},
+		{raw: `C:\mount\dir`},
+		{raw: `\\?\C:\mount\dir`},
+		{raw: `\\server\share`, wantErr: true},
+		{raw: `//server/share`, wantErr: true},
+		{raw: `\\?\UNC\server\share`, wantErr: true},
+		{raw: "", wantErr: true},
+	}
+	for _, tt := range tests {
+		got, drive, err := normalizeWinFSPMountPoint(tt.raw)
+		if (err != nil) != tt.wantErr {
+			t.Errorf("normalizeWinFSPMountPoint(%q) err=%v wantErr=%v", tt.raw, err, tt.wantErr)
+			continue
+		}
+		if err != nil {
+			continue
+		}
+		if drive != tt.wantDrive {
+			t.Errorf("normalizeWinFSPMountPoint(%q) drive=%v want=%v", tt.raw, drive, tt.wantDrive)
+		}
+		if tt.want != "" && got != tt.want {
+			t.Errorf("normalizeWinFSPMountPoint(%q)=%q want %q", tt.raw, got, tt.want)
+		}
+		if tt.want == "" && !filepath.IsAbs(got) {
+			t.Errorf("normalizeWinFSPMountPoint(%q)=%q, want absolute directory path", tt.raw, got)
+		}
+	}
+}

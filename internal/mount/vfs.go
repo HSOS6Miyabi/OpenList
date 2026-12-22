@@ -34,6 +34,11 @@ type File interface {
 	Stat() (os.FileInfo, error)
 	Sync() error
 	Truncate(size int64) error
+	// Optional gofs.FileWriteEx extensions for atomic append and constrained
+	// (within-existing-size) writes. They are part of File because every File
+	// produced by this package is a *vfsFile and implements them.
+	Append(p []byte) (int, error)
+	ConstrainedWriteAt(p []byte, off int64) (int, error)
 }
 
 var _ File = (*vfsFile)(nil)
@@ -62,6 +67,14 @@ type VFS struct {
 	metaMu sync.RWMutex
 	attrs  map[string]attrCacheEntry
 	dirs   map[string]dirCacheEntry
+	// metaEpoch increases on every metadata mutation. Loads capture it before
+	// contacting the backend and refuse to repopulate the caches if a
+	// concurrent Remove/Rename/upload completed in the meantime.
+	metaEpoch uint64
+	// cacheKeys tracks paths seen by the disk range cache so directory
+	// removal/rename can invalidate every cached child, not just the
+	// directory's own (unused) key.
+	cacheKeys map[string]struct{}
 
 	statGroup singleflight.Group[lookupResult]
 	dirGroup  singleflight.Group[[]Entry]
@@ -83,15 +96,24 @@ func NewVFS(backend Backend, opts EffectiveOptions) (*VFS, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	v := &VFS{
-		backend: backend,
-		opts:    opts,
-		ctx:     ctx,
-		cancel:  cancel,
-		attrs:   make(map[string]attrCacheEntry),
-		dirs:    make(map[string]dirCacheEntry),
-		writes:  make(map[string]*writeSession),
+		backend:   backend,
+		opts:      opts,
+		ctx:       ctx,
+		cancel:    cancel,
+		attrs:     make(map[string]attrCacheEntry),
+		dirs:      make(map[string]dirCacheEntry),
+		cacheKeys: make(map[string]struct{}),
+		writes:    make(map[string]*writeSession),
 	}
-	if opts.CacheMode == CacheModeFull {
+	useReadCache := opts.CacheMode == CacheModeFull
+	if !useReadCache && (opts.CacheMode == CacheModeMinimal || opts.CacheMode == CacheModeWrites) {
+		// These modes bypass the read cache on backends with normal range
+		// reads. A streaming-only backend cannot serve random reads cheaply
+		// (or reliably), so fall back to the same block cache as full mode.
+		caps := backend.Capabilities()
+		useReadCache = caps.StreamingOnly || !caps.RangeReads
+	}
+	if useReadCache {
 		block := opts.ReadChunkSize
 		if block <= 0 {
 			block = 4 << 20
@@ -126,9 +148,11 @@ func (v *VFS) Close() error {
 		for _, s := range v.writes {
 			s.mu.Lock()
 			if s.f != nil {
+				flushFailed := false
 				if s.dirty {
 					if err := s.syncLocked(); err != nil {
 						log.Errorf("mount: flushing %s during close failed: %v", s.rel, err)
+						flushFailed = true
 						if first == nil {
 							first = err
 						}
@@ -136,6 +160,13 @@ func (v *VFS) Close() error {
 				}
 				_ = s.f.Close()
 				s.f = nil
+				if flushFailed {
+					// Preserve the only copy of the dirty data for manual
+					// recovery instead of deleting the staging file.
+					log.Errorf("mount: staged data for %s retained at %s", s.rel, s.path)
+					s.mu.Unlock()
+					continue
+				}
 			}
 			_ = os.Remove(s.path)
 			s.mu.Unlock()
@@ -196,42 +227,32 @@ func (v *VFS) canonicalNewRel(ctx context.Context, rel string) (string, error) {
 
 func (v *VFS) clearMeta() {
 	v.metaMu.Lock()
+	v.metaEpoch++
 	clear(v.attrs)
 	clear(v.dirs)
 	v.metaMu.Unlock()
 }
 
-func (v *VFS) dropMeta(rel string) {
-	prefix := rel + "/"
-	v.metaMu.Lock()
-	delete(v.attrs, rel)
-	for key := range v.attrs {
-		if key == rel || strings.HasPrefix(key, prefix) {
-			delete(v.attrs, key)
-		}
-	}
-	for key := range v.dirs {
-		if key == rel || strings.HasPrefix(key, prefix) {
-			delete(v.dirs, key)
-		}
-	}
-	if rel != "." {
-		delete(v.dirs, stdpath.Dir(rel))
-	}
-	v.metaMu.Unlock()
-}
-
 func (v *VFS) afterMutation(rel string) {
-	v.dropMeta(rel)
-	if v.rangeCache != nil {
-		v.rangeCache.Invalidate(rel)
-	}
+	v.invalidateSubtree(rel)
 }
 
 func (v *VFS) rememberEntry(rel string, e Entry) {
+	v.rememberEntryAt(rel, e, v.metaEpochValue())
+}
+
+func (v *VFS) metaEpochValue() uint64 {
+	v.metaMu.RLock()
+	defer v.metaMu.RUnlock()
+	return v.metaEpoch
+}
+
+func (v *VFS) rememberEntryAt(rel string, e Entry, epoch uint64) {
 	if v.opts.AttrTimeout > 0 {
 		v.metaMu.Lock()
-		v.attrs[rel] = attrCacheEntry{entry: e, expires: time.Now().Add(v.opts.AttrTimeout)}
+		if v.metaEpoch == epoch {
+			v.attrs[rel] = attrCacheEntry{entry: e, expires: time.Now().Add(v.opts.AttrTimeout)}
+		}
 		v.metaMu.Unlock()
 	}
 }
@@ -262,13 +283,17 @@ func (v *VFS) cachedDir(rel string) ([]Entry, bool) {
 	return d.entries, true
 }
 
-func (v *VFS) storeDir(rel string, entries []Entry) {
+func (v *VFS) storeDir(rel string, entries []Entry, epoch uint64) {
 	now := time.Now()
 	if v.opts.DirCacheTime > 0 {
 		expires := now.Add(v.opts.DirCacheTime)
 		// Store a copy so callers cannot mutate cached metadata.
 		cp := append([]Entry(nil), entries...)
 		v.metaMu.Lock()
+		if v.metaEpoch != epoch {
+			v.metaMu.Unlock()
+			return
+		}
 		v.dirs[rel] = dirCacheEntry{entries: cp, expires: expires}
 		if v.opts.AttrTimeout > 0 {
 			for _, e := range entries {
@@ -294,11 +319,12 @@ func (v *VFS) listDir(ctx context.Context, rel string) ([]Entry, error) {
 		if entries, ok := v.cachedDir(rel); ok {
 			return entries, nil
 		}
+		epoch := v.metaEpochValue()
 		entries, err := v.backend.List(ctx, rel)
 		if err != nil {
 			return nil, mapBackendError(err)
 		}
-		v.storeDir(rel, entries)
+		v.storeDir(rel, entries, epoch)
 		return entries, nil
 	})
 	if err != nil {
@@ -404,54 +430,80 @@ func (v *VFS) lookup(ctx context.Context, rel string) (string, Entry, error) {
 		return rel, e, nil
 	}
 	res, err, _ := v.statGroup.Do(rel, func() (lookupResult, error) {
+		if e, ok := v.sessionEntry(rel); ok {
+			return lookupResult{actual: rel, entry: e}, nil
+		}
 		if e, ok := v.cachedAttr(rel); ok {
 			return lookupResult{actual: rel, entry: e}, nil
 		}
-		e, err := v.backend.Stat(ctx, rel)
-		if err == nil {
-			if e.IsDir {
-				e.Size = 0
-			}
-			v.rememberEntry(rel, e)
-			return lookupResult{actual: rel, entry: e}, nil
-		}
-		if !errors.Is(err, os.ErrNotExist) {
-			return lookupResult{}, mapBackendError(err)
-		}
-		// The remote may be case-sensitive while Windows is not. Find the
-		// real spelling from the parent listing before reporting ENOENT.
+		epoch := v.metaEpochValue()
 		parent := stdpath.Dir(rel)
 		if parent == "." || parent == "/" {
 			parent = "."
 		}
-		parentActual := parent
+		base := stdpath.Base(rel)
+		parentActual := "."
+		parentKnown := true
 		if parent != "." {
-			var perr error
-			parentActual, _, perr = v.lookup(ctx, parent)
-			if perr != nil {
-				if errors.Is(perr, os.ErrNotExist) {
-					return lookupResult{}, os.ErrNotExist
-				}
+			pa, pe, perr := v.lookup(ctx, parent)
+			switch {
+			case perr == nil && pe.IsDir:
+				parentActual = pa
+			case perr == nil:
+				return lookupResult{}, os.ErrNotExist
+			case errors.Is(perr, os.ErrNotExist):
+				parentKnown = false
+			default:
 				return lookupResult{}, perr
 			}
 		}
-		entries, derr := v.listDir(ctx, parentActual)
-		if derr != nil {
-			if errors.Is(derr, os.ErrNotExist) {
-				return lookupResult{}, os.ErrNotExist
-			}
-			return lookupResult{}, derr
-		}
-		base := stdpath.Base(rel)
-		for _, candidate := range entries {
-			if strings.EqualFold(candidate.Name, base) {
-				if candidate.IsDir {
-					candidate.Size = 0
+
+		// Resolve the leaf through the canonical parent listing. This is the
+		// only reliable source of the real spelling on case-insensitive
+		// backends: backend.Stat may accept a differently-cased alias and
+		// return the requested spelling instead of the stored one. Canonical
+		// keys are essential because write sessions, metadata caches and
+		// range-cache blocks are all keyed by path.
+		var listErr error
+		if parentKnown {
+			entries, derr := v.listDir(ctx, parentActual)
+			if derr == nil {
+				for _, candidate := range entries {
+					if !strings.EqualFold(candidate.Name, base) {
+						continue
+					}
+					if candidate.IsDir {
+						candidate.Size = 0
+					}
+					actual := relFromParts(parentActual, candidate.Name)
+					v.rememberEntryAt(actual, candidate, epoch)
+					return lookupResult{actual: actual, entry: candidate}, nil
 				}
-				actual := relFromParts(parentActual, candidate.Name)
-				v.rememberEntry(actual, candidate)
-				return lookupResult{actual: actual, entry: candidate}, nil
+			} else {
+				listErr = derr
 			}
+		}
+
+		// Fallback for drivers that can stat an object not returned by their
+		// parent listing (or whose listing failed). Use the entry's own name
+		// when it carries a different spelling.
+		e, serr := v.backend.Stat(ctx, rel)
+		if serr == nil {
+			if e.IsDir {
+				e.Size = 0
+			}
+			actual := rel
+			if parentKnown && e.Name != "" && e.Name != base && strings.EqualFold(e.Name, base) {
+				actual = relFromParts(parentActual, e.Name)
+			}
+			v.rememberEntryAt(actual, e, epoch)
+			return lookupResult{actual: actual, entry: e}, nil
+		}
+		if !errors.Is(serr, os.ErrNotExist) {
+			return lookupResult{}, mapBackendError(serr)
+		}
+		if listErr != nil && !errors.Is(listErr, os.ErrNotExist) {
+			return lookupResult{}, mapBackendError(listErr)
 		}
 		return lookupResult{}, os.ErrNotExist
 	})
@@ -520,16 +572,20 @@ func (v *VFS) Stat(name string) (os.FileInfo, error) {
 }
 
 type writeSession struct {
-	v     *VFS
-	rel   string
-	f     *os.File
-	path  string
-	refs  int
-	dirty bool
-	mu    sync.Mutex
+	v         *VFS
+	rel       string
+	f         *os.File
+	path      string
+	refs      int
+	dirty     bool
+	discarded bool
+	mu        sync.Mutex
 }
 
 func (s *writeSession) syncLocked() error {
+	if s.discarded {
+		return nil
+	}
 	if s.f == nil {
 		return os.ErrClosed
 	}
@@ -555,6 +611,7 @@ func (s *writeSession) syncLocked() error {
 
 func (v *VFS) afterMutationWrite(rel string, size int64) {
 	v.metaMu.Lock()
+	v.metaEpoch++
 	// Update the cached entry in place with a temporary-style object: it is
 	// enough for the next Stat to see the new size and Open to get a fresh
 	// handle. Directory caches are invalidated so listings reload.
@@ -569,6 +626,7 @@ func (v *VFS) afterMutationWrite(rel string, size int64) {
 		parent = "."
 	}
 	delete(v.dirs, parent)
+	delete(v.cacheKeys, rel)
 	v.metaMu.Unlock()
 	if v.rangeCache != nil {
 		v.rangeCache.Invalidate(rel)
@@ -666,7 +724,7 @@ func (v *VFS) rangeRead(ctx context.Context, rel string, size, off int64, p []by
 			p = p[:size-off]
 		}
 	}
-	if v.opts.CacheMode == CacheModeFull && v.rangeCache != nil {
+	if v.rangeCache != nil {
 		fetch := func(fctx context.Context, fo, fl int64) (io.ReadCloser, error) {
 			return v.backend.OpenRange(fctx, rel, fo, fl)
 		}
@@ -679,6 +737,9 @@ func (v *VFS) rangeRead(ctx context.Context, rel string, size, off int64, p []by
 		if readAhead < 0 {
 			readAhead = 0
 		}
+		v.metaMu.Lock()
+		v.cacheKeys[rel] = struct{}{}
+		v.metaMu.Unlock()
 		n, err := v.rangeCache.ReadAt(v.ctx, rel, size, off, p, fetch, readAhead)
 		if err != nil && errors.Is(err, io.EOF) && n == len(p) {
 			err = nil
@@ -824,8 +885,9 @@ func (v *VFS) OpenFile(name string, flag int, perm os.FileMode) (File, error) {
 	if !exists && flag&os.O_CREATE == 0 {
 		return nil, os.ErrNotExist
 	}
+	creating := !exists && flag&os.O_CREATE != 0
 	writeIntent := flag&(os.O_WRONLY|os.O_RDWR|os.O_APPEND|os.O_TRUNC) != 0
-	if writeIntent && v.readOnly() {
+	if (writeIntent || creating) && v.readOnly() {
 		return nil, os.ErrPermission
 	}
 	allowRead := flag&(os.O_RDONLY|os.O_RDWR) != 0 || !writeIntent
@@ -850,14 +912,20 @@ func (v *VFS) OpenFile(name string, flag int, perm os.FileMode) (File, error) {
 	if !exists {
 		e = Entry{Name: stdpath.Base(actual), ModTime: time.Now()}
 	}
-	if allowWrite {
+	if allowWrite || creating {
 		s, aerr := v.acquireWrite(actual, e, !(exists && flag&os.O_TRUNC != 0))
 		if aerr != nil {
 			return nil, aerr
 		}
 		if exists && flag&os.O_TRUNC != 0 {
 			s.mu.Lock()
-			if err := s.f.Truncate(0); err != nil {
+			var err error
+			if s.f == nil {
+				err = os.ErrClosed
+			} else {
+				err = s.f.Truncate(0)
+			}
+			if err != nil {
 				s.mu.Unlock()
 				v.releaseWrite(s, false)
 				return nil, err
@@ -869,12 +937,16 @@ func (v *VFS) OpenFile(name string, flag int, perm os.FileMode) (File, error) {
 		if !exists {
 			info = &fileInfo{entry: Entry{Name: e.Name, ModTime: e.ModTime}, readOnly: false, path: actual}
 		}
-		return &vfsFile{v: v, rel: actual, entry: e, info: info, allowRead: allowRead, allowWrite: true, appendMode: flag&os.O_APPEND != 0, session: s}, nil
+		return &vfsFile{v: v, rel: actual, entry: e, info: info, allowRead: allowRead, allowWrite: allowWrite, appendMode: flag&os.O_APPEND != 0, session: s}, nil
 	}
 	info := v.infoFor(actual, e)
 	if s := v.retainWriteSession(actual); s != nil {
 		s.mu.Lock()
-		st, serr := s.f.Stat()
+		var st os.FileInfo
+		serr := os.ErrClosed
+		if s.f != nil {
+			st, serr = s.f.Stat()
+		}
 		s.mu.Unlock()
 		if serr == nil {
 			live := Entry{Name: stdpath.Base(actual), Size: st.Size(), ModTime: st.ModTime()}
@@ -900,17 +972,68 @@ func (v *VFS) retainWriteSession(rel string) *writeSession {
 	return nil
 }
 
+type keyedWriteSession struct {
+	key string
+	s   *writeSession
+}
+
+// sessionsUnderLocked returns active staging sessions at rel and below it.
+// The caller must hold v.writeMu.
+func (v *VFS) sessionsUnderLocked(rel string) []keyedWriteSession {
+	prefix := rel + "/"
+	var out []keyedWriteSession
+	for key, s := range v.writes {
+		if key == rel || strings.HasPrefix(key, prefix) {
+			out = append(out, keyedWriteSession{key: key, s: s})
+		}
+	}
+	return out
+}
+
+// discardSessionLocked drops a staging file and makes its still-open handles
+// inert: later Close calls must not upload it and resurrect a removed or
+// rename-overwritten path. The caller must hold v.writeMu.
+func (v *VFS) discardSessionLocked(s *writeSession) {
+	s.mu.Lock()
+	if s.f != nil {
+		_ = s.f.Close()
+		s.f = nil
+	}
+	if s.path != "" {
+		_ = os.Remove(s.path)
+	}
+	s.dirty = false
+	s.discarded = true
+	s.mu.Unlock()
+	for key, current := range v.writes {
+		if current == s {
+			delete(v.writes, key)
+		}
+	}
+}
+
 func (v *VFS) releaseWrite(s *writeSession, upload bool) error {
 	v.writeMu.Lock()
 	defer v.writeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var upErr error
-	if upload {
+	if upload && !s.discarded {
 		upErr = s.syncLocked()
 	}
 	s.refs--
+	if s.discarded {
+		return upErr
+	}
 	if s.refs <= 0 {
+		if upload && upErr != nil {
+			// Keep the staging file and session (with zero active handles) so
+			// that a later open/Sync can retry the upload. Windows' gofs Close
+			// ignores the error returned here, so dropping the only copy would
+			// silently lose writes.
+			log.Errorf("mount: upload of %s failed; staged data retained at %s for retry: %v", s.rel, s.path, upErr)
+			return upErr
+		}
 		if s.f != nil {
 			_ = s.f.Close()
 			s.f = nil
@@ -959,9 +1082,8 @@ func (f *vfsFile) ReadAt(p []byte, off int64) (int, error) {
 	if f.dir {
 		return 0, errors.New("mount: read on directory")
 	}
-	short := f.entry.Size >= 0 && off+int64(len(p)) > f.entry.Size && f.session == nil
 	n, err := f.readAtLocked(p, off)
-	if err == nil && short && n < len(p) {
+	if err == nil && f.session == nil && f.entry.Size >= 0 && off+int64(len(p)) > f.entry.Size && n < len(p) {
 		err = io.EOF
 	}
 	return n, err
@@ -986,7 +1108,29 @@ func (f *vfsFile) readAtLocked(p []byte, off int64) (int, error) {
 	if !f.allowRead {
 		return 0, os.ErrPermission
 	}
+	f.refreshReadMetadataLocked()
 	return f.v.readAt(f.v.ctx, f.rel, f.entry, off, p, &f.direct)
+}
+
+// refreshReadMetadataLocked keeps a long-lived read handle coherent with
+// uploads made through other handles. Without this, the handle would keep its
+// original size forever and the direct-read window could serve overwritten
+// bytes. The metadata cache makes this cheap once the TTL is active.
+func (f *vfsFile) refreshReadMetadataLocked() {
+	if f.session != nil || f.dir {
+		return
+	}
+	actual, e, err := f.v.lookup(f.v.ctx, f.rel)
+	if err != nil || e.IsDir {
+		return
+	}
+	changed := actual != f.rel || e.Size != f.entry.Size || e.ID != f.entry.ID || !e.ModTime.Equal(f.entry.ModTime)
+	f.rel = actual
+	f.entry = e
+	f.info = f.v.infoFor(actual, e)
+	if changed {
+		f.direct = directReadBuf{}
+	}
 }
 
 func (f *vfsFile) Write(p []byte) (int, error) {
@@ -1001,35 +1145,37 @@ func (f *vfsFile) Write(p []byte) (int, error) {
 	if !f.allowWrite || f.session == nil {
 		return 0, os.ErrPermission
 	}
-	off := f.off
-	if f.appendMode {
-		f.session.mu.Lock()
-		if st, err := f.session.f.Stat(); err == nil {
-			off = st.Size()
-		}
-		f.session.mu.Unlock()
-	}
-	n, err := f.writeAtSession(p, off)
+	n, usedOff, err := f.writeAtSession(p, f.off, f.appendMode)
 	if n > 0 {
-		f.off = off + int64(n)
+		f.off = usedOff + int64(n)
 	}
 	return n, err
 }
 
-func (f *vfsFile) writeAtSession(p []byte, off int64) (int, error) {
-	if off < 0 {
-		return 0, os.ErrInvalid
+// writeAtSession performs an optional append offset lookup and the write
+// under one session lock, so concurrent appenders cannot compute the same
+// end-of-file offset. It returns the offset actually used.
+func (f *vfsFile) writeAtSession(p []byte, off int64, appendMode bool) (int, int64, error) {
+	if !appendMode && off < 0 {
+		return 0, off, os.ErrInvalid
 	}
 	f.session.mu.Lock()
 	defer f.session.mu.Unlock()
 	if f.session.f == nil {
-		return 0, os.ErrClosed
+		return 0, off, os.ErrClosed
+	}
+	if appendMode {
+		st, err := f.session.f.Stat()
+		if err != nil {
+			return 0, off, err
+		}
+		off = st.Size()
 	}
 	n, err := f.session.f.WriteAt(p, off)
 	if n > 0 {
 		f.session.dirty = true
 	}
-	return n, err
+	return n, off, err
 }
 
 func (f *vfsFile) WriteAt(p []byte, off int64) (int, error) {
@@ -1044,7 +1190,65 @@ func (f *vfsFile) WriteAt(p []byte, off int64) (int, error) {
 	if !f.allowWrite || f.session == nil {
 		return 0, os.ErrPermission
 	}
-	return f.writeAtSession(p, off)
+	n, _, err := f.writeAtSession(p, off, false)
+	return n, err
+}
+
+// Append and ConstrainedWriteAt implement gofs.FileWriteEx. This avoids
+// gofs's fallback implementations, which perform Stat and WriteAt in separate
+// critical sections and therefore race under concurrent writes.
+func (f *vfsFile) Append(p []byte) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.failClosed(); err != nil {
+		return 0, err
+	}
+	if f.dir {
+		return 0, os.ErrInvalid
+	}
+	if !f.allowWrite || f.session == nil {
+		return 0, os.ErrPermission
+	}
+	n, _, err := f.writeAtSession(p, 0, true)
+	return n, err
+}
+
+func (f *vfsFile) ConstrainedWriteAt(p []byte, off int64) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.failClosed(); err != nil {
+		return 0, err
+	}
+	if f.dir {
+		return 0, os.ErrInvalid
+	}
+	if !f.allowWrite || f.session == nil {
+		return 0, os.ErrPermission
+	}
+	if off < 0 {
+		return 0, os.ErrInvalid
+	}
+	f.session.mu.Lock()
+	defer f.session.mu.Unlock()
+	if f.session.f == nil {
+		return 0, os.ErrClosed
+	}
+	st, err := f.session.f.Stat()
+	if err != nil {
+		return 0, err
+	}
+	size := st.Size()
+	if off >= size {
+		return 0, nil
+	}
+	if end := off + int64(len(p)); end > size {
+		p = p[:size-off]
+	}
+	n, err := f.session.f.WriteAt(p, off)
+	if n > 0 {
+		f.session.dirty = true
+	}
+	return n, err
 }
 
 func (f *vfsFile) Seek(offset int64, whence int) (int64, error) {
@@ -1141,6 +1345,7 @@ func (f *vfsFile) statLocked() (os.FileInfo, error) {
 		}
 		return &fileInfo{entry: e, readOnly: f.v.readOnly(), path: f.rel}, nil
 	}
+	f.refreshReadMetadataLocked()
 	return f.info, nil
 }
 
@@ -1254,10 +1459,23 @@ func (v *VFS) Remove(name string) error {
 	if err != nil {
 		return err
 	}
-	if err := v.backend.Remove(v.ctx, actual); err != nil {
-		return mapBackendError(err)
+	v.writeMu.Lock()
+	defer v.writeMu.Unlock()
+	sessions := v.sessionsUnderLocked(actual)
+	removeErr := mapBackendError(v.backend.Remove(v.ctx, actual))
+	if removeErr != nil {
+		// A file that only exists in a staging session (new file, or an
+		// existing file already uploaded then edited again after Remove was
+		// requested) can legitimately be absent in the backend. Any matching
+		// session is discarded below, so that is success rather than ENOENT.
+		if len(sessions) == 0 || !errors.Is(removeErr, os.ErrNotExist) {
+			return removeErr
+		}
 	}
-	v.invalidateSubtree(actual)
+	for _, session := range sessions {
+		v.discardSessionLocked(session.s)
+	}
+	v.afterMutation(actual)
 	return nil
 }
 
@@ -1288,20 +1506,73 @@ func (v *VFS) Rename(source, target string) error {
 	if err != nil {
 		return err
 	}
+	targetActual := newRel
+	if ta, _, lookupErr := v.lookup(v.ctx, newRel); lookupErr == nil {
+		targetActual = ta
+	}
+
+	// Serialize renames with writes through the same sessions. Dirty source
+	// sessions are uploaded first so the backend actually contains the bytes
+	// being moved; afterwards their keys are rebound to the target so a later
+	// close cannot recreate the old path. Any staging session that belonged to
+	// an existing destination is discarded once the rename replaces it.
+	v.writeMu.Lock()
+	defer v.writeMu.Unlock()
+	sourceSessions := v.sessionsUnderLocked(oldActual)
+	for _, session := range sourceSessions {
+		session.s.mu.Lock()
+		if !session.s.discarded && session.s.dirty {
+			if err := session.s.syncLocked(); err != nil {
+				session.s.mu.Unlock()
+				return mapBackendError(err)
+			}
+		}
+		session.s.mu.Unlock()
+	}
+	targetSessions := v.sessionsUnderLocked(targetActual)
+	if targetActual != newRel {
+		targetSessions = append(targetSessions, v.sessionsUnderLocked(newRel)...)
+	}
+
 	// Preserve the target's requested spelling (the destination might not
 	// exist yet); only the source needs canonical case.
 	if err := v.backend.Rename(v.ctx, oldActual, newRel); err != nil {
 		return mapBackendError(err)
 	}
+
+	sourceSet := make(map[*writeSession]bool, len(sourceSessions))
+	for _, session := range sourceSessions {
+		sourceSet[session.s] = true
+		suffix := strings.TrimPrefix(session.key, oldActual)
+		newKey := newRel + suffix
+		if v.writes[session.key] == session.s {
+			delete(v.writes, session.key)
+		}
+		session.s.rel = newKey
+		v.writes[newKey] = session.s
+	}
+	discarded := make(map[*writeSession]bool)
+	for _, session := range targetSessions {
+		if sourceSet[session.s] || discarded[session.s] {
+			continue
+		}
+		discarded[session.s] = true
+		v.discardSessionLocked(session.s)
+	}
 	v.invalidateSubtree(oldActual)
 	v.invalidateSubtree(newRel)
+	if targetActual != newRel {
+		v.invalidateSubtree(targetActual)
+	}
 	v.clearMeta()
 	return nil
 }
 
 func (v *VFS) invalidateSubtree(rel string) {
 	prefix := rel + "/"
+	var cacheKeys []string
 	v.metaMu.Lock()
+	v.metaEpoch++
 	for key := range v.attrs {
 		if key == rel || strings.HasPrefix(key, prefix) {
 			delete(v.attrs, key)
@@ -1312,9 +1583,28 @@ func (v *VFS) invalidateSubtree(rel string) {
 			delete(v.dirs, key)
 		}
 	}
+	for key := range v.cacheKeys {
+		if key == rel || strings.HasPrefix(key, prefix) {
+			cacheKeys = append(cacheKeys, key)
+			delete(v.cacheKeys, key)
+		}
+	}
+	if rel != "." {
+		if parent := stdpath.Dir(rel); parent != "/" && parent != "." {
+			delete(v.dirs, parent)
+		} else {
+			delete(v.dirs, ".")
+		}
+	}
 	v.metaMu.Unlock()
 	if v.rangeCache != nil {
-		v.rangeCache.Invalidate(rel)
+		if len(cacheKeys) == 0 {
+			v.rangeCache.Invalidate(rel)
+		} else {
+			for _, key := range cacheKeys {
+				v.rangeCache.Invalidate(key)
+			}
+		}
 	}
 }
 

@@ -178,6 +178,25 @@ func (m *memBackend) Rename(_ context.Context, oldRel, newRel string) error {
 		return nil
 	}
 	if m.dirs[oldRel] {
+		prefix := oldRel + "/"
+		for p := range m.dirs {
+			if p != oldRel && strings.HasPrefix(p, prefix) {
+				np := newRel + strings.TrimPrefix(p, oldRel)
+				m.dirs[np] = true
+				if t, ok := m.dirsTime[p]; ok {
+					m.dirsTime[np] = t
+					delete(m.dirsTime, p)
+				}
+				delete(m.dirs, p)
+			}
+		}
+		for p, data := range m.files {
+			if strings.HasPrefix(p, prefix) {
+				np := newRel + strings.TrimPrefix(p, oldRel)
+				m.files[np] = data
+				delete(m.files, p)
+			}
+		}
 		delete(m.dirs, oldRel)
 		m.dirs[newRel] = true
 		return nil
@@ -523,5 +542,630 @@ func TestVFSCloseFlushesDirtyWriteSession(t *testing.T) {
 	b.mu.Unlock()
 	if got != "flushed during unmount" {
 		t.Fatalf("dirty session after VFS.Close = %q", got)
+	}
+}
+
+func TestVFSRemoveInvalidatesParentListingAndCachedDescendants(t *testing.T) {
+	v, b := newTestVFS(t, CacheModeFull, Capabilities{RangeReads: true, RandomWrites: true})
+	b.dirs["dir"] = true
+	b.files["dir/a.txt"] = []byte("AAAA")
+
+	// Warm both the directory listing and the full-mode content cache.
+	dir, err := v.OpenFile("/dir", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	infos, err := dir.Readdir(-1)
+	_ = dir.Close()
+	if err != nil || len(infos) != 1 {
+		t.Fatalf("warm listing: %v, %v", infos, err)
+	}
+	readAll := func(path string) string {
+		t.Helper()
+		f, err := v.OpenFile(path, os.O_RDONLY, 0)
+		if err != nil {
+			t.Fatalf("open %s: %v", path, err)
+		}
+		defer f.Close()
+		data, err := io.ReadAll(f)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		return string(data)
+	}
+	if got := readAll("/dir/a.txt"); got != "AAAA" {
+		t.Fatalf("warm read = %q", got)
+	}
+
+	// Removing a child must evict the parent's cached listing immediately.
+	if err := v.Remove("/dir/a.txt"); err != nil {
+		t.Fatal(err)
+	}
+	dir, err = v.OpenFile("/dir", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	infos, err = dir.Readdir(-1)
+	_ = dir.Close()
+	if err != nil || len(infos) != 0 {
+		t.Fatalf("listing after Remove = %v, %v; want empty", infos, err)
+	}
+
+	// The same path may be recreated externally with the same size and
+	// different content. Removing the old name must also drop its disk cache.
+	b.mu.Lock()
+	b.files["dir/a.txt"] = []byte("BBBB")
+	b.mu.Unlock()
+	if got := readAll("/dir/a.txt"); got != "BBBB" {
+		t.Fatalf("content after external replacement = %q, want BBBB (stale block cache?)", got)
+	}
+
+	// Recursively cached descendants must be dropped when their directory is
+	// removed and later recreated at the same paths.
+	if err := v.Remove("/dir"); err != nil {
+		t.Fatal(err)
+	}
+	b.mu.Lock()
+	delete(b.files, "dir/a.txt")
+	delete(b.dirs, "dir")
+	b.dirs["dir"] = true
+	b.files["dir/a.txt"] = []byte("CCCC")
+	b.mu.Unlock()
+	if got := readAll("/dir/a.txt"); got != "CCCC" {
+		t.Fatalf("descendant content after directory recreate = %q, want CCCC", got)
+	}
+}
+
+func readVFSFile(t *testing.T, v *VFS, name string) string {
+	t.Helper()
+	f, err := v.OpenFile(name, os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatalf("open %s: %v", name, err)
+	}
+	defer f.Close()
+	data, err := io.ReadAll(f)
+	if err != nil {
+		t.Fatalf("read %s: %v", name, err)
+	}
+	return string(data)
+}
+
+type failCreateBackend struct {
+	*memBackend
+	mu   sync.Mutex
+	fail bool
+}
+
+func (b *failCreateBackend) setFail(fail bool) {
+	b.mu.Lock()
+	b.fail = fail
+	b.mu.Unlock()
+}
+
+func (b *failCreateBackend) Create(ctx context.Context, rel string, r io.Reader, size int64, modTime time.Time, overwrite bool) error {
+	b.mu.Lock()
+	fail := b.fail
+	b.mu.Unlock()
+	if fail {
+		return errors.New("simulated upload failure")
+	}
+	return b.memBackend.Create(ctx, rel, r, size, modTime, overwrite)
+}
+
+func TestVFSFailedUploadKeepsStagingForRetry(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	fb := &failCreateBackend{memBackend: mb, fail: true}
+	v, err := NewVFS(fb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	f, err := v.OpenFile("/lost.txt", os.O_CREATE|os.O_RDWR, 0o666)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write([]byte("important data")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err == nil {
+		t.Fatal("Close succeeded despite simulated upload failure")
+	}
+	mb.mu.Lock()
+	_, uploaded := mb.files["lost.txt"]
+	mb.mu.Unlock()
+	if uploaded {
+		t.Fatal("backend unexpectedly contains file after failed upload")
+	}
+	v.writeMu.Lock()
+	s := v.writes["lost.txt"]
+	v.writeMu.Unlock()
+	if s == nil {
+		t.Fatal("staging session was dropped after failed upload")
+	}
+	s.mu.Lock()
+	tempPath := s.path
+	s.mu.Unlock()
+	if _, err := os.Stat(tempPath); err != nil {
+		t.Fatalf("staging file missing after failed upload: %v", err)
+	}
+	if st, err := v.Stat("/lost.txt"); err != nil || st.Size() != int64(len("important data")) {
+		t.Fatalf("retained staged file stat = %+v, %v", st, err)
+	}
+
+	// Reopening the file attaches to the retained session. Closing that
+	// read-only handle retries the upload and commits the staged data.
+	fb.setFail(false)
+	if got := readVFSFile(t, v, "/lost.txt"); got != "important data" {
+		t.Fatalf("read from retained staging = %q", got)
+	}
+	mb.mu.Lock()
+	committed := string(mb.files["lost.txt"])
+	mb.mu.Unlock()
+	if committed != "important data" {
+		t.Fatalf("backend after retry = %q", committed)
+	}
+}
+
+func TestVFSClosePreservesStagingWhenUploadStillFails(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	fb := &failCreateBackend{memBackend: mb, fail: true}
+	v, err := NewVFS(fb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := v.OpenFile("/still-lost.txt", os.O_CREATE|os.O_RDWR, 0o666)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write([]byte("preserve me")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err == nil {
+		t.Fatal("Close succeeded despite failing backend")
+	}
+	v.writeMu.Lock()
+	s := v.writes["still-lost.txt"]
+	v.writeMu.Unlock()
+	if s == nil {
+		t.Fatal("staging session missing")
+	}
+	s.mu.Lock()
+	tempPath := s.path
+	s.mu.Unlock()
+	if err := v.Close(); err == nil {
+		t.Fatal("VFS.Close succeeded despite failing flush")
+	}
+	if data, err := os.ReadFile(tempPath); err != nil || string(data) != "preserve me" {
+		t.Fatalf("staged copy after failed VFS.Close = %q, %v", data, err)
+	}
+	_ = os.Remove(tempPath)
+}
+
+func TestVFSCreateReadOnlyFlagCreatesEmptyFile(t *testing.T) {
+	v, b := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
+	f, err := v.OpenFile("/lock", os.O_CREATE|os.O_RDONLY, 0o666)
+	if err != nil {
+		t.Fatalf("O_CREATE|O_RDONLY: %v", err)
+	}
+	if _, err := f.Write([]byte("x")); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("write through O_RDONLY create handle = %v, want permission", err)
+	}
+	if st, err := v.Stat("/lock"); err != nil || st.Size() != 0 {
+		t.Fatalf("stat created lock file = %v, %v", st, err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b.mu.Lock()
+	_, exists := b.files["lock"]
+	b.mu.Unlock()
+	if !exists {
+		t.Fatal("O_CREATE|O_RDONLY did not create an empty backend file")
+	}
+
+	// Existing-file open with O_CREATE|O_RDONLY remains allowed on a
+	// read-only mount, while creating a missing file is not.
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["exists"] = []byte("ok")
+	roEff := testEffective(CacheModeOff, t.TempDir())
+	roEff.ReadOnly = true
+	rov, err := NewVFS(mb, roEff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rov.Close()
+	if got := readVFSFile(t, rov, "/exists"); got != "ok" {
+		t.Fatalf("read existing on readonly = %q", got)
+	}
+	existing, err := rov.OpenFile("/exists", os.O_RDONLY|os.O_CREATE, 0)
+	if err != nil {
+		t.Fatalf("existing O_CREATE|O_RDONLY on read-only mount: %v", err)
+	}
+	_ = existing.Close()
+	if _, err := rov.OpenFile("/new", os.O_CREATE|os.O_RDONLY, 0); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("creating file on read-only mount = %v, want permission", err)
+	}
+}
+
+func TestVFSCaseInsensitiveBackendUsesCanonicalKeys(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["A.txt"] = []byte("OLD!")
+	cb := &ciBackend{memBackend: mb}
+	v, err := NewVFS(cb, testEffective(CacheModeFull, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	if got := readVFSFile(t, v, "/A.txt"); got != "OLD!" {
+		t.Fatalf("warm read = %q", got)
+	}
+	if st, err := v.Stat("/a.TXT"); err != nil || st.Name() != "A.txt" {
+		t.Fatalf("alias stat name=%v err=%v; want A.txt", st, err)
+	}
+	w1, err := v.OpenFile("/a.txt", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w1.WriteAt([]byte("NEW!"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if got := readVFSFile(t, v, "/A.txt"); got != "NEW!" {
+		t.Fatalf("reader via canonical alias sees %q while writer is open, want NEW!", got)
+	}
+	// A second writer opened via another case spelling must share the same
+	// staging session rather than creating an independent last-close-wins copy.
+	w2, err := v.OpenFile("/A.TXT", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w2.WriteAt([]byte("?"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := w1.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := readVFSFile(t, v, "/a.txt"); got != "?EW!" {
+		t.Fatalf("read after first writer close = %q", got)
+	}
+	if err := w2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	mb.mu.Lock()
+	final := string(mb.files["A.txt"])
+	mb.mu.Unlock()
+	if final != "?EW!" {
+		t.Fatalf("backend after two alias writers = %q", final)
+	}
+	if len(mb.files) != 1 {
+		t.Fatalf("case-insensitive aliases created extra backend files: %v", mb.files)
+	}
+	if got := readVFSFile(t, v, "/A.txt"); got != "?EW!" {
+		t.Fatalf("cached read after close = %q, want ?EW!", got)
+	}
+}
+
+type ciBackend struct{ *memBackend }
+
+func (b *ciBackend) resolveLocked(rel string) string {
+	if rel == "." || rel == "" {
+		return "."
+	}
+	if b.dirs[rel] || b.files[rel] != nil {
+		return rel
+	}
+	parent := stdpath.Dir(rel)
+	base := stdpath.Base(rel)
+	parentActual := b.resolveLocked(parent)
+	lookup := relFromParts(parentActual, base)
+	for candidate := range b.dirs {
+		if strings.EqualFold(candidate, lookup) {
+			return candidate
+		}
+	}
+	for candidate := range b.files {
+		if strings.EqualFold(candidate, lookup) {
+			return candidate
+		}
+	}
+	return lookup
+}
+
+func (b *ciBackend) resolve(rel string) string {
+	b.memBackend.mu.Lock()
+	defer b.memBackend.mu.Unlock()
+	return b.resolveLocked(rel)
+}
+
+func (b *ciBackend) List(ctx context.Context, rel string) ([]Entry, error) {
+	return b.memBackend.List(ctx, b.resolve(rel))
+}
+
+func (b *ciBackend) Stat(ctx context.Context, rel string) (Entry, error) {
+	resolved := b.resolve(rel)
+	e, err := b.memBackend.Stat(ctx, resolved)
+	if err == nil && resolved != "." {
+		e.Name = stdpath.Base(resolved)
+	}
+	return e, err
+}
+
+func (b *ciBackend) OpenRange(ctx context.Context, rel string, offset, length int64) (io.ReadCloser, error) {
+	return b.memBackend.OpenRange(ctx, b.resolve(rel), offset, length)
+}
+
+func (b *ciBackend) Create(ctx context.Context, rel string, r io.Reader, size int64, modTime time.Time, overwrite bool) error {
+	return b.memBackend.Create(ctx, b.resolve(rel), r, size, modTime, overwrite)
+}
+
+func (b *ciBackend) MakeDir(ctx context.Context, rel string) error {
+	return b.memBackend.MakeDir(ctx, b.resolve(rel))
+}
+
+func (b *ciBackend) Remove(ctx context.Context, rel string) error {
+	return b.memBackend.Remove(ctx, b.resolve(rel))
+}
+
+func (b *ciBackend) Rename(ctx context.Context, oldRel, newRel string) error {
+	return b.memBackend.Rename(ctx, b.resolve(oldRel), b.resolve(newRel))
+}
+
+func TestVFSRemoveAndRenameCoordinateWithActiveWrites(t *testing.T) {
+	v, b := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
+	// Removing a file that exists only in the staging session must succeed
+	// and must not be resurrected by Close.
+	pending, err := v.OpenFile("/pending.txt", os.O_CREATE|os.O_RDWR, 0o666)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pending.Write([]byte("pending")); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Remove("/pending.txt"); err != nil {
+		t.Fatalf("remove pending staged file: %v", err)
+	}
+	if err := pending.Close(); err != nil && !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("close deleted pending handle: %v", err)
+	}
+	b.mu.Lock()
+	_, resurrected := b.files["pending.txt"]
+	b.mu.Unlock()
+	if resurrected {
+		t.Fatal("deleted pending file was resurrected by writer Close")
+	}
+	if _, err := v.Stat("/pending.txt"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stat removed pending file = %v, want not exist", err)
+	}
+
+	// Removing a dirty existing file must also discard its pending edit.
+	b.files["remove-me.txt"] = []byte("old")
+	w, err := v.OpenFile("/remove-me.txt", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.WriteAt([]byte("NEW"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Remove("/remove-me.txt"); err != nil {
+		t.Fatal(err)
+	}
+	_ = w.Close()
+	b.mu.Lock()
+	_, resurrected = b.files["remove-me.txt"]
+	b.mu.Unlock()
+	if resurrected {
+		t.Fatal("removed file was resurrected by dirty writer Close")
+	}
+
+	// Renaming an open dirty file flushes it before the move, then rebinds the
+	// session to the new path for later writes.
+	b.files["move.txt"] = []byte("old")
+	mv, err := v.OpenFile("/move.txt", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mv.WriteAt([]byte("before"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Rename("/move.txt", "/moved.txt"); err != nil {
+		t.Fatalf("rename with active writer: %v", err)
+	}
+	if _, err := mv.WriteAt([]byte("FINAL!"), 0); err != nil {
+		t.Fatalf("write after rename: %v", err)
+	}
+	if err := mv.Close(); err != nil {
+		t.Fatalf("close renamed writer: %v", err)
+	}
+	b.mu.Lock()
+	final := string(b.files["moved.txt"])
+	_, oldStillThere := b.files["move.txt"]
+	b.mu.Unlock()
+	if final != "FINAL!" || oldStillThere {
+		t.Fatalf("post-rename backend: moved.txt=%q oldExists=%v", final, oldStillThere)
+	}
+
+	// A session below a renamed directory must also be rebound.
+	b.dirs["d"] = true
+	b.files["d/f.txt"] = []byte("old")
+	df, err := v.OpenFile("/d/f.txt", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := df.WriteAt([]byte("new"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Rename("/d", "/e"); err != nil {
+		t.Fatalf("rename directory with active session: %v", err)
+	}
+	if err := df.Close(); err != nil {
+		t.Fatalf("close child after directory rename: %v", err)
+	}
+	b.mu.Lock()
+	childFinal := string(b.files["e/f.txt"])
+	_, oldChildExists := b.files["d/f.txt"]
+	b.mu.Unlock()
+	if childFinal != "new" || oldChildExists {
+		t.Fatalf("rebound child: e/f.txt=%q oldExists=%v", childFinal, oldChildExists)
+	}
+}
+
+func TestVFSReadHandleRefreshesAfterOtherWriter(t *testing.T) {
+	for _, mode := range []CacheMode{CacheModeOff, CacheModeFull} {
+		t.Run(string(mode), func(t *testing.T) {
+			v, b := newTestVFS(t, mode, Capabilities{RangeReads: true, RandomWrites: true})
+			b.files["grow.bin"] = []byte("abcd")
+			reader, err := v.OpenFile("/grow.bin", os.O_RDONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Close()
+			before := make([]byte, 4)
+			if _, err := reader.ReadAt(before, 0); err != nil || string(before) != "abcd" {
+				t.Fatalf("warm read = %q, %v", before, err)
+			}
+			writer, err := v.OpenFile("/grow.bin", os.O_RDWR, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := writer.WriteAt([]byte("ABCD"), 0); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := writer.WriteAt([]byte("efgh"), 4); err != nil {
+				t.Fatal(err)
+			}
+			if err := writer.Close(); err != nil {
+				t.Fatal(err)
+			}
+			head := make([]byte, 4)
+			if n, err := reader.ReadAt(head, 0); err != nil || n != 4 || string(head) != "ABCD" {
+				t.Fatalf("old reader head = %q n=%d err=%v", head, n, err)
+			}
+			tail := make([]byte, 4)
+			if n, err := reader.ReadAt(tail, 4); err != nil || n != 4 || string(tail) != "efgh" {
+				t.Fatalf("old reader tail = %q n=%d err=%v", tail, n, err)
+			}
+			if st, err := reader.Stat(); err != nil || st.Size() != 8 {
+				t.Fatalf("old reader stat = %v, %v; want size 8", st, err)
+			}
+		})
+	}
+}
+
+type blockingListBackend struct {
+	*memBackend
+	once    sync.Once
+	started chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingListBackend) List(ctx context.Context, rel string) ([]Entry, error) {
+	entries, err := b.memBackend.List(ctx, rel)
+	b.once.Do(func() {
+		close(b.started)
+		<-b.release
+	})
+	return entries, err
+}
+
+func TestVFSInFlightListDoesNotRepopulateAfterInvalidation(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["gone.txt"] = []byte("soon gone")
+	bb := &blockingListBackend{memBackend: mb, started: make(chan struct{}), release: make(chan struct{})}
+	v, err := NewVFS(bb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	result := make(chan error, 1)
+	go func() {
+		_, err := v.Stat("/gone.txt")
+		result <- err
+	}()
+	<-bb.started
+	mb.mu.Lock()
+	delete(mb.files, "gone.txt")
+	mb.mu.Unlock()
+	v.invalidateSubtree("gone.txt")
+	close(bb.release)
+	select {
+	case <-result:
+	case <-time.After(5 * time.Second):
+		t.Fatal("in-flight Stat did not finish")
+	}
+	if _, err := v.Stat("/gone.txt"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stat after invalidation returned %v; stale in-flight listing was cached", err)
+	}
+}
+
+func TestVFSConcurrentAppendsDoNotLoseData(t *testing.T) {
+	v, b := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
+	f1, err := v.OpenFile("/append.log", os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o666)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f2, err := v.OpenFile("/append.log", os.O_WRONLY|os.O_APPEND, 0o666)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const each = 100
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < each; i++ {
+			if _, err := f1.Write([]byte("A")); err != nil {
+				errs <- err
+				return
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < each; i++ {
+			if _, err := f2.Append([]byte("B")); err != nil {
+				errs <- err
+				return
+			}
+		}
+	}()
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	if err := f1.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b.mu.Lock()
+	data := string(b.files["append.log"])
+	b.mu.Unlock()
+	if len(data) != 2*each {
+		t.Fatalf("append lost data: len=%d want=%d content=%q", len(data), 2*each, data)
+	}
+	if strings.Count(data, "A") != each || strings.Count(data, "B") != each {
+		t.Fatalf("append counts wrong: A=%d B=%d", strings.Count(data, "A"), strings.Count(data, "B"))
+	}
+}
+
+func TestVFSStreamingBackendMinimalWritesUseReadCache(t *testing.T) {
+	for _, mode := range []CacheMode{CacheModeMinimal, CacheModeWrites} {
+		t.Run(string(mode), func(t *testing.T) {
+			b := newMemBackend(Capabilities{StreamingOnly: true, RandomWrites: true})
+			b.files["stream.bin"] = []byte("streaming-only backend")
+			v, err := NewVFS(b, testEffective(mode, t.TempDir()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer v.Close()
+			if v.rangeCache == nil {
+				t.Fatalf("%s mode on streaming-only backend did not enable the read cache", mode)
+			}
+			if got := readVFSFile(t, v, "/stream.bin"); got != "streaming-only backend" {
+				t.Fatalf("streaming read = %q", got)
+			}
+		})
 	}
 }

@@ -2,7 +2,12 @@
 
 package mount
 
-import "errors"
+import (
+	"errors"
+	"syscall"
+)
+
+func platformNotSupportedError() error { return syscall.ENOTSUP }
 
 // errWinFSPUnsupported is returned by the non-Windows stub. WinFsp is a
 // Windows-only filesystem framework, so mounting is unavailable elsewhere.

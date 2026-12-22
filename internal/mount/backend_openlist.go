@@ -3,6 +3,8 @@ package mount
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +22,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/stream"
 	"github.com/OpenListTeam/OpenList/v4/pkg/http_range"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
+	log "github.com/sirupsen/logrus"
 )
 
 // OpenListBackend exposes one initialized OpenList storage driver and an
@@ -184,15 +187,27 @@ func (b *OpenListBackend) OpenRange(ctx context.Context, rel string, offset, len
 	// unsuccessful acquisition must be released in the same way as server
 	// streaming code: on error close immediately, otherwise the wrapped
 	// reader owns the release.
+	// op.Link can return a shared cached link. Do not mutate link.URL: another
+	// mount reader can hold the same pointer concurrently. Build a local view
+	// for the range reader while the original link remains responsible for
+	// releasing its reference in linkedRangeReader.Close.
+	rangeLink := &model.Link{
+		URL:           link.URL,
+		Header:        link.Header,
+		RangeReader:   link.RangeReader,
+		Concurrency:   link.Concurrency,
+		PartSize:      link.PartSize,
+		ContentLength: link.ContentLength,
+	}
 	if link.URL != "" {
-		if resolved, rerr := resolveLinkURL(link.URL, apiBaseURL(ctx)); rerr != nil {
+		resolved, rerr := resolveLinkURL(link.URL, apiBaseURL(ctx))
+		if rerr != nil {
 			_ = link.Close()
 			return nil, rerr
-		} else {
-			link.URL = resolved
 		}
+		rangeLink.URL = resolved
 	}
-	rr, err := stream.GetRangeReaderFromLink(size, link)
+	rr, err := stream.GetRangeReaderFromLink(size, rangeLink)
 	if err != nil {
 		_ = link.Close()
 		return nil, err
@@ -212,6 +227,9 @@ func (b *OpenListBackend) OpenRange(ctx context.Context, rel string, offset, len
 func apiBaseURL(ctx context.Context) string {
 	if v := conf.GetApiUrl(ctx); v != "" {
 		return v
+	}
+	if conf.Conf == nil {
+		return ""
 	}
 	return strings.TrimRight(conf.Conf.SiteURL, "/")
 }
@@ -320,33 +338,155 @@ func (b *OpenListBackend) Rename(ctx context.Context, oldRel, newRel string) err
 	}
 	caseOnly := oldFull != newFull && strings.EqualFold(oldFull, newFull)
 	if oldDir == newDir {
-		if targetExists && !caseOnly {
-			if err := op.Remove(ctx, b.storage, newFull); err != nil {
-				return mapBackendError(err)
+		// Try the driver's rename directly first. Most drivers replace an
+		// existing target atomically; for those that refuse a collision we
+		// temporarily move the target aside and restore it on failure.
+		firstErr := op.Rename(ctx, b.storage, oldFull, newBase)
+		if firstErr == nil {
+			return nil
+		}
+		if !targetExists || caseOnly {
+			// Case-only renames resolve destination to the source itself;
+			// never remove it before retrying.
+			return mapBackendError(firstErr)
+		}
+		backupFull, bkErr := b.uniqueTemporarySibling(ctx, newFull)
+		if bkErr != nil {
+			return fmt.Errorf("rename %s -> %s: %w (prepare target backup: %v)", oldFull, newFull, mapBackendError(firstErr), bkErr)
+		}
+		if err := op.Rename(ctx, b.storage, newFull, stdpath.Base(backupFull)); err != nil {
+			return fmt.Errorf("rename %s -> %s: %w (backup target: %v)", oldFull, newFull, mapBackendError(firstErr), mapBackendError(err))
+		}
+		if err := op.Rename(ctx, b.storage, oldFull, newBase); err != nil {
+			restoreErr := op.Rename(ctx, b.storage, backupFull, newBase)
+			if restoreErr != nil {
+				return fmt.Errorf("rename %s -> %s: %w (restore target failed: %v)", oldFull, newFull, mapBackendError(err), mapBackendError(restoreErr))
+			}
+			return mapBackendError(err)
+		}
+		if err := op.Remove(ctx, b.storage, backupFull); err != nil {
+			log.Warnf("mount: rename succeeded but removing backup %s failed: %v", backupFull, err)
+		}
+		return nil
+	}
+
+	// Cross-directory move. op.Move can only preserve the old basename and
+	// may overwrite an unrelated file with that name in the destination
+	// directory, so temporarily back up both the requested target and any
+	// basename collision. Both are restored if the move/final rename fails.
+	type backupFile struct {
+		original, backup string
+		keepOnSuccess    bool
+	}
+	var backups []backupFile
+	restoreBackups := func() error {
+		var restoreErrs []error
+		for i := len(backups) - 1; i >= 0; i-- {
+			bk := backups[i]
+			if err := op.Rename(ctx, b.storage, bk.backup, stdpath.Base(bk.original)); err != nil {
+				restoreErrs = append(restoreErrs, fmt.Errorf("restore backup %s: %w", bk.original, mapBackendError(err)))
 			}
 		}
-		if caseOnly {
-			// Drivers backed by a case-insensitive namespace rename in place.
-			// Do not remove the resolved destination: it can be the source.
-			return mapBackendError(op.Rename(ctx, b.storage, oldFull, newBase))
+		return errors.Join(restoreErrs...)
+	}
+	backupPath := func(full string, keepOnSuccess bool) error {
+		backupFull, err := b.uniqueTemporarySibling(ctx, full)
+		if err != nil {
+			return err
 		}
-		return mapBackendError(op.Rename(ctx, b.storage, oldFull, newBase))
+		if err := op.Rename(ctx, b.storage, full, stdpath.Base(backupFull)); err != nil {
+			return mapBackendError(err)
+		}
+		backups = append(backups, backupFile{original: full, backup: backupFull, keepOnSuccess: keepOnSuccess})
+		return nil
 	}
 	if targetExists && !caseOnly {
-		if err := op.Remove(ctx, b.storage, newFull); err != nil {
+		if err := backupPath(newFull, false); err != nil {
+			return fmt.Errorf("rename %s -> %s: backup target: %w", oldFull, newFull, err)
+		}
+	}
+	collisionFull := stdpath.Join(newDir, oldBase)
+	if oldBase != newBase && collisionFull != newFull {
+		collisionExists, err := b.pathExists(ctx, collisionFull)
+		if err != nil {
+			if restoreErr := restoreBackups(); restoreErr != nil {
+				return errors.Join(mapBackendError(err), restoreErr)
+			}
 			return mapBackendError(err)
+		}
+		if collisionExists {
+			if err := backupPath(collisionFull, true); err != nil {
+				restoreErr := restoreBackups()
+				if restoreErr != nil {
+					return fmt.Errorf("rename %s -> %s: backup basename collision: %w (restore failed: %v)", oldFull, newFull, err, restoreErr)
+				}
+				return fmt.Errorf("rename %s -> %s: backup basename collision: %w", oldFull, newFull, err)
+			}
 		}
 	}
 	if err := op.Move(ctx, b.storage, oldFull, newDir); err != nil {
+		restoreErr := restoreBackups()
+		if restoreErr != nil {
+			return fmt.Errorf("move %s -> %s: %w (restore failed: %v)", oldFull, newDir, mapBackendError(err), restoreErr)
+		}
 		return mapBackendError(err)
 	}
 	if oldBase != newBase {
-		moved := stdpath.Join(newDir, oldBase)
-		if err := op.Rename(ctx, b.storage, moved, newBase); err != nil {
-			return mapBackendError(err)
+		if err := op.Rename(ctx, b.storage, collisionFull, newBase); err != nil {
+			finalErr := mapBackendError(err)
+			var errsList []error
+			errsList = append(errsList, fmt.Errorf("rename %s -> %s: %w", collisionFull, newFull, finalErr))
+			if backErr := op.Move(ctx, b.storage, collisionFull, oldDir); backErr != nil {
+				errsList = append(errsList, fmt.Errorf("restore source: %w", mapBackendError(backErr)))
+			}
+			if restoreErr := restoreBackups(); restoreErr != nil {
+				errsList = append(errsList, restoreErr)
+			}
+			return errors.Join(errsList...)
+		}
+	}
+	for _, bk := range backups {
+		if bk.keepOnSuccess {
+			// The backup was an unrelated file occupying the moved source's
+			// old basename; put it back now that the moved source has been
+			// renamed to its requested final name.
+			if err := op.Rename(ctx, b.storage, bk.backup, stdpath.Base(bk.original)); err != nil {
+				log.Errorf("mount: rename succeeded but restoring unrelated file %s from %s failed: %v", bk.original, bk.backup, err)
+			}
+		} else if err := op.Remove(ctx, b.storage, bk.backup); err != nil {
+			log.Warnf("mount: rename succeeded but removing replaced target backup %s failed: %v", bk.backup, err)
 		}
 	}
 	return nil
+}
+
+func (b *OpenListBackend) pathExists(ctx context.Context, full string) (bool, error) {
+	if _, err := op.Get(ctx, b.storage, full, true); err == nil {
+		return true, nil
+	} else if errs.IsObjectNotFound(err) || errs.IsNotFoundError(err) {
+		return false, nil
+	} else {
+		return false, mapBackendError(err)
+	}
+}
+
+func (b *OpenListBackend) uniqueTemporarySibling(ctx context.Context, full string) (string, error) {
+	dir := stdpath.Dir(full)
+	for i := 0; i < 16; i++ {
+		var random [8]byte
+		if _, err := rand.Read(random[:]); err != nil {
+			return "", fmt.Errorf("generate temporary name: %w", err)
+		}
+		candidate := stdpath.Join(dir, ".openlist-mount-tmp-"+hex.EncodeToString(random[:]))
+		exists, err := b.pathExists(ctx, candidate)
+		if err != nil {
+			return "", err
+		}
+		if !exists {
+			return candidate, nil
+		}
+	}
+	return "", errors.New("could not allocate a free temporary sibling name")
 }
 
 func (b *OpenListBackend) Close() error { return nil }
@@ -363,6 +503,9 @@ func mapBackendError(err error) error {
 	if errs.IsObjectAlreadyExists(err) {
 		return os.ErrExist
 	}
+	if errors.Is(err, errs.NotImplement) || errors.Is(err, errs.NotSupport) || errors.Is(err, errs.UploadNotSupported) {
+		return fmt.Errorf("%w: %v", platformNotSupportedError(), err)
+	}
 	if errorsIsPermission(err) {
 		return fmt.Errorf("%w: %v", os.ErrPermission, err)
 	}
@@ -374,11 +517,7 @@ func errorsIsPermission(err error) bool {
 		return false
 	}
 	return errors.Is(err, os.ErrPermission) || errors.Is(err, errs.PermissionDenied) ||
-		errors.Is(err, errs.UploadNotSupported) || errors.Is(err, errs.NotImplement) ||
-		errors.Is(err, errs.NotSupport) ||
 		strings.Contains(strings.ToLower(err.Error()), "permission denied") ||
 		strings.Contains(strings.ToLower(err.Error()), "not support upload") ||
-		strings.Contains(strings.ToLower(err.Error()), "upload not supported") ||
-		strings.Contains(strings.ToLower(err.Error()), "not implement") ||
-		strings.Contains(strings.ToLower(err.Error()), "not support")
+		strings.Contains(strings.ToLower(err.Error()), "upload not supported")
 }

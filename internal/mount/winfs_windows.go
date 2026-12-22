@@ -17,7 +17,10 @@ import (
 
 	"github.com/winfsp/go-winfsp"
 	"github.com/winfsp/go-winfsp/gofs"
+	xsys "golang.org/x/sys/windows"
 )
+
+func platformNotSupportedError() error { return xsys.STATUS_NOT_SUPPORTED }
 
 const (
 	// winFSPFileSystemName is the filesystem type shown by Windows (for
@@ -236,7 +239,11 @@ func normalizeWinFSPMountPoint(raw string) (mountPoint string, isDrive bool, err
 		return "", false, errors.New("mount: mount point is empty; pass a free drive letter such as X: or a directory path")
 	}
 	// Accept the \\?\X: spelling of a drive.
-	s = strings.TrimPrefix(s, `\\?\`)
+	longUNCPath := false
+	if strings.HasPrefix(s, `\\?\`) {
+		s = strings.TrimPrefix(s, `\\?\`)
+		longUNCPath = len(s) >= 4 && strings.EqualFold(s[:4], `UNC\`)
+	}
 
 	if len(s) >= 2 && s[1] == ':' && isASCIIAlpha(s[0]) {
 		rest := s[2:]
@@ -247,7 +254,7 @@ func normalizeWinFSPMountPoint(raw string) (mountPoint string, isDrive bool, err
 		// that drive, not a bare drive-letter mount. Fall through to the
 		// directory normalization below.
 	}
-	if strings.HasPrefix(s, `\\`) || strings.HasPrefix(s, `//`) {
+	if longUNCPath || strings.HasPrefix(s, `\\`) || strings.HasPrefix(s, `//`) {
 		return "", false, fmt.Errorf("mount: %q is a UNC path; WinFsp mounts require a free drive letter (for example X:) or a local directory path (network volumes are additionally reachable at \\\\%s\\<share>)", raw, winFSPNetworkProvider)
 	}
 

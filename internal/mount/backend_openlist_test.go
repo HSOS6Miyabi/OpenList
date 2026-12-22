@@ -3,6 +3,7 @@ package mount
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -12,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	_ "github.com/OpenListTeam/OpenList/v4/drivers/local"
+	"github.com/OpenListTeam/OpenList/v4/drivers/local"
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/OpenList/v4/internal/db"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
@@ -159,6 +160,44 @@ func TestOpenListBackendLocalRoundTrip(t *testing.T) {
 	if data, err := os.ReadFile(filepath.Join(root, "casename.txt")); err != nil || string(data) != "case" {
 		t.Fatalf("case-only renamed content = %q, %v", data, err)
 	}
+
+	// Renaming across directories with a different basename must not clobber
+	// an unrelated file in the destination directory that happens to have the
+	// source's old basename. op.Move would overwrite that file natively.
+	if err := os.WriteFile(filepath.Join(root, "move-src.txt"), []byte("SOURCE"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	moveDst := filepath.Join(root, "movedst")
+	if err := os.MkdirAll(moveDst, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(moveDst, "move-src.txt"), []byte("UNRELATED"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(moveDst, "target.txt"), []byte("TARGET"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := backend.Rename(ctx, "move-src.txt", "movedst/target.txt"); err != nil {
+		t.Fatalf("cross-directory replace rename: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(moveDst, "target.txt")); err != nil || string(data) != "SOURCE" {
+		t.Fatalf("moved target = %q, %v; want SOURCE", data, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(moveDst, "move-src.txt")); err != nil || string(data) != "UNRELATED" {
+		t.Fatalf("basename collision file = %q, %v; want UNRELATED", data, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "move-src.txt")); !os.IsNotExist(err) {
+		t.Fatalf("source still exists after cross-directory rename: %v", err)
+	}
+	// No temporary backup files should remain after a successful rename.
+	leftovers, err := filepath.Glob(filepath.Join(root, ".openlist-mount-tmp-*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	leftovers2, _ := filepath.Glob(filepath.Join(moveDst, ".openlist-mount-tmp-*"))
+	if len(leftovers)+len(leftovers2) != 0 {
+		t.Fatalf("temporary rename backups left behind: %v %v", leftovers, leftovers2)
+	}
 }
 
 func TestOpenListBackendSubPath(t *testing.T) {
@@ -188,5 +227,206 @@ func TestOpenListBackendSubPath(t *testing.T) {
 	}
 	if _, err := sub.Stat(context.Background(), "outside.txt"); err == nil {
 		t.Fatal("file outside mounted subpath should not resolve")
+	}
+}
+
+func TestResolveLinkURL(t *testing.T) {
+	tests := []struct {
+		raw, base, want string
+		wantErr         bool
+	}{
+		{"https://cdn.example/file?x=1", "", "https://cdn.example/file?x=1", false},
+		{"/api/raw?path=x", "https://openlist.example:5244", "https://openlist.example:5244/api/raw?path=x", false},
+		{"api/raw", "https://openlist.example/base/", "https://openlist.example/base/api/raw", false},
+		{"/api/raw", "", "", true},
+		{"/api/raw", "not a url", "", true},
+	}
+	for _, tt := range tests {
+		got, err := resolveLinkURL(tt.raw, tt.base)
+		if (err != nil) != tt.wantErr {
+			t.Errorf("resolveLinkURL(%q,%q) err=%v wantErr=%v", tt.raw, tt.base, err, tt.wantErr)
+			continue
+		}
+		if err == nil && got != tt.want {
+			t.Errorf("resolveLinkURL(%q,%q)=%q want %q", tt.raw, tt.base, got, tt.want)
+		}
+	}
+}
+
+func TestOpenListBackendVFSLocalWritesAndRenameReplacement(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "edit.txt"), []byte("hello world"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "ReplaceSrc.txt"), []byte("source content"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "ReplaceDst.txt"), []byte("destination content"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	backend := loadLocalTestStorage(t, root)
+	eff := testEffective(CacheModeFull, t.TempDir())
+	eff.ReadChunkSize = 4 << 10
+	eff.ReadAhead = 0
+	v, err := NewVFS(backend, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+
+	// Partial overwrite through VFS + OpenList backend must preserve the tail
+	// and be visible on disk after the handle is closed.
+	f, err := v.OpenFile("/edit.txt", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt([]byte("HELLO"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(filepath.Join(root, "edit.txt")); err != nil || string(data) != "HELLO world" {
+		t.Fatalf("disk after VFS edit = %q, %v", data, err)
+	}
+
+	f, err = v.OpenFile("/created.txt", os.O_CREATE|os.O_RDWR, 0o666)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write([]byte("created via backend integration")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(filepath.Join(root, "created.txt")); err != nil || string(data) != "created via backend integration" {
+		t.Fatalf("disk after VFS create = %q, %v", data, err)
+	}
+	if err := v.Mkdir("/newdir", 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Rename("/created.txt", "/newdir/moved.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(filepath.Join(root, "newdir", "moved.txt")); err != nil || string(data) != "created via backend integration" {
+		t.Fatalf("disk after VFS move = %q, %v", data, err)
+	}
+
+	// Same-directory rename over an existing file must replace it atomically
+	// from the caller's point of view (result is the source, not the target).
+	if err := v.Rename("/ReplaceSrc.txt", "/ReplaceDst.txt"); err != nil {
+		t.Fatalf("replace rename: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(root, "ReplaceDst.txt")); err != nil || string(data) != "source content" {
+		t.Fatalf("disk after replace rename = %q, %v", data, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "ReplaceSrc.txt")); !os.IsNotExist(err) {
+		t.Fatalf("source still exists after replace rename: %v", err)
+	}
+	f, err = v.OpenFile("/ReplaceDst.txt", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, err := io.ReadAll(f); err != nil || string(data) != "source content" {
+		t.Fatalf("VFS read after replace rename = %q, %v", data, err)
+	}
+	_ = f.Close()
+}
+
+type renameFaultDriver struct {
+	*local.Local
+	failSuffix string
+	failCount  int
+}
+
+func (d *renameFaultDriver) Rename(ctx context.Context, srcObj model.Obj, newName string) error {
+	if d.failCount > 0 && strings.HasSuffix(strings.ReplaceAll(srcObj.GetPath(), "\\", "/"), d.failSuffix) {
+		d.failCount--
+		return errors.New("injected rename failure")
+	}
+	return d.Local.Rename(ctx, srcObj, newName)
+}
+
+func TestOpenListBackendRenameFallbackAndRollback(t *testing.T) {
+	root := t.TempDir()
+	backend := loadLocalTestStorage(t, root)
+	localDriver, ok := backend.storage.(*local.Local)
+	if !ok {
+		t.Fatal("unexpected local test driver type")
+	}
+	ctx := context.Background()
+	write := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(root, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(name string) string {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join(root, name))
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		return string(data)
+	}
+
+	// Simulate a driver that refuses to overwrite an existing target. The
+	// first Rename call fails, the target is backed up, and the retry succeeds.
+	write("fallback-src.txt", "SOURCE")
+	write("fallback-dst.txt", "TARGET")
+	fault := &renameFaultDriver{Local: localDriver, failSuffix: "/fallback-src.txt", failCount: 1}
+	faultBackend := NewOpenListBackend(fault, "/")
+	if err := faultBackend.Rename(ctx, "fallback-src.txt", "fallback-dst.txt"); err != nil {
+		t.Fatalf("rename with backup fallback: %v", err)
+	}
+	if got := read("fallback-dst.txt"); got != "SOURCE" {
+		t.Fatalf("fallback target = %q, want SOURCE", got)
+	}
+	if _, err := os.Stat(filepath.Join(root, "fallback-src.txt")); !os.IsNotExist(err) {
+		t.Fatalf("fallback source still exists: %v", err)
+	}
+
+	// Inject permanent failures for the source rename. The existing target
+	// and source must both survive; no backup files may be left behind.
+	write("rollback-src.txt", "SOURCE2")
+	write("rollback-dst.txt", "TARGET2")
+	fault = &renameFaultDriver{Local: localDriver, failSuffix: "/rollback-src.txt", failCount: 100}
+	faultBackend = NewOpenListBackend(fault, "/")
+	if err := faultBackend.Rename(ctx, "rollback-src.txt", "rollback-dst.txt"); err == nil {
+		t.Fatal("rename unexpectedly succeeded despite injected failures")
+	}
+	if got := read("rollback-src.txt"); got != "SOURCE2" {
+		t.Fatalf("rollback source = %q", got)
+	}
+	if got := read("rollback-dst.txt"); got != "TARGET2" {
+		t.Fatalf("rollback target = %q", got)
+	}
+
+	// Cross-directory rename: fail the final basename rename after op.Move.
+	// The source must move back and the overwritten target must be restored.
+	if err := os.MkdirAll(filepath.Join(root, "rollback-dst"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	write("cross-src.txt", "CROSS")
+	write(filepath.Join("rollback-dst", "cross-target.txt"), "KEEP")
+	fault = &renameFaultDriver{Local: localDriver, failSuffix: "/rollback-dst/cross-src.txt", failCount: 100}
+	faultBackend = NewOpenListBackend(fault, "/")
+	if err := faultBackend.Rename(ctx, "cross-src.txt", "rollback-dst/cross-target.txt"); err == nil {
+		t.Fatal("cross-directory rename unexpectedly succeeded despite injected final rename failure")
+	}
+	if got := read("cross-src.txt"); got != "CROSS" {
+		t.Fatalf("cross rollback source = %q", got)
+	}
+	if got := read(filepath.Join("rollback-dst", "cross-target.txt")); got != "KEEP" {
+		t.Fatalf("cross rollback target = %q", got)
+	}
+	if _, err := os.Stat(filepath.Join(root, "rollback-dst", "cross-src.txt")); !os.IsNotExist(err) {
+		t.Fatalf("moved source still present after rollback: %v", err)
+	}
+	leftovers, _ := filepath.Glob(filepath.Join(root, ".openlist-mount-tmp-*"))
+	moreLeftovers, _ := filepath.Glob(filepath.Join(root, "rollback-dst", ".openlist-mount-tmp-*"))
+	if len(leftovers)+len(moreLeftovers) != 0 {
+		t.Fatalf("temporary backups left after rollback: %v %v", leftovers, moreLeftovers)
 	}
 }
