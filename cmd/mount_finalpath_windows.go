@@ -79,6 +79,7 @@ func normalizeWindowsLocalAdminShare(path string) string {
 					prefixes = append(prefixes, `\\[`+text+`]\`)
 					if ip.IsLinkLocalUnicast() {
 						prefixes = append(prefixes, `\\[`+text+`%`+strconv.Itoa(iface.Index)+`]\`)
+						prefixes = append(prefixes, `\\`+text+`%`+strconv.Itoa(iface.Index)+`\`)
 					}
 				}
 			}

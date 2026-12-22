@@ -367,6 +367,10 @@ func TestNormalizeWindowsFinalPath(t *testing.T) {
 				if got := normalizeWindowsLocalAdminShare(scoped); got != `D:\dir` {
 					t.Errorf("normalizeWindowsLocalAdminShare(%s) = %q", scoped, got)
 				}
+				unbracketed := `\\` + ip.String() + `%` + strconv.Itoa(iface.Index) + `\D$\dir`
+				if got := normalizeWindowsLocalAdminShare(unbracketed); got != `D:\dir` {
+					t.Errorf("normalizeWindowsLocalAdminShare(%s) = %q", unbracketed, got)
+				}
 			}
 		}
 	}

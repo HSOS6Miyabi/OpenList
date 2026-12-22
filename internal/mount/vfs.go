@@ -468,15 +468,27 @@ func (v *VFS) sweepExpiredMetaLocked(now time.Time) {
 	const maxAttrs = 4096
 	const maxDirs = 1024
 	for len(v.attrs) > maxAttrs {
+		victim := ""
 		for rel := range v.attrs {
-			delete(v.attrs, rel)
-			break
+			victim = rel
+			if !v.attrs[rel].activeRename || now.After(v.attrs[rel].expires) {
+				break
+			}
+		}
+		if victim != "" {
+			delete(v.attrs, victim)
 		}
 	}
 	for len(v.dirs) > maxDirs {
+		victim := ""
 		for rel := range v.dirs {
-			delete(v.dirs, rel)
-			break
+			victim = rel
+			if !v.dirs[rel].activeRename || now.After(v.dirs[rel].expires) {
+				break
+			}
+		}
+		if victim != "" {
+			delete(v.dirs, victim)
 		}
 	}
 	if len(v.attrs) < attrThreshold && len(v.dirs) < dirThreshold {
