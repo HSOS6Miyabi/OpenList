@@ -3,6 +3,7 @@ package mount
 import (
 	"container/list"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -251,25 +252,23 @@ func newRangeCache(dir string, blockSize, maxSize int64, maxAge time.Duration) (
 	var leasePath, root string
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
-		tempRoot, err := os.MkdirTemp(dir, ".rangecache-new-")
-		if err != nil {
+		var token [12]byte
+		if _, err := rand.Read(token[:]); err != nil {
 			lastErr = err
 			continue
 		}
-		suffix := strings.TrimPrefix(filepath.Base(tempRoot), ".rangecache-new-")
+		suffix := hex.EncodeToString(token[:])
 		candidateLeasePath := filepath.Join(dir, ".rangecache-lease-"+suffix)
 		candidateLease, err := acquireCacheSessionLease(candidateLeasePath)
 		if err != nil {
 			lastErr = err
-			_ = os.RemoveAll(tempRoot)
 			continue
 		}
 		candidateRoot := filepath.Join(dir, "rangecache-"+suffix)
-		if err := os.Rename(tempRoot, candidateRoot); err != nil {
+		if err := os.Mkdir(candidateRoot, 0o700); err != nil {
 			lastErr = err
 			_ = candidateLease.release()
 			_ = os.Remove(candidateLeasePath)
-			_ = os.RemoveAll(tempRoot)
 			continue
 		}
 		lease, leasePath, root = candidateLease, candidateLeasePath, candidateRoot
