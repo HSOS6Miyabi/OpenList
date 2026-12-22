@@ -586,6 +586,36 @@ func TestVFSInvalidOperationErrorsWrapErrInvalid(t *testing.T) {
 	_ = rw.Close()
 }
 
+func TestVFSReadAtNegativeOffsetInvalidWithSession(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["file"] = []byte("data")
+	v, err := NewVFS(mb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	buf := make([]byte, 1)
+	writer, err := v.OpenFile("/file", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := v.OpenFile("/file", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, f := range map[string]File{"reader with session": reader, "writer": writer} {
+		if _, err := f.ReadAt(buf, -1); !errors.Is(err, os.ErrInvalid) || !errors.Is(err, syscall.EINVAL) {
+			t.Fatalf("%s ReadAt(-1) = %v, want os.ErrInvalid and syscall.EINVAL", name, err)
+		}
+	}
+	if err := reader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestEffectiveReadAheadClampedByWindowLimit(t *testing.T) {
 	const (
 		mi = int64(1 << 20)
@@ -2022,6 +2052,15 @@ func TestVFSRegularReadAndWriteOpenAfterCloseReturnErrClosed(t *testing.T) {
 				err error
 			}
 			openDone := make(chan openResult, 1)
+			var hookEntered, hookRelease chan struct{}
+			if mode == "write" {
+				hookEntered = make(chan struct{})
+				hookRelease = make(chan struct{})
+				v.testHookBeforeWriteSession = func() {
+					close(hookEntered)
+					<-hookRelease
+				}
+			}
 			go func() {
 				if mode == "read" {
 					f, err := v.OpenFile("/victim", os.O_RDONLY, 0)
@@ -2031,15 +2070,28 @@ func TestVFSRegularReadAndWriteOpenAfterCloseReturnErrClosed(t *testing.T) {
 				f, err := v.OpenFile("/victim", os.O_CREATE|os.O_RDWR, 0o666)
 				openDone <- openResult{f: f, err: err}
 			}()
-			select {
-			case <-bb.started:
-			case <-time.After(5 * time.Second):
-				t.Fatal("open did not reach blocked lookup")
+			if mode == "write" {
+				release()
+				select {
+				case <-hookEntered:
+				case <-time.After(5 * time.Second):
+					t.Fatal("write open did not reach session creation hook")
+				}
+				if err := v.Close(); err != nil {
+					t.Fatalf("Close: %v", err)
+				}
+				close(hookRelease)
+			} else {
+				select {
+				case <-bb.started:
+				case <-time.After(5 * time.Second):
+					t.Fatal("open did not reach blocked lookup")
+				}
+				if err := v.Close(); err != nil {
+					t.Fatalf("Close: %v", err)
+				}
+				release()
 			}
-			if err := v.Close(); err != nil {
-				t.Fatalf("Close: %v", err)
-			}
-			release()
 			res := <-openDone
 			if res.err == nil || !errors.Is(res.err, os.ErrClosed) || res.f != nil {
 				if res.f != nil {
@@ -2056,8 +2108,16 @@ func TestVFSRegularReadAndWriteOpenAfterCloseReturnErrClosed(t *testing.T) {
 			if readHandles != 0 || writeSessions != 0 {
 				t.Fatalf("handles after Close: read=%d write=%d", readHandles, writeSessions)
 			}
-			if entries, err := os.ReadDir(stdpath.Join(eff.CacheDir, "openlist-vfs-writes")); err == nil && len(entries) != 0 {
-				t.Fatalf("staging leftovers after post-Close write open: %v", entries)
+			entries, rerr := os.ReadDir(stdpath.Join(eff.CacheDir, "openlist-vfs-writes"))
+			if mode == "write" {
+				if rerr != nil {
+					t.Fatalf("staging directory after post-Close write open: %v", rerr)
+				}
+				if len(entries) != 0 {
+					t.Fatalf("staging leftovers after post-Close write open: %v", entries)
+				}
+			} else if rerr == nil && len(entries) != 0 {
+				t.Fatalf("unexpected staging leftovers after read open: %v", entries)
 			}
 		})
 	}

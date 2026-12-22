@@ -116,22 +116,23 @@ type VFS struct {
 
 	rangeCache *rangeCache
 
-	writeMu                  sync.RWMutex
-	writes                   map[string]*writeSession
-	opening                  map[string]*pendingWriteOpen
-	aliasCleanup             map[string]struct{}
-	aliasCleanupWG           sync.WaitGroup
-	writeView                atomic.Pointer[writeSessionView]
-	sessionEpoch             atomic.Uint64
-	readMu                   sync.Mutex
-	readHandles              map[*vfsFile]struct{}
-	renameMu                 sync.Mutex
-	testHookBeforeRenameLock func()
-	renameSeq                atomic.Uint64
-	renameActive             atomic.Bool
-	renameState              atomic.Pointer[renameState]
-	renameTarget             atomic.Pointer[renameTarget]
-	renameAliases            []renameAlias
+	writeMu                    sync.RWMutex
+	writes                     map[string]*writeSession
+	opening                    map[string]*pendingWriteOpen
+	aliasCleanup               map[string]struct{}
+	aliasCleanupWG             sync.WaitGroup
+	writeView                  atomic.Pointer[writeSessionView]
+	sessionEpoch               atomic.Uint64
+	readMu                     sync.Mutex
+	readHandles                map[*vfsFile]struct{}
+	renameMu                   sync.Mutex
+	testHookBeforeRenameLock   func()
+	testHookBeforeWriteSession func()
+	renameSeq                  atomic.Uint64
+	renameActive               atomic.Bool
+	renameState                atomic.Pointer[renameState]
+	renameTarget               atomic.Pointer[renameTarget]
+	renameAliases              []renameAlias
 	// lifeMu excludes VFS.Close from in-flight file mutations (Write/Truncate)
 	// without making ordinary writes wait for rename/remove backend I/O.
 	lifeMu sync.RWMutex
@@ -1132,6 +1133,9 @@ func (v *VFS) acquireWrite(req writeOpenRequest) (*writeSession, error) {
 			return nil, errWriteOpenStale
 		} else {
 			token = nowToken
+		}
+		if hook := v.testHookBeforeWriteSession; hook != nil {
+			hook()
 		}
 
 		s, err := v.createWriteSession(rel, entry, req.materialize, missing)
@@ -2203,6 +2207,9 @@ func (f *vfsFile) ReadAt(p []byte, off int64) (int, error) {
 	if !f.allowRead {
 		return 0, os.ErrPermission
 	}
+	if off < 0 {
+		return 0, invalidOperation("mount: negative read offset %d", off)
+	}
 	n, err := f.readAtLocked(p, off)
 	if err == nil && f.session == nil && f.entry.Size >= 0 && off+int64(len(p)) > f.entry.Size && n < len(p) {
 		err = io.EOF
@@ -2420,7 +2427,7 @@ func (f *vfsFile) WriteAt(p []byte, off int64) (int, error) {
 		return 0, err
 	}
 	if f.dir {
-		return 0, invalidOperation("mount: append on directory")
+		return 0, invalidOperation("mount: write on directory")
 	}
 	if !f.allowWrite || f.session == nil {
 		return 0, os.ErrPermission
@@ -2441,7 +2448,7 @@ func (f *vfsFile) Append(p []byte) (int, error) {
 		return 0, err
 	}
 	if f.dir {
-		return 0, invalidOperation("mount: constrained write on directory")
+		return 0, invalidOperation("mount: append on directory")
 	}
 	if !f.allowWrite || f.session == nil {
 		return 0, os.ErrPermission
@@ -2459,7 +2466,7 @@ func (f *vfsFile) ConstrainedWriteAt(p []byte, off int64) (int, error) {
 		return 0, err
 	}
 	if f.dir {
-		return 0, invalidOperation("mount: constrained write on directory")
+		return 0, invalidOperation("mount: write on directory")
 	}
 	if !f.allowWrite || f.session == nil {
 		return 0, os.ErrPermission
