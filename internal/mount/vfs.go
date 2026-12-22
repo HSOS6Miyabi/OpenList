@@ -1186,12 +1186,15 @@ func (v *VFS) createWriteSession(rel string, e Entry, materialize, dirty bool) (
 	if err := os.MkdirAll(writeDir, 0o700); err != nil {
 		return nil, err
 	}
-	sum := sha256.Sum256([]byte(v.mountIdentity() + "\x00" + rel))
-	tmpPath := stdpath.Join(writeDir, hex.EncodeToString(sum[:])+".tmp")
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+	sum := sha256.Sum256([]byte(rel))
+	// CreateTemp uses O_EXCL with a random suffix, so every live session has
+	// a unique staging pathname even when a renamed path is reopened in the
+	// same clock tick or another VFS shares the cache directory.
+	f, err := os.CreateTemp(writeDir, hex.EncodeToString(sum[:])+"-*.tmp")
 	if err != nil {
 		return nil, err
 	}
+	tmpPath := f.Name()
 	cleanup := func(err error) (*writeSession, error) {
 		_ = f.Close()
 		_ = os.Remove(tmpPath)
@@ -1205,10 +1208,6 @@ func (v *VFS) createWriteSession(rel string, e Entry, materialize, dirty bool) (
 	s := &writeSession{v: v, rel: rel, f: f, path: tmpPath, dirty: dirty, writeSeq: 1}
 	s.refs.Store(1)
 	return s, nil
-}
-
-func (v *VFS) mountIdentity() string {
-	return strconv.FormatInt(time.Now().UnixNano(), 10)
 }
 
 func (v *VFS) materialize(rel string, e Entry, dst *os.File) error {

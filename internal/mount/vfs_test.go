@@ -1963,6 +1963,50 @@ func TestWriteSessionSyncCleanRetiredIsNoop(t *testing.T) {
 	}
 }
 
+func TestVFSStagingPathsUniqueAcrossRenameReopen(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	v, err := NewVFS(mb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	for i := 0; i < 30; i++ {
+		src := fmt.Sprintf("/a%d", i)
+		dst := fmt.Sprintf("/b%d", i)
+		w1, err := v.OpenFile(src, os.O_CREATE|os.O_RDWR, 0o666)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w1.Write([]byte("one")); err != nil {
+			t.Fatal(err)
+		}
+		if err := v.Rename(src, dst); err != nil {
+			t.Fatal(err)
+		}
+		w2, err := v.OpenFile(src, os.O_CREATE|os.O_RDWR, 0o666)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p1 := w1.(*vfsFile).session.path
+		p2 := w2.(*vfsFile).session.path
+		if p1 == p2 {
+			t.Fatalf("iteration %d: reopened src reused renamed session staging path %s", i, p1)
+		}
+		if st, err := w1.Stat(); err != nil || st.Size() != 3 {
+			t.Fatalf("iteration %d: renamed session size after reopen = %v, %v; want 3", i, st, err)
+		}
+		if n, werr := w2.WriteAt([]byte("two!"), 0); n != 4 || werr != nil {
+			t.Fatalf("iteration %d: w2.WriteAt = %d, %v", i, n, werr)
+		}
+		if err := w1.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := w2.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 type blockingCreateBackend struct {
 	*memBackend
 	blockRel string
