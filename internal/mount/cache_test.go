@@ -2758,3 +2758,44 @@ func TestRangeCacheHashedKeysAndInstanceIsolation(t *testing.T) {
 		t.Fatalf("cache root has %d leftover entries after closing both instances", len(rootEntries))
 	}
 }
+
+func TestRangeCachePinnedInvalidatedBlockCountsBudget(t *testing.T) {
+	const block = int64(16)
+	content := rcTestContent(2 * int(block))
+	size := int64(len(content))
+	src := newRCTestSource(content)
+	c, _ := newRCTestCache(t, block, block, 0)
+	rcTestMustRead(t, c, "pinned-budget", size, 0, int(block), src.fetch, 0)
+	e0 := rcTestEntry(c, "pinned-budget", 0)
+	if e0 == nil {
+		t.Fatal("block 0 not cached")
+	}
+	c.mu.Lock()
+	e0.pins++
+	c.mu.Unlock()
+	c.Invalidate("pinned-budget")
+	c.mu.Lock()
+	orphan := c.orphanSize
+	c.mu.Unlock()
+	if orphan != block {
+		t.Fatalf("pinned removed block orphan accounting = %d, want %d", orphan, block)
+	}
+	got := rcTestMustRead(t, c, "pinned-budget", size, block, int(block), src.fetch, 0)
+	if !bytes.Equal(got, content[block:]) {
+		t.Fatal("replacement block read returned wrong bytes")
+	}
+	files := rcTestBlockFiles(t, c.dir)
+	if len(files) != 1 {
+		t.Fatalf("block files while pinned old block is still on disk = %d, want 1 (new block must fit budget)", len(files))
+	}
+	c.unpinEntry(e0)
+	c.mu.Lock()
+	orphan = c.orphanSize
+	c.mu.Unlock()
+	if orphan != 0 {
+		t.Fatalf("orphan accounting after unpin = %d, want 0", orphan)
+	}
+	if files := rcTestBlockFiles(t, c.dir); len(files) != 0 {
+		t.Fatalf("block files after unpin = %d, want 0", len(files))
+	}
+}

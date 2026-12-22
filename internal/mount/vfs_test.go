@@ -2855,6 +2855,34 @@ func TestVFSRenameAfterFreshLookupCompletionStillFollows(t *testing.T) {
 	}
 }
 
+func TestVFSFreshInFlightRenameObservationFollowsAlias(t *testing.T) {
+	v, b := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
+	defer v.Close()
+	b.files["a"] = []byte("OLD")
+	lookupEpoch := v.metaEpochValue()
+	actual, e, err := v.lookup(v.ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &vfsFile{v: v, rel: actual, entry: e, info: v.infoFor(actual, e), allowRead: true,
+		metaEpoch: v.metaEpochValue(), metaRefreshDeadline: v.attrExpiry(actual)}
+	if err := v.Rename("/a", "/b"); err != nil {
+		t.Fatal(err)
+	}
+	seq := v.renameSeq.Load()
+	// The lookup was fresh and materialized while rename seq was active, but
+	// before the backend move; preSeq == observedAtSeq == observedSeq.
+	v.trackFileHandle(f, lookupEpoch, seq, seq, seq, true, false, true)
+	defer f.Close()
+	if f.rel != "b" {
+		t.Fatalf("fresh in-flight observation rel = %q, want b", f.rel)
+	}
+	buf := make([]byte, 3)
+	if _, err := f.ReadAt(buf, 0); err != nil || string(buf) != "OLD" {
+		t.Fatalf("fresh in-flight observation content = %q err=%v; want OLD", buf, err)
+	}
+}
+
 func TestVFSRenameAliasHistoryIsBounded(t *testing.T) {
 	v, _ := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
 	defer v.Close()

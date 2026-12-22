@@ -1830,7 +1830,7 @@ func (v *VFS) trackFileHandle(f *vfsFile, lookupEpoch, preSeq, observedSeq, obse
 		// The observed path disappeared. If any rename overlapped this lookup,
 		// replay from before the lookup so all chained renames are followed.
 		lower, allowSame := observedAtSeq, false
-		if observedCached && (observedInFlight || observedSeq != preSeq) {
+		if observedInFlight && (observedCached || observedAtSeq == preSeq) {
 			lower, allowSame = preSeq, preSeqActive
 		}
 		if newRel, ok := v.resolveRenameAliasesLocked(f.rel, lower, allowSame); ok {

@@ -105,7 +105,8 @@ type rangeCache struct {
 	nextGen   uint64
 	// removed tracks block files that were unlinked from the indexes but not
 	// yet successfully deleted from disk. orphanSize is the on-disk bytes of
-	// failed removals and counts against maxSize until a retry succeeds.
+	// pinned-but-removed blocks and failed removals, counted against maxSize
+	// until deletion succeeds or a retry removes them.
 	removeFile    func(string) error
 	removed       map[string]removedCacheFile
 	orphanSize    int64
@@ -115,8 +116,10 @@ type rangeCache struct {
 }
 
 type removedCacheFile struct {
-	size   int64
-	failed bool
+	size      int64
+	failed    bool
+	deferred  bool
+	accounted bool
 }
 
 // rangeFetchFunc fetches length bytes at offset. The returned reader is
@@ -548,12 +551,20 @@ func (c *rangeCache) removeEntryLocked(e *rangeBlockEntry) string {
 		e.expElem = nil
 	}
 	if e.path != "" {
-		c.removed[e.path] = removedCacheFile{size: e.length}
+		c.removed[e.path] = removedCacheFile{size: e.length, deferred: e.pins > 0}
 	}
 	c.totalSize -= e.length
 	if e.pins == 0 {
 		c.closeEntryFileLocked(e)
 		return e.path
+	}
+	if e.path != "" {
+		// The file remains on disk until the last reader unpins it; count its
+		// bytes against the cache budget until deletion actually succeeds.
+		info := c.removed[e.path]
+		info.accounted = true
+		c.removed[e.path] = info
+		c.orphanSize += e.length
 	}
 	return ""
 }
@@ -612,7 +623,7 @@ func (c *rangeCache) removePaths(paths []string) {
 			c.mu.Lock()
 			if info, ok := c.removed[p]; ok {
 				delete(c.removed, p)
-				if info.failed {
+				if info.accounted {
 					c.orphanSize -= info.size
 					if c.orphanSize < 0 {
 						c.orphanSize = 0
@@ -625,8 +636,11 @@ func (c *rangeCache) removePaths(paths []string) {
 		c.mu.Lock()
 		if info, ok := c.removed[p]; ok && !info.failed {
 			info.failed = true
+			if !info.accounted {
+				info.accounted = true
+				c.orphanSize += info.size
+			}
 			c.removed[p] = info
-			c.orphanSize += info.size
 			c.orphanPending.Store(true)
 		}
 		c.mu.Unlock()
@@ -1035,6 +1049,12 @@ func (c *rangeCache) unpinEntry(e *rangeBlockEntry) {
 	var file *os.File
 	if e.pins == 0 && e.removed {
 		path = e.path
+		if path != "" {
+			if info, ok := c.removed[path]; ok && info.deferred {
+				info.deferred = false
+				c.removed[path] = info
+			}
+		}
 		file = e.file
 		e.file = nil
 		if file != nil && c.retainedFiles > 0 {
