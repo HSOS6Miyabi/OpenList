@@ -2542,8 +2542,6 @@ func (f *vfsFile) statLocked() (os.FileInfo, error) {
 		f.discoveredName = f.entry.Name
 		f.discoveredModTime = f.entry.ModTime
 		f.entry.Size = size
-		previousScanned := f.lastScannedSize
-		hadScanned := f.hasScannedSize
 		f.lastScannedSize = size
 		f.hasScannedSize = true
 		f.sizeDiscoveredAt = time.Now()
@@ -2555,17 +2553,10 @@ func (f *vfsFile) statLocked() (os.FileInfo, error) {
 			f.sizeRevalidateDelay = 5 * time.Minute
 		}
 		f.info = f.v.infoFor(f.rel, f.entry)
-		if hadScanned {
-			if size != previousScanned {
-				// The object size changed (growth or truncation). Drop only
-				// blocks incompatible with the new size, keeping valid prefix.
-				f.v.trimUnknownRangeCache(f.rel, size)
-			}
-		} else if f.v.rangeCache != nil && f.v.rangeCache.HasKeyHash(rangeCacheKeyHash(f.rel)) {
-			// The first scan may follow range-cache fills; revalidate that
-			// coverage so an earlier in-place truncation cannot leave stale
-			// full blocks behind, while retaining prefix blocks compatible
-			// with the newly discovered size.
+		if f.v.rangeCache != nil && f.v.rangeCache.HasKeyHash(rangeCacheKeyHash(f.rel)) {
+			// Every explicit scan revalidates existing cache coverage: drop
+			// blocks incompatible with the scanned size and force one
+			// revalidation of compatible blocks to catch same-size rewrites.
 			f.v.trimUnknownRangeCache(f.rel, size)
 		}
 		if f.v.opts.AttrTimeout > 0 {
