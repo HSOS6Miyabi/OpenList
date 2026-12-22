@@ -151,6 +151,9 @@ type VFS struct {
 	closePendingStaging     []string
 	closeCacheRetry         bool
 	lastPendingStagingRetry time.Time
+	closeFlushMu            sync.Mutex
+	closePendingFlush       map[*writeSession]error
+	closeBackendClosed      bool
 }
 
 // NewVFS builds a portable filesystem over backend. opts must be the result
@@ -229,23 +232,27 @@ func (v *VFS) Close() error {
 		// active write sessions before canceling the backend context.
 		v.writeMu.Lock()
 		for _, s := range v.writes {
-			flushFailed := false
 			if err := s.sync(); err != nil {
 				log.Errorf("mount: flushing %s during close failed: %v", s.rel, err)
-				flushFailed = true
-				baseErrs = append(baseErrs, err)
+				s.mu.Lock()
+				if s.f != nil {
+					_ = s.f.Close()
+					s.f = nil
+				}
+				s.mu.Unlock()
+				v.closeFlushMu.Lock()
+				if v.closePendingFlush == nil {
+					v.closePendingFlush = make(map[*writeSession]error)
+				}
+				v.closePendingFlush[s] = err
+				v.closeFlushMu.Unlock()
+				log.Errorf("mount: staged data for %s retained at %s for Close retry", s.rel, s.path)
+				continue
 			}
 			s.mu.Lock()
 			if s.f != nil {
 				_ = s.f.Close()
 				s.f = nil
-			}
-			if flushFailed {
-				// Preserve the only copy of the dirty data for manual
-				// recovery instead of deleting the staging file.
-				log.Errorf("mount: staged data for %s retained at %s", s.rel, s.path)
-				s.mu.Unlock()
-				continue
 			}
 			if rmErr := v.removeStagingFile(s.path); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
 				log.Warnf("mount: remove staging file %s during close: %v", s.path, rmErr)
@@ -269,21 +276,88 @@ func (v *VFS) Close() error {
 				v.closeRetryMu.Unlock()
 			}
 		}
-		if err := v.backend.Close(); err != nil {
-			baseErrs = append(baseErrs, err)
+		v.closeFlushMu.Lock()
+		if len(v.closePendingFlush) == 0 {
+			if err := v.backend.Close(); err != nil {
+				baseErrs = append(baseErrs, err)
+			} else {
+				v.closeBackendClosed = true
+			}
 		}
+		v.closeFlushMu.Unlock()
 		v.closeBaseErr = errors.Join(baseErrs...)
 	})
+	flushErr := v.retryClosePendingFlush()
 	v.closeRetryMu.Lock()
-	defer v.closeRetryMu.Unlock()
 	retryErr := v.retryCloseCleanupLocked()
-	if v.closeBaseErr != nil {
-		if retryErr != nil {
-			return errors.Join(v.closeBaseErr, retryErr)
-		}
-		return v.closeBaseErr
+	baseErr := v.closeBaseErr
+	v.closeRetryMu.Unlock()
+	if baseErr != nil || flushErr != nil {
+		return errors.Join(baseErr, flushErr, retryErr)
 	}
 	return retryErr
+}
+
+func (v *VFS) retryClosePendingFlush() error {
+	v.closeFlushMu.Lock()
+	defer v.closeFlushMu.Unlock()
+	if len(v.closePendingFlush) == 0 {
+		if !v.closeBackendClosed {
+			if err := v.backend.Close(); err != nil {
+				return err
+			}
+			v.closeBackendClosed = true
+		}
+		return nil
+	}
+	v.writeMu.Lock()
+	defer v.writeMu.Unlock()
+	var errs []error
+	for s := range v.closePendingFlush {
+		s.mu.Lock()
+		if s.f == nil && s.dirty && s.path != "" {
+			f, openErr := os.OpenFile(s.path, os.O_RDWR, 0o600)
+			if openErr == nil {
+				s.f = f
+			}
+		}
+		s.mu.Unlock()
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(v.ctx), 30*time.Second)
+		err := s.syncContext(ctx)
+		cancel()
+		if err != nil {
+			s.mu.Lock()
+			if s.f != nil {
+				_ = s.f.Close()
+				s.f = nil
+			}
+			s.mu.Unlock()
+			v.closePendingFlush[s] = err
+			errs = append(errs, fmt.Errorf("flush staged %s: %w", s.rel, err))
+			continue
+		}
+		s.mu.Lock()
+		if s.f != nil {
+			_ = s.f.Close()
+			s.f = nil
+		}
+		s.mu.Unlock()
+		delete(v.closePendingFlush, s)
+		v.cleanupStagingPath(s.path)
+	}
+	if len(v.closePendingFlush) == 0 && !v.closeBackendClosed {
+		if err := v.backend.Close(); err != nil {
+			errs = append(errs, err)
+		} else {
+			v.closeBackendClosed = true
+		}
+	}
+	if len(errs) == 0 && len(v.closePendingFlush) > 0 {
+		for _, err := range v.closePendingFlush {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (v *VFS) retryCloseCleanupLocked() error {
@@ -1093,6 +1167,14 @@ type writeSession struct {
 // upload. Callers must hold writeMu (shared or exclusive) so the session
 // cannot be renamed or discarded while its path is being uploaded.
 func (s *writeSession) sync() error {
+	ctx := context.Background()
+	if s.v != nil {
+		ctx = s.v.ctx
+	}
+	return s.syncContext(ctx)
+}
+
+func (s *writeSession) syncContext(ctx context.Context) error {
 	s.flushMu.Lock()
 	defer s.flushMu.Unlock()
 	s.mu.Lock()
@@ -1126,7 +1208,7 @@ func (s *writeSession) sync() error {
 	}
 	size := st.Size()
 	reader := io.NewSectionReader(f, 0, size)
-	if err := s.v.backend.Create(s.v.ctx, rel, reader, size, time.Now(), true); err != nil {
+	if err := s.v.backend.Create(ctx, rel, reader, size, time.Now(), true); err != nil {
 		return mapBackendError(err)
 	}
 	s.mu.Lock()

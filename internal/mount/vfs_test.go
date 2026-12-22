@@ -2268,7 +2268,7 @@ func TestVFSCloseRetriesCacheAndStagingCleanup(t *testing.T) {
 
 func TestVFSCloseAggregatesBaseErrors(t *testing.T) {
 	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
-	b := &closeAndUploadFailBackend{memBackend: mb, closeErr: errCloseBackend}
+	b := &closeAndUploadFailBackend{memBackend: mb, failUpload: true, closeErr: errCloseBackend}
 	v, err := NewVFS(b, testEffective(CacheModeOff, t.TempDir()))
 	if err != nil {
 		t.Fatal(err)
@@ -2282,21 +2282,69 @@ func TestVFSCloseAggregatesBaseErrors(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	check := func(closeErr error) {
-		t.Helper()
-		if closeErr == nil {
-			t.Fatal("Close returned nil")
-		}
-		if !errors.Is(closeErr, errCloseBackend) || !errors.Is(closeErr, errUploadBackend) {
-			t.Fatalf("Close error = %v; want backend-close and upload errors", closeErr)
-		}
-		msg := closeErr.Error()
-		if !strings.Contains(msg, "upload failure 1") || !strings.Contains(msg, "upload failure 2") {
-			t.Fatalf("Close error did not retain both flush failures: %v", closeErr)
-		}
+	firstErr := v.Close()
+	if firstErr == nil || !errors.Is(firstErr, errUploadBackend) {
+		t.Fatalf("first Close error = %v; want upload errors", firstErr)
 	}
-	check(v.Close())
-	check(v.Close())
+	if errors.Is(firstErr, errCloseBackend) {
+		t.Fatalf("backend Close ran while dirty flushes were pending: %v", firstErr)
+	}
+	msg := firstErr.Error()
+	if strings.Count(msg, "upload failure") < 2 {
+		t.Fatalf("first Close error did not retain both flush failures: %v", firstErr)
+	}
+	b.setFailUpload(false)
+	secondErr := v.Close()
+	if !errors.Is(secondErr, errCloseBackend) {
+		t.Fatalf("second Close after flush retry = %v, want backend close error", secondErr)
+	}
+	if errors.Is(secondErr, errUploadBackend) {
+		t.Fatalf("resolved upload error retained after successful flush: %v", secondErr)
+	}
+	if err := v.Close(); !errors.Is(err, errCloseBackend) {
+		t.Fatalf("third Close = %v, want cached backend close error", err)
+	}
+	mb.mu.Lock()
+	a, bData := string(mb.files["a"]), string(mb.files["b"])
+	mb.mu.Unlock()
+	if a != "data" || bData != "data" {
+		t.Fatalf("backend files after flush retry = %q/%q, want data/data", a, bData)
+	}
+}
+
+func TestVFSCloseRetriesFailedFlushAfterBackendRecovers(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	fb := &failCreateBackend{memBackend: mb, fail: true}
+	v, err := NewVFS(fb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := v.OpenFile("/recover.txt", os.O_CREATE|os.O_RDWR, 0o666)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("recover me")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err == nil {
+		t.Fatal("writer Close should fail initially")
+	}
+	if err := v.Close(); err == nil {
+		t.Fatal("first VFS.Close should fail while backend rejects uploads")
+	}
+	fb.setFail(false)
+	if err := v.Close(); err != nil {
+		t.Fatalf("second VFS.Close after backend recovery: %v", err)
+	}
+	mb.mu.Lock()
+	got := string(mb.files["recover.txt"])
+	mb.mu.Unlock()
+	if got != "recover me" {
+		t.Fatalf("backend after Close retry = %q, want recover me", got)
+	}
+	if err := v.Close(); err != nil {
+		t.Fatalf("idempotent Close after successful retry: %v", err)
+	}
 }
 
 func TestVFSStagingCleanupFailureDeferredToClose(t *testing.T) {
@@ -2965,17 +3013,30 @@ var (
 
 type closeAndUploadFailBackend struct {
 	*memBackend
-	mu       sync.Mutex
-	uploads  int
-	closeErr error
+	mu         sync.Mutex
+	uploads    int
+	failUpload bool
+	closeErr   error
 }
 
-func (b *closeAndUploadFailBackend) Create(_ context.Context, rel string, r io.Reader, size int64, _ time.Time, _ bool) error {
+func (b *closeAndUploadFailBackend) setFailUpload(fail bool) {
 	b.mu.Lock()
-	b.uploads++
+	b.failUpload = fail
+	b.mu.Unlock()
+}
+
+func (b *closeAndUploadFailBackend) Create(ctx context.Context, rel string, r io.Reader, size int64, modTime time.Time, overwrite bool) error {
+	b.mu.Lock()
+	fail := b.failUpload
+	if fail {
+		b.uploads++
+	}
 	n := b.uploads
 	b.mu.Unlock()
-	return fmt.Errorf("upload failure %d: %w", n, errUploadBackend)
+	if fail {
+		return fmt.Errorf("upload failure %d: %w", n, errUploadBackend)
+	}
+	return b.memBackend.Create(ctx, rel, r, size, modTime, overwrite)
 }
 
 func (b *closeAndUploadFailBackend) Close() error { return b.closeErr }
