@@ -1423,6 +1423,10 @@ func TestResolveCacheDirValidation(t *testing.T) {
 			mode: CacheModeMinimal, dir: "", wantErr: true,
 		},
 		{
+			name: "explicit empty dir with explicit writes", caps: optionsTestCloudCaps,
+			mode: CacheModeWrites, dir: "", wantErr: true,
+		},
+		{
 			name: "explicit empty dir with local auto is allowed", caps: optionsTestLocalCaps,
 			mode: CacheModeAuto, dir: "", wantMode: CacheModeOff, wantDir: vfsDefaultCacheDir(),
 		},
@@ -1730,6 +1734,32 @@ func TestValidate(t *testing.T) {
 			},
 		},
 		{
+			name: "explicit empty cache dir with read-only minimal and writes",
+			mutate: func(o *Options) {
+				o.ReadOnly = true
+				o.CacheMode = CacheModeMinimal
+				o.CacheDir = ""
+				o.Explicit = map[string]bool{"vfs-cache-dir": true, "vfs-cache-mode": true}
+			},
+		},
+		{
+			name: "explicit empty cache dir with read-only writes",
+			mutate: func(o *Options) {
+				o.ReadOnly = true
+				o.CacheMode = CacheModeWrites
+				o.CacheDir = ""
+				o.Explicit = map[string]bool{"vfs-cache-dir": true, "vfs-cache-mode": true}
+			},
+		},
+		{
+			name: "explicit empty cache dir with writable writes is validated by Resolve",
+			mutate: func(o *Options) {
+				o.CacheMode = CacheModeWrites
+				o.CacheDir = ""
+				o.Explicit = map[string]bool{"vfs-cache-dir": true, "vfs-cache-mode": true}
+			},
+		},
+		{
 			name: "small positive cache bound below chunk size",
 			mutate: func(o *Options) {
 				o.CacheMaxSize = 1234
@@ -1873,9 +1903,9 @@ func TestValidate(t *testing.T) {
 			want: "vfs-cache-dir",
 		},
 		{
-			name: "explicit whitespace cache dir with explicit writes mode",
+			name: "explicit whitespace cache dir with explicit full mode",
 			mutate: func(o *Options) {
-				o.CacheMode = CacheModeWrites
+				o.CacheMode = CacheModeFull
 				o.CacheDir = "   "
 				o.Explicit = map[string]bool{"vfs-cache-dir": true, "vfs-cache-mode": true}
 			},

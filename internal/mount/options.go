@@ -274,7 +274,12 @@ func (o Options) validateScalarValuesWithEmptyCacheDir(mode CacheMode, allowEmpt
 	// directory.
 	if !allowEmptyCacheDir && o.isExplicit("vfs-cache-dir") && strings.TrimSpace(o.CacheDir) == "" &&
 		mode != CacheModeAuto && mode != CacheModeOff {
-		return optErrorf("vfs-cache-dir must not be empty with vfs-cache-mode=%s", mode)
+		// Full mode always needs the directory. Minimal/writes depend on
+		// backend capabilities (streaming vs range, read-only), so Resolve
+		// performs their empty-directory validation.
+		if mode == CacheModeFull {
+			return optErrorf("vfs-cache-dir must not be empty with vfs-cache-mode=%s", mode)
+		}
 	}
 	return nil
 }
@@ -282,8 +287,9 @@ func (o Options) validateScalarValuesWithEmptyCacheDir(mode CacheMode, allowEmpt
 // Validate checks the raw option values without consulting backend
 // capabilities. It rejects unknown cache modes, negative sizes and durations,
 // an explicit zero vfs-read-chunk-size, an explicit read chunk limit smaller
-// than the read chunk size, an empty cache directory for an explicit caching
-// mode, and NUL characters in the volume label.
+// than the read chunk size, an empty cache directory for full mode, and NUL
+// characters in the volume label. Empty directories for minimal/writes are
+// validated by Resolve, which knows backend range/read-only capabilities.
 //
 // Validate cannot know the backend profile. In particular, an explicit
 // vfs-read-chunk-size-limit is compared against the automatic read chunk size
