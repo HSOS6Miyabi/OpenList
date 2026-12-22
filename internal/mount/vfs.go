@@ -1668,12 +1668,17 @@ func (v *VFS) openFileRel(rel string, flag int, perm os.FileMode) (File, error) 
 		return nil, os.ErrNotExist
 	}
 	creating := !exists && flag&os.O_CREATE != 0
-	writeIntent := flag&(os.O_WRONLY|os.O_RDWR|os.O_APPEND|os.O_TRUNC) != 0
+	accessMode := flag & (os.O_WRONLY | os.O_RDWR)
+	if accessMode == (os.O_WRONLY | os.O_RDWR) {
+		return nil, os.ErrInvalid
+	}
+	allowRead := accessMode != os.O_WRONLY
+	allowWrite := accessMode == os.O_WRONLY || accessMode == os.O_RDWR
+	needsSession := allowWrite || creating || flag&os.O_TRUNC != 0
+	writeIntent := needsSession
 	if (writeIntent || creating) && v.readOnly() {
 		return nil, os.ErrPermission
 	}
-	allowRead := flag&os.O_WRONLY == 0
-	allowWrite := writeIntent
 	if exists && e.IsDir {
 		entries, derr := v.listDir(v.ctx, actual)
 		if derr != nil {
@@ -1687,14 +1692,10 @@ func (v *VFS) openFileRel(rel string, flag int, perm os.FileMode) (File, error) 
 		sort.Slice(infos, func(i, j int) bool { return strings.ToLower(infos[i].Name()) < strings.ToLower(infos[j].Name()) })
 		return v.trackFileHandle(&vfsFile{v: v, rel: actual, entry: e, info: v.infoFor(actual, e), dir: true, dirEnts: infos, allowRead: true}, lookupEpoch, preSeq, observedSeq, observedAtSeq, observedInFlight, observedCached, preSeqActive), nil
 	}
-	if exists && flag&os.O_TRUNC != 0 {
-		// truncate is a write even if an unusual caller combined O_RDONLY.
-		allowWrite = true
-	}
 	if !exists {
 		e = Entry{Name: stdpath.Base(actual), ModTime: time.Now()}
 	}
-	if allowWrite || creating {
+	if needsSession {
 		s, aerr := v.acquireWrite(writeOpenRequest{
 			rel:         actual,
 			entry:       e,
@@ -2716,9 +2717,6 @@ func (v *VFS) Mkdir(name string, perm os.FileMode) error {
 	if v.closed.Load() {
 		return os.ErrClosed
 	}
-	if v.readOnly() {
-		return os.ErrPermission
-	}
 	rel, err := cleanRel(name)
 	if err != nil {
 		return err
@@ -2730,6 +2728,9 @@ func (v *VFS) Mkdir(name string, perm os.FileMode) error {
 		return os.ErrExist
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
+	}
+	if v.readOnly() {
+		return os.ErrPermission
 	}
 	rel, err = v.canonicalNewRel(v.ctx, rel)
 	if err != nil {

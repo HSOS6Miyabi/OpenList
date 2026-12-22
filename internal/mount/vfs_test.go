@@ -426,6 +426,20 @@ func TestVFSReadOnlyAndPermissions(t *testing.T) {
 	}
 }
 
+func TestVFSReadOnlyMkdirExistingReturnsExist(t *testing.T) {
+	v, b := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, ReadOnly: true})
+	b.dirs["d"] = true
+	if err := v.Mkdir("/d", 0o777); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("mkdir existing dir on read-only = %v, want os.ErrExist", err)
+	}
+	if err := v.Mkdir("/", 0o777); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("mkdir root on read-only = %v, want os.ErrExist", err)
+	}
+	if err := v.Mkdir("/missing", 0o777); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("mkdir missing dir on read-only = %v, want os.ErrPermission", err)
+	}
+}
+
 func TestVFSReaddirAndStat(t *testing.T) {
 	v, b := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
 	b.files["d/a.txt"] = []byte("a")
@@ -2261,6 +2275,39 @@ func TestVFSOpenReadOnlyTruncateRemainsReadable(t *testing.T) {
 	if n, rerr := f.Read(buf); n != 0 || !errors.Is(rerr, io.EOF) {
 		t.Fatalf("read after O_RDONLY|O_TRUNC = n=%d err=%v; want 0/EOF", n, rerr)
 	}
+	if _, werr := f.Write([]byte("x")); !errors.Is(werr, os.ErrPermission) {
+		t.Fatalf("write on O_RDONLY|O_TRUNC = %v; want os.ErrPermission", werr)
+	}
+	if terr := f.Truncate(1); !errors.Is(terr, os.ErrPermission) {
+		t.Fatalf("truncate on O_RDONLY|O_TRUNC = %v; want os.ErrPermission", terr)
+	}
+}
+
+func TestVFSAppendModifierWithoutWriteAccessIsReadOnly(t *testing.T) {
+	v, b := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
+	b.files["append-read.txt"] = []byte("abc")
+	f, err := v.OpenFile("/append-read.txt", os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 3)
+	if n, rerr := f.Read(buf); n != 3 || rerr != nil || string(buf) != "abc" {
+		t.Fatalf("read on O_RDONLY|O_APPEND = %q n=%d err=%v; want abc", buf[:n], n, rerr)
+	}
+	if _, werr := f.Write([]byte("z")); !errors.Is(werr, os.ErrPermission) {
+		t.Fatalf("write on O_RDONLY|O_APPEND = %v; want os.ErrPermission", werr)
+	}
+	if terr := f.Truncate(2); !errors.Is(terr, os.ErrPermission) {
+		t.Fatalf("truncate on O_RDONLY|O_APPEND = %v; want os.ErrPermission", terr)
+	}
+	_ = f.Close()
+	ro, rob := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, ReadOnly: true})
+	rob.files["ro.txt"] = []byte("abc")
+	rof, err := ro.OpenFile("/ro.txt", os.O_APPEND, 0)
+	if err != nil {
+		t.Fatalf("read-only mount O_RDONLY|O_APPEND open: %v", err)
+	}
+	_ = rof.Close()
 }
 
 func TestVFSFileTruncateAndConstrainedWrite(t *testing.T) {
