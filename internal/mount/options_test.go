@@ -351,6 +351,23 @@ func TestResolveAutoProfiles(t *testing.T) {
 	}
 }
 
+func TestResolveTrimsAndRejectsWhitespaceCacheDir(t *testing.T) {
+	o := DefaultOptions()
+	o.Explicit = map[string]bool{"vfs-cache-dir": true}
+	o.CacheDir = "   \t "
+	if _, err := o.Resolve(optionsTestCloudCaps); err == nil {
+		t.Fatal("whitespace-only cache dir resolved to a caching profile without error")
+	}
+	o.CacheDir = "  /tmp/openlist-cache-trimmed  "
+	eff, err := o.Resolve(optionsTestCloudCaps)
+	if err != nil {
+		t.Fatalf("trimmed cache dir rejected: %v", err)
+	}
+	if eff.CacheDir != "/tmp/openlist-cache-trimmed" {
+		t.Fatalf("effective cache dir = %q, want trimmed path", eff.CacheDir)
+	}
+}
+
 func TestAutoProfileTuningRelations(t *testing.T) {
 	local := optionsResolveDefaults(t, optionsTestLocalCaps)
 	cloud := optionsResolveDefaults(t, optionsTestCloudCaps)

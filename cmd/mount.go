@@ -241,6 +241,14 @@ func runMount(cmd *cobra.Command, args []string) error {
 	if !c.dryRun && runtime.GOOS != "windows" {
 		return errors.New("WinFsp mounts are only supported on Windows")
 	}
+	// Validate mount-point shape/occupancy and an explicit cache directory
+	// before bootstrapping storage or touching any remote driver.
+	if err := mount.ValidateMountSettings(mount.MountSettings{MountPoint: opts.MountPoint, NetworkMode: opts.NetworkMode}); err != nil {
+		return err
+	}
+	if err := validateMountCacheDir(opts.CacheDir); err != nil {
+		return err
+	}
 	bootstrap.Init()
 	defer bootstrap.Release()
 	storages, err := db.GetEnabledStorages()
@@ -268,14 +276,8 @@ func runMount(cmd *cobra.Command, args []string) error {
 	}
 	backend := mount.NewOpenListBackend(storageDriver, resolved.SubPath)
 	defer backend.Close()
-	if _, err := backend.Stat(ctx, "."); err != nil {
-		return fmt.Errorf("remote path %s:%s is not accessible: %w", mount.StorageRemoteName(&resolved.Storage), resolved.SubPath, err)
-	}
-	// Backend.Stat(".") for a root mount is synthetic and does not touch the
-	// driver; list the root as the real accessibility preflight.
-	if _, err := backend.List(ctx, "."); err != nil {
-		return fmt.Errorf("remote path %s:%s is not accessible: %w", mount.StorageRemoteName(&resolved.Storage), resolved.SubPath, err)
-	}
+	// Resolve and validate option/capability combinations before any remote
+	// metadata request; capability discovery is local to the loaded driver.
 	caps := backend.Capabilities()
 	effective, err := opts.Resolve(caps)
 	if err != nil {
@@ -293,6 +295,14 @@ func runMount(cmd *cobra.Command, args []string) error {
 	}
 	if err := mount.ValidateMountSettings(settings); err != nil {
 		return err
+	}
+	if _, err := backend.Stat(ctx, "."); err != nil {
+		return fmt.Errorf("remote path %s:%s is not accessible: %w", mount.StorageRemoteName(&resolved.Storage), resolved.SubPath, err)
+	}
+	// Backend.Stat(".") for a root mount is synthetic and does not touch the
+	// driver; list the root as the real accessibility preflight.
+	if _, err := backend.List(ctx, "."); err != nil {
+		return fmt.Errorf("remote path %s:%s is not accessible: %w", mount.StorageRemoteName(&resolved.Storage), resolved.SubPath, err)
 	}
 	out := cmd.OutOrStdout()
 	printEffective := func() {

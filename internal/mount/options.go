@@ -417,7 +417,7 @@ func (o Options) Resolve(caps Capabilities) (EffectiveOptions, error) {
 		eff.CacheMode = mode
 	}
 	if o.isExplicit("vfs-cache-dir") {
-		eff.CacheDir = o.CacheDir
+		eff.CacheDir = strings.TrimSpace(o.CacheDir)
 	}
 	if o.isExplicit("vfs-cache-max-size") {
 		eff.CacheMaxSize = o.CacheMaxSize
@@ -453,7 +453,7 @@ func (o Options) Resolve(caps Capabilities) (EffectiveOptions, error) {
 			"vfs-cache-mode=off cannot be used with backend %q: it does not support range reads (StreamingOnly=%t, RangeReads=%t); use auto, minimal, writes or full",
 			caps.Driver, caps.StreamingOnly, caps.RangeReads)
 	}
-	if eff.CacheMode != CacheModeOff && eff.CacheDir == "" {
+	if eff.CacheMode != CacheModeOff && strings.TrimSpace(eff.CacheDir) == "" {
 		return EffectiveOptions{}, optErrorf("vfs-cache-dir must not be empty when vfs-cache-mode=%s", eff.CacheMode)
 	}
 	if eff.ReadChunkSizeLimit > 0 && eff.ReadChunkSizeLimit < eff.ReadChunkSize {
