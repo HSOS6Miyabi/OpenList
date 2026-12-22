@@ -1638,6 +1638,10 @@ func (v *VFS) openFileRel(rel string, flag int, perm os.FileMode) (File, error) 
 	if v.closed.Load() {
 		return nil, os.ErrClosed
 	}
+	accessMode := flag & (os.O_WRONLY | os.O_RDWR)
+	if accessMode == (os.O_WRONLY | os.O_RDWR) {
+		return nil, os.ErrInvalid
+	}
 	openNamespace := v.writeOpenNamespaceEpoch()
 	lookupEpoch := v.metaEpochValue()
 	preSeq := v.renameSeq.Load()
@@ -1668,10 +1672,6 @@ func (v *VFS) openFileRel(rel string, flag int, perm os.FileMode) (File, error) 
 		return nil, os.ErrNotExist
 	}
 	creating := !exists && flag&os.O_CREATE != 0
-	accessMode := flag & (os.O_WRONLY | os.O_RDWR)
-	if accessMode == (os.O_WRONLY | os.O_RDWR) {
-		return nil, os.ErrInvalid
-	}
 	allowRead := accessMode != os.O_WRONLY
 	allowWrite := accessMode == os.O_WRONLY || accessMode == os.O_RDWR
 	needsSession := allowWrite || creating || flag&os.O_TRUNC != 0

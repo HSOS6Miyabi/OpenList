@@ -443,6 +443,31 @@ func TestVFSReadOnlyMkdirExistingReturnsExist(t *testing.T) {
 	}
 }
 
+func TestVFSReadOnlyOptionBlocksMutationsWithWritableBackend(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["a"] = []byte("x")
+	mb.dirs["d"] = true
+	eff := testEffective(CacheModeOff, t.TempDir())
+	eff.ReadOnly = true
+	v, err := NewVFS(mb, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	if err := v.Mkdir("/missing", 0o777); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("Mkdir on read-only option = %v, want os.ErrPermission", err)
+	}
+	if err := v.Mkdir("/d", 0o777); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("Mkdir existing on read-only option = %v, want os.ErrExist", err)
+	}
+	if err := v.Remove("/a"); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("Remove on read-only option = %v, want os.ErrPermission", err)
+	}
+	if err := v.Rename("/a", "/b"); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("Rename on read-only option = %v, want os.ErrPermission", err)
+	}
+}
+
 func TestVFSReaddirAndStat(t *testing.T) {
 	v, b := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
 	b.files["d/a.txt"] = []byte("a")
@@ -2301,6 +2326,9 @@ func TestVFSOpenInvalidAccessModeBits(t *testing.T) {
 	b.files["x"] = []byte("abc")
 	if _, err := v.OpenFile("/x", os.O_WRONLY|os.O_RDWR, 0); !errors.Is(err, os.ErrInvalid) {
 		t.Fatalf("OpenFile with WRONLY|RDWR = %v, want os.ErrInvalid", err)
+	}
+	if _, err := v.OpenFile("/missing-invalid", os.O_WRONLY|os.O_RDWR, 0); !errors.Is(err, os.ErrInvalid) {
+		t.Fatalf("OpenFile missing with WRONLY|RDWR = %v, want os.ErrInvalid", err)
 	}
 }
 
