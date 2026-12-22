@@ -4194,6 +4194,31 @@ func TestVFSUnknownSizeStatShrinkClearsDirectBuffer(t *testing.T) {
 	}
 }
 
+func TestVFSMinimalReadOnlyRangeBackendSkipsCacheDir(t *testing.T) {
+	dir := t.TempDir()
+	cacheFile := stdpath.Join(dir, "cache-file")
+	if err := os.WriteFile(cacheFile, []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mb := newMemBackend(Capabilities{RangeReads: true})
+	mb.files["readonly.bin"] = []byte("abc")
+	eff := testEffective(CacheModeMinimal, cacheFile)
+	eff.ReadOnly = true
+	eff.AttrTimeout = 0
+	eff.DirCacheTime = 0
+	v, err := NewVFS(mb, eff)
+	if err != nil {
+		t.Fatalf("read-only minimal range backend rejected unused cache dir: %v", err)
+	}
+	defer v.Close()
+	if v.rangeCache != nil {
+		t.Fatal("minimal range-capable read-only VFS unexpectedly created a range cache")
+	}
+	if got := readVFSFile(t, v, "/readonly.bin"); got != "abc" {
+		t.Fatalf("read through minimal read-only VFS = %q, want abc", got)
+	}
+}
+
 func TestVFSUnknownSizeCachedFullBlocksInvalidatedOnTTLShrink(t *testing.T) {
 	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
 	mb.files["shrink-cache.bin"] = []byte("0123456789ab")
