@@ -70,6 +70,7 @@ func TestParseMountDuration(t *testing.T) {
 		"9223372036854775807ns0.5ns": time.Duration(math.MaxInt64),
 		"-9223372036854775808ns":     time.Duration(math.MinInt64),
 		"-1ns":                       -time.Nanosecond,
+		"-1.5s":                      -1500 * time.Millisecond,
 	}
 	for input, want := range good {
 		got, err := parseMountDuration(input)
@@ -77,7 +78,7 @@ func TestParseMountDuration(t *testing.T) {
 			t.Errorf("parseMountDuration(%q) = %s, %v; want %s", input, got, err, want)
 		}
 	}
-	for _, input := range []string{"", "1", "day", "1x", "1d2", "m", "106751d23h47m16.854775808s", "0.4ns", "0.9ns", "9223372036854775808ns"} {
+	for _, input := range []string{"", "1", "day", "1x", "1d2", "m", "106751d23h47m16.854775808s", "0.4ns", "0.9ns", "-0.5ns", "9223372036854775808ns"} {
 		if got, err := parseMountDuration(input); err == nil {
 			t.Errorf("parseMountDuration(%q) = %s, want error", input, got)
 		}
@@ -169,21 +170,34 @@ func TestValidateMountCacheDirMissingVolumeRoot(t *testing.T) {
 
 func TestMountCacheDirNeeded(t *testing.T) {
 	cases := []struct {
-		mode     mount.CacheMode
-		readOnly bool
-		dryRun   bool
-		want     bool
+		mode          mount.CacheMode
+		readOnly      bool
+		dryRun        bool
+		streamingOnly bool
+		rangeReads    bool
+		want          bool
 	}{
-		{mount.CacheModeOff, true, false, false},
-		{mount.CacheModeOff, false, true, false},
-		{mount.CacheModeOff, true, true, false},
-		{mount.CacheModeOff, false, false, true},
-		{mount.CacheModeFull, true, true, true},
-		{mount.CacheModeAuto, true, false, true},
+		{mount.CacheModeOff, true, false, false, true, false},
+		{mount.CacheModeOff, false, true, false, true, false},
+		{mount.CacheModeOff, true, true, false, true, false},
+		{mount.CacheModeOff, false, false, false, true, true},
+		{mount.CacheModeFull, true, true, false, true, true},
+		{mount.CacheModeFull, true, false, false, true, true},
+		{mount.CacheModeMinimal, true, false, false, true, false},
+		{mount.CacheModeMinimal, false, false, false, true, true},
+		{mount.CacheModeMinimal, true, true, false, true, false},
+		{mount.CacheModeMinimal, true, false, false, false, true},
+		{mount.CacheModeMinimal, true, false, true, true, true},
+		{mount.CacheModeWrites, true, false, false, true, false},
+		{mount.CacheModeWrites, false, true, false, true, false},
+		{mount.CacheModeWrites, true, true, true, true, true},
+		{mount.CacheModeWrites, false, false, false, true, true},
+		{mount.CacheModeAuto, true, false, false, true, false},
+		{mount.CacheModeAuto, false, false, false, true, true},
 	}
 	for _, tc := range cases {
-		if got := mountCacheDirNeeded(tc.mode, tc.readOnly, tc.dryRun); got != tc.want {
-			t.Errorf("mountCacheDirNeeded(%q, readOnly=%v, dryRun=%v) = %v, want %v", tc.mode, tc.readOnly, tc.dryRun, got, tc.want)
+		if got := mountCacheDirNeeded(tc.mode, tc.readOnly, tc.dryRun, tc.streamingOnly, tc.rangeReads); got != tc.want {
+			t.Errorf("mountCacheDirNeeded(%q, readOnly=%v, dryRun=%v, streamingOnly=%v, rangeReads=%v) = %v, want %v", tc.mode, tc.readOnly, tc.dryRun, tc.streamingOnly, tc.rangeReads, got, tc.want)
 		}
 	}
 	early := []struct {
@@ -196,6 +210,8 @@ func TestMountCacheDirNeeded(t *testing.T) {
 		{mount.CacheModeAuto, true, false, false},
 		{mount.CacheModeOff, true, false, false},
 		{mount.CacheModeOff, false, false, false},
+		{mount.CacheModeMinimal, false, false, false},
+		{mount.CacheModeWrites, true, false, false},
 		{mount.CacheModeFull, true, true, true},
 	}
 	for _, tc := range early {

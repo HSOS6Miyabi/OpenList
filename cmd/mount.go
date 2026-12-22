@@ -289,7 +289,7 @@ func runMount(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	if mountCacheDirNeeded(effective.CacheMode, effective.ReadOnly, c.dryRun) {
+	if mountCacheDirNeeded(effective.CacheMode, effective.ReadOnly, c.dryRun, caps.StreamingOnly, caps.RangeReads) {
 		if err := validateMountCacheDir(effective.CacheDir); err != nil {
 			return err
 		}
@@ -379,20 +379,24 @@ func runMount(cmd *cobra.Command, args []string) error {
 // validateMountCacheDir rejects an existing non-directory cache path (and
 // non-directory existing ancestors) before a dry-run reports success. It does
 // not create directories; real startup creates missing ones as needed.
-func mountCacheDirNeeded(mode mount.CacheMode, readOnly, dryRun bool) bool {
-	if mode != mount.CacheModeOff {
+func mountCacheDirNeeded(mode mount.CacheMode, readOnly, dryRun, streamingOnly, rangeReads bool) bool {
+	switch mode {
+	case mount.CacheModeFull:
 		return true
+	case mount.CacheModeMinimal, mount.CacheModeWrites:
+		// These modes use a read cache only for streaming/non-range
+		// backends; otherwise the directory is only used for write staging.
+		return streamingOnly || !rangeReads || (!readOnly && !dryRun)
+	default:
+		// Off only needs the cache directory for write staging.
+		return !readOnly && !dryRun
 	}
-	// Off mode only needs the cache directory for write staging; read-only
-	// or dry-run off mounts must not reject an otherwise unused path.
-	return !readOnly && !dryRun
 }
 
 func mountCacheDirNeededEarly(mode mount.CacheMode, readOnly, dryRun bool) bool {
-	// Auto may resolve to off and off may become read-only due to backend
-	// capabilities, so defer both until the effective profile is known.
-	return mode != mount.CacheModeAuto && mode != mount.CacheModeOff &&
-		mountCacheDirNeeded(mode, readOnly, dryRun)
+	// Only full mode unconditionally uses a read cache. Auto/off/minimal/
+	// writes depend on resolved capabilities/read-only state, so defer them.
+	return mode == mount.CacheModeFull
 }
 
 func validateMountCacheDir(path string) error {
