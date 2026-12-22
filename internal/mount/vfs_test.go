@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"os"
 	stdpath "path"
@@ -3435,6 +3436,24 @@ func TestVFSInvalidateSubtreeDropsUnknownRangeIdentity(t *testing.T) {
 	}
 }
 
+func TestUnknownScanBufferSizeBounded(t *testing.T) {
+	const maxSize = int64(32 << 20)
+	cases := []struct {
+		chunk, ahead, want int64
+	}{
+		{0, 0, 1 << 20},
+		{4 << 20, 0, 4 << 20},
+		{8 << 20, 32 << 20, maxSize},
+		{math.MaxInt64 - 1, math.MaxInt64 - 1, maxSize},
+		{math.MaxInt64 - 1, 0, maxSize},
+	}
+	for _, tc := range cases {
+		if got := unknownScanBufferSize(tc.chunk, tc.ahead); got != tc.want {
+			t.Errorf("unknownScanBufferSize(%d,%d) = %d, want %d", tc.chunk, tc.ahead, got, tc.want)
+		}
+	}
+}
+
 func (b *delayedStatBackend) Stat(ctx context.Context, rel string) (Entry, error) {
 	if rel == b.blockRel {
 		b.mu.Lock()
@@ -3798,6 +3817,35 @@ func TestVFSLookupSourcedReportsCacheOrigin(t *testing.T) {
 	v.clearMeta()
 	if _, _, hit, err := v.lookupSourced(v.ctx, "origin.txt"); err != nil || hit {
 		t.Fatalf("post-invalidation lookupSourced = hit=%v err=%v; want fresh miss", hit, err)
+	}
+}
+
+func TestVFSLookupSourcedCachedDirectoryWithActiveWriteSession(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["a"] = []byte("OLD")
+	mb.files["other.txt"] = []byte("other")
+	eff := testEffective(CacheModeOff, t.TempDir())
+	eff.AttrTimeout = 0
+	eff.DirCacheTime = time.Minute
+	v, err := NewVFS(mb, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	if _, err := v.listDir(v.ctx, "."); err != nil {
+		t.Fatal(err)
+	}
+	writer, err := v.OpenFile("/other.txt", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	actual, _, hit, err := v.lookupSourced(v.ctx, "a")
+	if err != nil || actual != "a" {
+		t.Fatalf("lookupSourced with active writer = %q, %v", actual, err)
+	}
+	if !hit {
+		t.Fatal("cached directory candidate reported as fresh while write session is active")
 	}
 }
 

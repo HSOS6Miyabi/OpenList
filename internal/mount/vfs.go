@@ -90,7 +90,7 @@ type VFS struct {
 	fileEpoch      map[string]uint64
 
 	statGroup singleflight.Group[lookupResult]
-	dirGroup  singleflight.Group[[]Entry]
+	dirGroup  singleflight.Group[dirListResult]
 
 	rangeCache *rangeCache
 
@@ -462,42 +462,52 @@ func lookupFlightKey(epoch uint64, rel string) string {
 }
 
 func (v *VFS) listDir(ctx context.Context, rel string) ([]Entry, error) {
+	entries, _, err := v.listDirSourced(ctx, rel)
+	return entries, err
+}
+
+// listDirSourced also reports whether the directory entries came from the
+// metadata cache (rather than a fresh backend listing).
+func (v *VFS) listDirSourced(ctx context.Context, rel string) ([]Entry, bool, error) {
 	if v.closed.Load() {
-		return nil, os.ErrClosed
+		return nil, false, os.ErrClosed
 	}
 	var last []Entry
+	lastCached := false
 	for attempt := 0; attempt < 3; attempt++ {
 		epoch := v.metaEpochValue()
 		if entries, ok := v.cachedDir(rel); ok {
 			out := v.overlayActiveWrites(rel, entries)
 			if v.metaEpochValue() == epoch {
-				return out, nil
+				return out, true, nil
 			}
 			last = out
+			lastCached = true
 			continue
 		}
-		entries, err, _ := v.dirGroup.Do(lookupFlightKey(epoch, rel), func() ([]Entry, error) {
+		res, err, _ := v.dirGroup.Do(lookupFlightKey(epoch, rel), func() (dirListResult, error) {
 			if entries, ok := v.cachedDir(rel); ok {
-				return entries, nil
+				return dirListResult{entries: entries, cached: true}, nil
 			}
 			listEpoch := v.metaEpochValue()
 			entries, err := v.backend.List(ctx, rel)
 			if err != nil {
-				return nil, mapBackendError(err)
+				return dirListResult{}, mapBackendError(err)
 			}
 			v.storeDir(rel, entries, listEpoch)
-			return entries, nil
+			return dirListResult{entries: entries, cached: false}, nil
 		})
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		out := v.overlayActiveWrites(rel, entries)
+		out := v.overlayActiveWrites(rel, res.entries)
 		if v.metaEpochValue() == epoch {
-			return out, nil
+			return out, res.cached, nil
 		}
 		last = out
+		lastCached = res.cached
 	}
-	return last, nil
+	return last, lastCached, nil
 }
 
 // sessionEntry returns the live metadata of a staged writable file. Pending
@@ -575,6 +585,11 @@ type lookupResult struct {
 	actual string
 	entry  Entry
 	cached bool
+}
+
+type dirListResult struct {
+	entries []Entry
+	cached  bool
 }
 
 // lookup resolves rel case-insensitively and returns the remote spelling.
@@ -667,7 +682,7 @@ func (v *VFS) lookupSourced(ctx context.Context, rel string) (string, Entry, boo
 					return lookupResult{actual: actual, entry: candidate, cached: true}, nil
 				}
 			}
-			entries, derr := v.listDir(ctx, parentActual)
+			entries, listCached, derr := v.listDirSourced(ctx, parentActual)
 			if derr == nil {
 				var folded *Entry
 				for _, candidate := range entries {
@@ -683,7 +698,7 @@ func (v *VFS) lookupSourced(ctx context.Context, rel string) (string, Entry, boo
 					}
 					actual := relFromParts(parentActual, candidate.Name)
 					v.rememberEntryAt(actual, candidate, epoch)
-					return lookupResult{actual: actual, entry: candidate}, nil
+					return lookupResult{actual: actual, entry: candidate, cached: listCached}, nil
 				}
 				if folded != nil {
 					if folded.IsDir {
@@ -691,7 +706,7 @@ func (v *VFS) lookupSourced(ctx context.Context, rel string) (string, Entry, boo
 					}
 					actual := relFromParts(parentActual, folded.Name)
 					v.rememberEntryAt(actual, *folded, epoch)
-					return lookupResult{actual: actual, entry: *folded}, nil
+					return lookupResult{actual: actual, entry: *folded, cached: listCached}, nil
 				}
 			} else {
 				listErr = derr
@@ -1155,17 +1170,7 @@ func isRangeNotSatisfiable(err error) bool {
 // scanUnknownSize reads an unknown-size object to backend EOF, optionally
 // invoking write for each chunk, and returns the number of bytes observed.
 func (v *VFS) scanUnknownSize(rel string, write func(off int64, p []byte) error) (int64, error) {
-	scanSize := int64(1 << 20)
-	if v.opts.ReadChunkSize > scanSize {
-		scanSize = v.opts.ReadChunkSize
-	}
-	if v.opts.ReadAhead > 0 {
-		scanSize += v.opts.ReadAhead
-	}
-	if max := int64(32 << 20); scanSize > max {
-		scanSize = max
-	}
-	buf := make([]byte, scanSize)
+	buf := make([]byte, unknownScanBufferSize(v.opts.ReadChunkSize, v.opts.ReadAhead))
 	var off int64
 	for {
 		rc, err := v.backend.OpenRange(v.ctx, rel, off, int64(len(buf)))
@@ -1202,6 +1207,27 @@ func (v *VFS) scanUnknownSize(rel string, write func(off int64, p []byte) error)
 		}
 	}
 	return off, nil
+}
+
+func unknownScanBufferSize(chunk, ahead int64) int64 {
+	const (
+		initial = int64(1 << 20)
+		maxSize = int64(32 << 20)
+	)
+	size := initial
+	if chunk > size {
+		if chunk >= maxSize {
+			return maxSize
+		}
+		size = chunk
+	}
+	if ahead > 0 {
+		if ahead >= maxSize-size {
+			return maxSize
+		}
+		size += ahead
+	}
+	return size
 }
 
 type directReadBuf struct {
@@ -1429,6 +1455,23 @@ func (v *VFS) noteUnknownRangeIdentity(rel string, e Entry) {
 	v.cacheKeyMu.Unlock()
 }
 
+// seedUnknownRangeIdentity records an identity only when none was observed
+// yet, so stale cached opens cannot overwrite a newer fresh observation.
+func (v *VFS) seedUnknownRangeIdentity(rel string, e Entry) {
+	if v.rangeCache == nil {
+		return
+	}
+	ident := unknownRangeIdentity{id: e.ID, name: e.Name, modTime: e.ModTime.UnixNano(), isDir: e.IsDir}
+	v.cacheKeyMu.Lock()
+	if v.unknownRangeIdent == nil {
+		v.unknownRangeIdent = make(map[string]unknownRangeIdentity)
+	}
+	if _, seen := v.unknownRangeIdent[rel]; !seen {
+		v.unknownRangeIdent[rel] = ident
+	}
+	v.cacheKeyMu.Unlock()
+}
+
 func (v *VFS) readAt(ctx context.Context, rel string, e Entry, off int64, p []byte, direct *directReadBuf) (int, error) {
 	if off < 0 {
 		return 0, errors.New("mount: negative read offset")
@@ -1613,17 +1656,21 @@ func (v *VFS) openFileRel(rel string, flag int, perm os.FileMode) (File, error) 
 		}
 		_ = v.releaseWrite(s, false)
 	}
-	if e.Size < 0 {
-		// Unknown-size cache blocks are keyed by MaxInt64; invalidate only
-		// when a fresh handle observes a different object identity.
-		v.noteUnknownRangeIdentity(actual, e)
-	}
 	finalEpoch := v.metaEpochValue()
 	deadline := v.attrExpiry(actual)
 	if finalEpoch != lookupEpoch {
 		// A mutation overlapped the open lookup; require the first read to
 		// refresh instead of trusting a possibly old entry for a full TTL.
 		deadline = time.Time{}
+	}
+	if e.Size < 0 {
+		if !cacheHit && finalEpoch == lookupEpoch {
+			// Only a fresh observation at the current epoch may publish the
+			// unknown-size identity; a stale cached open must not roll it back.
+			v.noteUnknownRangeIdentity(actual, e)
+		} else {
+			v.seedUnknownRangeIdentity(actual, e)
+		}
 	}
 	return v.trackFileHandle(&vfsFile{v: v, rel: actual, entry: e, info: info, allowRead: allowRead, allowWrite: false,
 		metaEpoch: finalEpoch, metaRefreshDeadline: deadline}, lookupEpoch, preSeq, observedSeq, observedInFlight, observedCached, preSeqActive), nil
@@ -2112,11 +2159,14 @@ func (f *vfsFile) refreshReadMetadataLocked() {
 		// stale blocks must be invalidated explicitly too.
 		f.v.invalidateRangeCachePath(actual)
 	}
-	if e.Size < 0 && !cacheHit {
-		// Unknown-size cache blocks are keyed by MaxInt64; record the freshest
-		// observed identity and invalidate only when it changed. Reads from a
-		// stale handle must not overwrite this newer observation.
-		f.v.noteUnknownRangeIdentity(actual, e)
+	if e.Size < 0 {
+		if !cacheHit {
+			// Unknown-size cache blocks are keyed by MaxInt64; record the
+			// freshest observed identity and invalidate only when it changed.
+			f.v.noteUnknownRangeIdentity(actual, e)
+		} else {
+			f.v.seedUnknownRangeIdentity(actual, e)
+		}
 	}
 }
 
@@ -2712,7 +2762,6 @@ func (v *VFS) invalidateSubtree(rel string) {
 			delete(v.unknownRangeIdent, key)
 		}
 	}
-	v.cacheKeyMu.Unlock()
 	if v.rangeCache != nil {
 		v.rangeCache.Invalidate(rel)
 		for _, key := range cacheKeys {
@@ -2721,6 +2770,7 @@ func (v *VFS) invalidateSubtree(rel string) {
 			}
 		}
 	}
+	v.cacheKeyMu.Unlock()
 }
 
 func init() {
