@@ -112,34 +112,47 @@ func fallbackLeaseOwnerDead(path string) (string, bool) {
 		}
 		return record, true
 	}
+	const fallbackLeaseStaleAge = 5 * time.Minute
 	if pid <= 0 {
 		// Browser wasm_exec supplies process.pid = -1. Tokenized records are
 		// still valid: our own token can be stale, foreign tokens are left to
-		// the platform liveness probe.
+		// the platform liveness probe plus a heartbeat age limit.
 		if fields[1] == fallbackLeaseInstanceToken {
 			return record, true
 		}
-		return record, !fallbackLeaseOwnerAlive(pid)
+		if !fallbackLeaseOwnerAlive(pid) {
+			return record, true
+		}
+		if age, ok := fallbackLeaseFileAge(path); ok && age > fallbackLeaseStaleAge {
+			return record, true
+		}
+		return record, false
 	}
 	if pid == os.Getpid() {
-		if len(fields) >= 2 && fields[1] == fallbackLeaseInstanceToken {
+		if fields[1] == fallbackLeaseInstanceToken {
 			// Registry was already checked: this instance's stale file.
 			return record, true
 		}
-		if len(fields) < 2 {
-			// Lease written by the pre-token fallback; same process + not held.
+		// Same PID but another instance token (for example wasm workers
+		// sharing a PID): consult the heartbeat age when liveness is not
+		// definitive on this platform.
+		if !fallbackLeaseOwnerAlive(pid) {
 			return record, true
 		}
-		// Same PID but a different instance token (for example wasm workers
-		// sharing a PID): fall through to the platform liveness probe.
-	}
-	if pid == os.Getpid() && len(fields) >= 2 {
-		return record, !fallbackLeaseOwnerAlive(pid)
-	}
-	if pid == os.Getpid() {
+		if age, ok := fallbackLeaseFileAge(path); ok && age > fallbackLeaseStaleAge {
+			return record, true
+		}
 		return record, false
 	}
 	return record, !fallbackLeaseOwnerAlive(pid)
+}
+
+func fallbackLeaseFileAge(path string) (time.Duration, bool) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0, false
+	}
+	return time.Since(info.ModTime()), true
 }
 
 func firstFallbackField(fields []string) string {
@@ -189,3 +202,21 @@ func (l *cacheSessionLease) release() error {
 }
 
 func (l *cacheSessionLease) releaseRemovesFile() bool { return true }
+
+func (l *cacheSessionLease) heartbeat() {
+	fallbackLeaseAcquireMu.Lock()
+	defer fallbackLeaseAcquireMu.Unlock()
+	if l == nil || l.f == nil {
+		return
+	}
+	data, err := os.ReadFile(l.path)
+	if err != nil {
+		return
+	}
+	fields := strings.Fields(string(data))
+	if len(fields) < 2 || fields[1] != fallbackLeaseInstanceToken {
+		return
+	}
+	now := time.Now()
+	_ = os.Chtimes(l.path, now, now)
+}

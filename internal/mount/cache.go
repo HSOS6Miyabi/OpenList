@@ -99,6 +99,8 @@ type rangeCache struct {
 	lease            *cacheSessionLease
 	leasePath        string
 	leaseCleanupPath string
+	heartbeatStop    chan struct{}
+	heartbeatWG      sync.WaitGroup
 
 	fileSeq atomic.Uint64
 
@@ -305,7 +307,28 @@ func newRangeCache(dir string, blockSize, maxSize int64, maxAge time.Duration) (
 	for i := 0; i < rangeCachePrefetchWorkers; i++ {
 		go c.prefetchWorker()
 	}
+	c.heartbeatStop = make(chan struct{})
+	c.heartbeatWG.Add(1)
+	go c.leaseHeartbeatLoop()
 	return c, nil
+}
+
+const cacheLeaseHeartbeatInterval = 30 * time.Second
+
+func (c *rangeCache) leaseHeartbeatLoop() {
+	defer c.heartbeatWG.Done()
+	ticker := time.NewTicker(cacheLeaseHeartbeatInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if c.lease != nil {
+				c.lease.heartbeat()
+			}
+		case <-c.heartbeatStop:
+			return
+		}
+	}
 }
 
 // reapStaleRangeCacheSessions removes sibling rangecache-* / .rangecache-new-*
@@ -622,6 +645,8 @@ func (c *rangeCache) Close() error {
 		// removing files they may still be reading.
 		c.wg.Wait()
 		c.readWG.Wait()
+		close(c.heartbeatStop)
+		c.heartbeatWG.Wait()
 		c.mu.Lock()
 		for _, ks := range c.keys {
 			for _, e := range ks.blocks {
