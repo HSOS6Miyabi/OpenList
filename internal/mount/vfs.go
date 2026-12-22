@@ -1407,6 +1407,11 @@ type vfsFile struct {
 	metaRefreshDeadline  time.Time
 	renameGen            uint64
 	renameObservedCached bool
+	sizeDiscovered       bool
+	discoveredSize       int64
+	discoveredID         string
+	discoveredName       string
+	discoveredModTime    time.Time
 }
 
 func (f *vfsFile) failClosed() error {
@@ -1618,6 +1623,9 @@ func (f *vfsFile) rebindPathLocked(newRel string) {
 	f.entry.IsDir = f.dir
 	if f.dir {
 		f.entry.Size = 0
+	}
+	if f.sizeDiscovered {
+		f.discoveredName = f.entry.Name
 	}
 	f.info = f.v.infoFor(newRel, f.entry)
 	f.metaEpoch = 0
@@ -1950,10 +1958,15 @@ func (f *vfsFile) refreshReadMetadataLocked() {
 	if err != nil || e.IsDir {
 		return
 	}
-	if e.Size < 0 && f.entry.Size >= 0 {
-		// Keep a size discovered by statLocked when the backend metadata
-		// still reports unknown (-1), so SeekEnd/EOF do not regress.
-		e.Size = f.entry.Size
+	if e.Size < 0 && f.sizeDiscovered && f.entry.Size >= 0 {
+		// Keep a size discovered by statLocked only while the observed
+		// identity is unchanged; a new object (growth/replacement) must be
+		// rescanned instead of pinning the old length forever.
+		if e.ID == f.discoveredID && e.Name == f.discoveredName && e.ModTime.Equal(f.discoveredModTime) {
+			e.Size = f.entry.Size
+		} else {
+			f.sizeDiscovered = false
+		}
 	}
 	// If another handle is staging writes for this path, read through its
 	// session so the reader sees in-progress data instead of pairing a live
@@ -2243,6 +2256,11 @@ func (f *vfsFile) statLocked() (os.FileInfo, error) {
 		if err != nil {
 			return nil, err
 		}
+		f.sizeDiscovered = true
+		f.discoveredSize = size
+		f.discoveredID = f.entry.ID
+		f.discoveredName = f.entry.Name
+		f.discoveredModTime = f.entry.ModTime
 		f.entry.Size = size
 		f.info = f.v.infoFor(f.rel, f.entry)
 		if f.v.opts.AttrTimeout > 0 {

@@ -20,6 +20,9 @@ func TestValidateMountSettingsNonWindowsParity(t *testing.T) {
 	if err := ValidateMountSettings(MountSettings{MountPoint: "X:", NetworkMode: true}); err != nil {
 		t.Fatalf("drive letter in network mode rejected: %v", err)
 	}
+	if err := ValidateMountSettings(MountSettings{MountPoint: `\\?\X:`, NetworkMode: true}); err != nil {
+		t.Fatalf("extended drive spelling rejected: %v", err)
+	}
 	existing := filepath.Join(dir, "existing")
 	if err := os.Mkdir(existing, 0o700); err != nil {
 		t.Fatal(err)
@@ -32,5 +35,8 @@ func TestValidateMountSettingsNonWindowsParity(t *testing.T) {
 	}
 	if err := ValidateMountSettings(MountSettings{MountPoint: `\\server\share`, NetworkMode: true}); err == nil {
 		t.Fatal("UNC mount point was accepted")
+	}
+	if err := ValidateMountSettings(MountSettings{MountPoint: `\\?\UNC\server\share`, NetworkMode: true}); err == nil {
+		t.Fatal("extended UNC mount point was accepted")
 	}
 }

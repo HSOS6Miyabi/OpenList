@@ -2801,6 +2801,9 @@ type unknownSizeBackend struct {
 func (b *unknownSizeBackend) Stat(ctx context.Context, rel string) (Entry, error) {
 	e, err := b.memBackend.Stat(ctx, rel)
 	if err == nil && !e.IsDir {
+		actual := e.Size
+		e.ID = fmt.Sprintf("%s:%d", e.ID, actual)
+		e.ModTime = time.Unix(1700000000+actual, 0)
 		e.Size = -1
 	}
 	return e, err
@@ -2810,6 +2813,9 @@ func (b *unknownSizeBackend) List(ctx context.Context, rel string) ([]Entry, err
 	entries, err := b.memBackend.List(ctx, rel)
 	for i := range entries {
 		if !entries[i].IsDir {
+			actual := entries[i].Size
+			entries[i].ID = fmt.Sprintf("%s:%d", entries[i].ID, actual)
+			entries[i].ModTime = time.Unix(1700000000+actual, 0)
 			entries[i].Size = -1
 		}
 	}
@@ -2933,6 +2939,40 @@ func TestVFSUnknownSizeReadsAndSeekAfter416EOF(t *testing.T) {
 				t.Fatalf("unknown-size ReadAt at EOF = %d, %v; want 0, EOF", n, err)
 			}
 		})
+	}
+}
+
+func TestVFSUnknownSizeStatDetectsGrowth(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["grow.bin"] = []byte("01234567")
+	eff := testEffective(CacheModeOff, t.TempDir())
+	eff.AttrTimeout = 0
+	eff.DirCacheTime = 0
+	v, err := NewVFS(&unknownSizeBackend{memBackend: mb}, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	reader, err := v.OpenFile("/grow.bin", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	if st, err := reader.Stat(); err != nil || st.Size() != 8 {
+		t.Fatalf("initial unknown-size stat = %v, %v; want 8", st, err)
+	}
+	mb.mu.Lock()
+	mb.files["grow.bin"] = []byte("0123456789ab")
+	mb.mu.Unlock()
+	if st, err := reader.Stat(); err != nil || st.Size() != 12 {
+		t.Fatalf("stat after unknown-size growth = %v, %v; want 12", st, err)
+	}
+	if off, err := reader.Seek(0, io.SeekEnd); err != nil || off != 12 {
+		t.Fatalf("SeekEnd after growth = %d, %v; want 12", off, err)
+	}
+	tail := make([]byte, 4)
+	if _, err := reader.ReadAt(tail, 8); err != nil || string(tail) != "89ab" {
+		t.Fatalf("tail after growth = %q, err=%v; want 89ab", tail, err)
 	}
 }
 
