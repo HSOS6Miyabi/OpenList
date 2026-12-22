@@ -120,7 +120,9 @@ func nwafuCheckNeedCaptcha(ctx context.Context, sess *nwafuSession, authBase, us
 	for _, key := range []string{"isNeed", "isNeeded"} {
 		if value, ok := raw[key]; ok {
 			var needed bool
-			_ = json.Unmarshal(value, &needed)
+			if err := json.Unmarshal(value, &needed); err != nil {
+				return false, fmt.Errorf("decode NWAFU checkNeedCaptcha %s: %w", key, err)
+			}
 			return needed, nil
 		}
 	}
@@ -146,6 +148,10 @@ func nwafuShouldRetryPasswordWithCaptcha(attempt, maxAttempts int, refreshedForm
 		strings.Contains(casError, "滑块") || strings.Contains(lower, "captcha")
 	wrongCredentials := strings.Contains(casError, "用户名或者密码有误") ||
 		strings.Contains(casError, "用户名或密码有误") ||
+		strings.Contains(casError, "用户名或密码不正确") ||
+		strings.Contains(casError, "用户名或密码错误") ||
+		strings.Contains(casError, "用户名不存在") ||
+		strings.Contains(casError, "密码不正确") ||
 		strings.Contains(casError, "密码有误") ||
 		strings.Contains(casError, "密码错误")
 	return captchaProblem || (precheckFailed && !wrongCredentials)
