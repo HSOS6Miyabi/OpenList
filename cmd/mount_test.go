@@ -298,6 +298,46 @@ func TestValidateMountCacheOverlap(t *testing.T) {
 		if err := validateMountCacheOverlap(mountPoint, eff, caps); err == nil {
 			t.Fatal("trailing-dot ancestor overlap accepted")
 		}
+		eff.CacheDir = mountPoint + " "
+		if err := validateMountCacheOverlap(mountPoint, eff, caps); err == nil {
+			t.Fatal("trailing-space alias overlap accepted")
+		}
+		eff.CacheDir = mountPoint + ` \cache`
+		if err := validateMountCacheOverlap(mountPoint, eff, caps); err == nil {
+			t.Fatal("trailing-space ancestor overlap accepted")
+		}
+		vol := filepath.VolumeName(mountPoint)
+		if len(vol) == 2 && vol[1] == ':' {
+			adminRoot := `\\localhost\` + strings.ToUpper(vol[:1]) + `$\` + strings.TrimPrefix(mountPoint, vol+`\`)
+			if _, statErr := os.Stat(adminRoot); statErr == nil {
+				eff.CacheDir = adminRoot + `\cache`
+				if err := validateMountCacheOverlap(mountPoint, eff, caps); err == nil {
+					t.Fatal("local admin-share UNC alias overlap accepted")
+				}
+			}
+		}
+	}
+}
+
+func TestNormalizeWindowsFinalPath(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows path normalization")
+	}
+	cases := map[string]string{
+		`\\?\C:\dir\file`:                  `C:\dir\file`,
+		`\\.\D:\dir`:                       `D:\dir`,
+		`\\?\UNC\server\share\dir`:         `\\server\share\dir`,
+		`\\?\unc\server\share\dir`:         `\\server\share\dir`,
+		`\\?\Volume{01234567-89ab-cdef}\x`: `\\?\Volume{01234567-89ab-cdef}\x`,
+		`\\?\GLOBALROOT\Device\Harddisk`:   `\\?\GLOBALROOT\Device\Harddisk`,
+	}
+	for in, want := range cases {
+		if got := normalizeWindowsFinalPath(in); got != want {
+			t.Errorf("normalizeWindowsFinalPath(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if got := normalizeWindowsLocalAdminShare(`\\localhost\D$\dir\file`); got != `D:\dir\file` {
+		t.Errorf("normalizeWindowsLocalAdminShare admin share = %q", got)
 	}
 }
 

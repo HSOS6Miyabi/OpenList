@@ -512,6 +512,7 @@ func canonicalLocalPath(path string) (string, error) {
 	for {
 		if runtime.GOOS == "windows" {
 			if resolved, rerr := resolveExistingFinalPath(cur); rerr == nil {
+				resolved = normalizeWindowsLocalAdminShare(resolved)
 				for i := len(tail) - 1; i >= 0; i-- {
 					resolved = filepath.Join(resolved, tail[i])
 				}
@@ -519,6 +520,9 @@ func canonicalLocalPath(path string) (string, error) {
 			}
 		}
 		if resolved, rerr := filepath.EvalSymlinks(cur); rerr == nil {
+			if runtime.GOOS == "windows" {
+				resolved = normalizeWindowsLocalAdminShare(resolved)
+			}
 			for i := len(tail) - 1; i >= 0; i-- {
 				resolved = filepath.Join(resolved, tail[i])
 			}
@@ -526,7 +530,7 @@ func canonicalLocalPath(path string) (string, error) {
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
-			return abs, nil
+			return "", fmt.Errorf("could not resolve an existing ancestor of %q", abs)
 		}
 		part := filepath.Base(cur)
 		if runtime.GOOS == "windows" && part != "." && part != ".." {

@@ -3,6 +3,7 @@
 package cmd
 
 import (
+	"os"
 	"strings"
 
 	xsys "golang.org/x/sys/windows"
@@ -36,11 +37,42 @@ func resolveExistingFinalPath(dir string) (string, error) {
 }
 
 func normalizeWindowsFinalPath(path string) string {
-	if strings.HasPrefix(path, `\\?\UNC\`) {
+	lower := strings.ToLower(path)
+	if strings.HasPrefix(lower, `\\?\unc\`) {
 		return `\\` + path[len(`\\?\UNC\`):]
 	}
-	if strings.HasPrefix(path, `\\?\`) {
-		return path[4:]
+	for _, prefix := range []string{`\\?\`, `\\.\`} {
+		if strings.HasPrefix(path, prefix) {
+			rest := path[len(prefix):]
+			if len(rest) >= 2 && rest[1] == ':' {
+				return rest
+			}
+		}
+	}
+	return path
+}
+
+// normalizeWindowsLocalAdminShare maps local admin-share spellings such as
+// \\localhost\D$\dir back to D:\dir so overlap checks compare the same volume.
+func normalizeWindowsLocalAdminShare(path string) string {
+	lower := strings.ToLower(path)
+	prefixes := []string{`\\localhost\`, `\\127.0.0.1\`}
+	if host, err := os.Hostname(); err == nil && host != "" {
+		prefixes = append(prefixes, `\\`+strings.ToLower(host)+`\`)
+	}
+	for _, prefix := range prefixes {
+		if !strings.HasPrefix(lower, prefix) {
+			continue
+		}
+		rest := path[len(prefix):]
+		if len(rest) >= 2 && rest[1] == '$' && (len(rest) == 2 || rest[2] == '\\') &&
+			((rest[0] >= 'a' && rest[0] <= 'z') || (rest[0] >= 'A' && rest[0] <= 'Z')) {
+			drive := strings.ToUpper(rest[:1])
+			if len(rest) == 2 {
+				return drive + `:\`
+			}
+			return drive + `:\` + rest[3:]
+		}
 	}
 	return path
 }
