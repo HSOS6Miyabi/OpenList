@@ -2249,6 +2249,20 @@ func TestVFSReadAtRequiresReadPermission(t *testing.T) {
 	}
 }
 
+func TestVFSOpenReadOnlyTruncateRemainsReadable(t *testing.T) {
+	v, b := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
+	b.files["truncate-read.bin"] = []byte("abcdef")
+	f, err := v.OpenFile("/truncate-read.bin", os.O_RDONLY|os.O_TRUNC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	buf := make([]byte, 4)
+	if n, rerr := f.Read(buf); n != 0 || !errors.Is(rerr, io.EOF) {
+		t.Fatalf("read after O_RDONLY|O_TRUNC = n=%d err=%v; want 0/EOF", n, rerr)
+	}
+}
+
 func TestVFSFileTruncateAndConstrainedWrite(t *testing.T) {
 	v, b := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
 	b.files["trunc.bin"] = []byte("abcdefgh")

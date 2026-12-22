@@ -1672,7 +1672,7 @@ func (v *VFS) openFileRel(rel string, flag int, perm os.FileMode) (File, error) 
 	if (writeIntent || creating) && v.readOnly() {
 		return nil, os.ErrPermission
 	}
-	allowRead := flag&(os.O_RDONLY|os.O_RDWR) != 0 || !writeIntent
+	allowRead := flag&os.O_WRONLY == 0
 	allowWrite := writeIntent
 	if exists && e.IsDir {
 		entries, derr := v.listDir(v.ctx, actual)
