@@ -2353,6 +2353,45 @@ func TestVFSCloseRetriesFailedFlushAfterBackendRecovers(t *testing.T) {
 	}
 }
 
+func TestVFSCloseRetryReportsMissingStaging(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	fb := &failCreateBackend{memBackend: mb, fail: true}
+	v, err := NewVFS(fb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := v.OpenFile("/missing.txt", os.O_CREATE|os.O_RDWR, 0o666)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("payload")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err == nil {
+		t.Fatal("writer Close should fail initially")
+	}
+	if err := v.Close(); err == nil {
+		t.Fatal("first VFS.Close should fail")
+	}
+	v.closeFlushMu.Lock()
+	var stagingPath string
+	for s := range v.closePendingFlush {
+		stagingPath = s.path
+	}
+	v.closeFlushMu.Unlock()
+	if stagingPath == "" {
+		t.Fatal("no pending flush session")
+	}
+	if err := os.Remove(stagingPath); err != nil {
+		t.Fatal(err)
+	}
+	fb.setFail(false)
+	err = v.Close()
+	if err == nil || !strings.Contains(err.Error(), "reopen staging") {
+		t.Fatalf("Close retry with missing staging = %v; want reopen staging error", err)
+	}
+}
+
 func TestVFSStagingCleanupFailureDeferredToClose(t *testing.T) {
 	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
 	v, err := NewVFS(mb, testEffective(CacheModeOff, t.TempDir()))

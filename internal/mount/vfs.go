@@ -233,7 +233,10 @@ func (v *VFS) Close() error {
 		// active write sessions before canceling the backend context.
 		v.writeMu.Lock()
 		for _, s := range v.writes {
-			if err := s.sync(); err != nil {
+			flushCtx, cancelFlush := context.WithTimeout(context.WithoutCancel(v.ctx), 30*time.Second)
+			err := s.syncContext(flushCtx)
+			cancelFlush()
+			if err != nil {
 				log.Errorf("mount: flushing %s during close failed: %v", s.rel, err)
 				s.mu.Lock()
 				if s.f != nil {
@@ -281,9 +284,6 @@ func (v *VFS) Close() error {
 		if len(v.closePendingFlush) == 0 {
 			v.closeBackendErr = v.backend.Close()
 			v.closeBackendAttempted = true
-			if v.closeBackendErr != nil {
-				baseErrs = append(baseErrs, v.closeBackendErr)
-			}
 		}
 		v.closeFlushMu.Unlock()
 		v.closeBaseErr = errors.Join(baseErrs...)
