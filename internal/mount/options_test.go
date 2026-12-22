@@ -1500,6 +1500,39 @@ func TestResolveCacheDirValidation(t *testing.T) {
 	}
 }
 
+func TestResolveRequestedReadOnlyEmptyCacheDir(t *testing.T) {
+	for _, mode := range []CacheMode{CacheModeMinimal, CacheModeWrites} {
+		opts := DefaultOptions()
+		opts.ReadOnly = true
+		opts.CacheMode = mode
+		opts.CacheDir = ""
+		opts.Explicit = map[string]bool{"vfs-cache-dir": true, "vfs-cache-mode": true}
+		eff, err := opts.Resolve(optionsTestCloudCaps)
+		if err != nil || eff.CacheDir != "" {
+			t.Fatalf("read-only %s range caps: eff=%+v err=%v; want empty CacheDir", mode, eff, err)
+		}
+		if _, err := opts.Resolve(optionsTestStreamingCaps); err == nil {
+			t.Fatalf("read-only %s streaming caps accepted empty cache dir", mode)
+		}
+	}
+	off := DefaultOptions()
+	off.ReadOnly = true
+	off.CacheMode = CacheModeOff
+	off.CacheDir = ""
+	off.Explicit = map[string]bool{"vfs-cache-dir": true, "vfs-cache-mode": true}
+	if eff, err := off.Resolve(optionsTestCloudCaps); err != nil || eff.CacheDir != "" {
+		t.Fatalf("read-only off empty dir: eff=%+v err=%v", eff, err)
+	}
+	full := DefaultOptions()
+	full.ReadOnly = true
+	full.CacheMode = CacheModeFull
+	full.CacheDir = ""
+	full.Explicit = map[string]bool{"vfs-cache-dir": true, "vfs-cache-mode": true}
+	if _, err := full.Resolve(optionsTestCloudCaps); err == nil {
+		t.Fatal("read-only full accepted empty cache dir")
+	}
+}
+
 func TestResolveOffWithNonRangeBackends(t *testing.T) {
 	rejected := []struct {
 		name string

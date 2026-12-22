@@ -265,8 +265,8 @@ func (o Options) validateScalarValues(mode CacheMode) error {
 	if strings.ContainsRune(o.VolumeName, '\x00') {
 		return optErrorf("volname must not contain NUL characters")
 	}
-	// Full mode always needs a cache directory. Minimal/writes depend on
-	// backend capabilities (streaming vs range, read-only), so Resolve
+	// Full mode always needs a cache directory. Auto, minimal/writes depend
+	// on backend capabilities (streaming vs range, read-only), so Resolve
 	// performs their empty-directory validation; writable off falls back to
 	// the default directory there.
 	if o.isExplicit("vfs-cache-dir") && strings.TrimSpace(o.CacheDir) == "" && mode == CacheModeFull {
@@ -279,8 +279,8 @@ func (o Options) validateScalarValues(mode CacheMode) error {
 // capabilities. It rejects unknown cache modes, negative sizes and durations,
 // an explicit zero vfs-read-chunk-size, an explicit read chunk limit smaller
 // than the read chunk size, an empty cache directory for full mode, and NUL
-// characters in the volume label. Empty directories for minimal/writes are
-// validated by Resolve, which knows backend range/read-only capabilities.
+// characters in the volume label. Empty directories for auto/minimal/writes
+// are validated by Resolve, which knows backend range/read-only capabilities.
 //
 // Validate cannot know the backend profile. In particular, an explicit
 // vfs-read-chunk-size-limit is compared against the automatic read chunk size

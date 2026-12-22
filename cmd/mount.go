@@ -250,7 +250,7 @@ func runMount(cmd *cobra.Command, args []string) error {
 	}
 	// Auto may resolve to off (especially for read-only/local backends), so
 	// defer its cache-dir validation until the effective profile is known.
-	if mountCacheDirNeededEarly(opts.CacheMode, opts.ReadOnly, c.dryRun) {
+	if mountCacheDirNeededEarly(opts.CacheMode) {
 		if err := validateMountCacheDir(opts.CacheDir); err != nil {
 			return err
 		}
@@ -398,7 +398,7 @@ func mountCacheDirNeeded(mode mount.CacheMode, readOnly, streamingOnly, rangeRea
 	}
 }
 
-func mountCacheDirNeededEarly(mode mount.CacheMode, readOnly, dryRun bool) bool {
+func mountCacheDirNeededEarly(mode mount.CacheMode) bool {
 	// Only full mode unconditionally uses a read cache. Auto/off/minimal/
 	// writes depend on resolved capabilities/read-only state, so defer them.
 	return mode == mount.CacheModeFull

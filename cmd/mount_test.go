@@ -195,22 +195,18 @@ func TestMountCacheDirNeeded(t *testing.T) {
 		}
 	}
 	early := []struct {
-		mode     mount.CacheMode
-		readOnly bool
-		dryRun   bool
-		want     bool
+		mode mount.CacheMode
+		want bool
 	}{
-		{mount.CacheModeAuto, false, true, false},
-		{mount.CacheModeAuto, true, false, false},
-		{mount.CacheModeOff, true, false, false},
-		{mount.CacheModeOff, false, false, false},
-		{mount.CacheModeMinimal, false, false, false},
-		{mount.CacheModeWrites, true, false, false},
-		{mount.CacheModeFull, true, true, true},
+		{mount.CacheModeAuto, false},
+		{mount.CacheModeOff, false},
+		{mount.CacheModeMinimal, false},
+		{mount.CacheModeWrites, false},
+		{mount.CacheModeFull, true},
 	}
 	for _, tc := range early {
-		if got := mountCacheDirNeededEarly(tc.mode, tc.readOnly, tc.dryRun); got != tc.want {
-			t.Errorf("mountCacheDirNeededEarly(%q, readOnly=%v, dryRun=%v) = %v, want %v", tc.mode, tc.readOnly, tc.dryRun, got, tc.want)
+		if got := mountCacheDirNeededEarly(tc.mode); got != tc.want {
+			t.Errorf("mountCacheDirNeededEarly(%q) = %v, want %v", tc.mode, got, tc.want)
 		}
 	}
 }
