@@ -1674,11 +1674,6 @@ func (v *VFS) openFileRel(rel string, flag int, perm os.FileMode) (File, error) 
 	creating := !exists && flag&os.O_CREATE != 0
 	allowRead := accessMode != os.O_WRONLY
 	allowWrite := accessMode == os.O_WRONLY || accessMode == os.O_RDWR
-	needsSession := allowWrite || creating || flag&os.O_TRUNC != 0
-	writeIntent := needsSession
-	if (writeIntent || creating) && v.readOnly() {
-		return nil, os.ErrPermission
-	}
 	if exists && e.IsDir {
 		entries, derr := v.listDir(v.ctx, actual)
 		if derr != nil {
@@ -1690,7 +1685,11 @@ func (v *VFS) openFileRel(rel string, flag int, perm os.FileMode) (File, error) 
 			infos = append(infos, v.infoFor(childRel, child))
 		}
 		sort.Slice(infos, func(i, j int) bool { return strings.ToLower(infos[i].Name()) < strings.ToLower(infos[j].Name()) })
-		return v.trackFileHandle(&vfsFile{v: v, rel: actual, entry: e, info: v.infoFor(actual, e), dir: true, dirEnts: infos, allowRead: true}, lookupEpoch, preSeq, observedSeq, observedAtSeq, observedInFlight, observedCached, preSeqActive), nil
+		return v.trackFileHandle(&vfsFile{v: v, rel: actual, entry: e, info: v.infoFor(actual, e), dir: true, dirEnts: infos, allowRead: allowRead}, lookupEpoch, preSeq, observedSeq, observedAtSeq, observedInFlight, observedCached, preSeqActive), nil
+	}
+	needsSession := allowWrite || creating || flag&os.O_TRUNC != 0
+	if needsSession && v.readOnly() {
+		return nil, os.ErrPermission
 	}
 	if !exists {
 		e = Entry{Name: stdpath.Base(actual), ModTime: time.Now()}
@@ -2750,12 +2749,12 @@ func (v *VFS) Remove(name string) error {
 	if v.closed.Load() {
 		return os.ErrClosed
 	}
-	if v.readOnly() {
-		return os.ErrPermission
-	}
 	rel, err := cleanRel(name)
 	if err != nil {
 		return err
+	}
+	if v.readOnly() {
+		return os.ErrPermission
 	}
 	if rel == "." {
 		return os.ErrPermission
@@ -2792,6 +2791,14 @@ func (v *VFS) Rename(source, target string) error {
 	if v.closed.Load() {
 		return os.ErrClosed
 	}
+	oldRel, err := cleanRel(source)
+	if err != nil {
+		return err
+	}
+	newRel, err := cleanRel(target)
+	if err != nil {
+		return err
+	}
 	if v.readOnly() {
 		return os.ErrPermission
 	}
@@ -2806,14 +2813,6 @@ func (v *VFS) Rename(source, target string) error {
 		v.renameActive.Store(false)
 		v.clearRenameMoveCacheFlags()
 	}()
-	oldRel, err := cleanRel(source)
-	if err != nil {
-		return err
-	}
-	newRel, err := cleanRel(target)
-	if err != nil {
-		return err
-	}
 	if oldRel == "." || newRel == "." {
 		return os.ErrPermission
 	}

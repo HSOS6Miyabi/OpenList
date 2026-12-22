@@ -466,6 +466,67 @@ func TestVFSReadOnlyOptionBlocksMutationsWithWritableBackend(t *testing.T) {
 	if err := v.Rename("/a", "/b"); !errors.Is(err, os.ErrPermission) {
 		t.Fatalf("Rename on read-only option = %v, want os.ErrPermission", err)
 	}
+	for _, flag := range []int{os.O_WRONLY, os.O_RDWR, os.O_RDONLY | os.O_TRUNC, os.O_WRONLY | os.O_APPEND} {
+		if _, err := v.OpenFile("/a", flag, 0); !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("write open %#x on read-only option = %v, want os.ErrPermission", flag, err)
+		}
+	}
+	existing, err := v.OpenFile("/a", os.O_RDONLY|os.O_CREATE, 0)
+	if err != nil {
+		t.Fatalf("O_CREATE|O_RDONLY existing on read-only option: %v", err)
+	}
+	_ = existing.Close()
+	appendRead, err := v.OpenFile("/a", os.O_APPEND, 0)
+	if err != nil {
+		t.Fatalf("O_RDONLY|O_APPEND existing on read-only option: %v", err)
+	}
+	buf := make([]byte, 1)
+	if n, rerr := appendRead.Read(buf); n != 1 || rerr != nil || string(buf) != "x" {
+		t.Fatalf("read through O_RDONLY|O_APPEND on read-only option = %q n=%d err=%v", buf[:n], n, rerr)
+	}
+	_ = appendRead.Close()
+	if _, err := v.OpenFile("/new-readonly", os.O_CREATE|os.O_RDONLY, 0); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("creating file on read-only option = %v, want os.ErrPermission", err)
+	}
+	if err := v.Remove("../escape"); !errors.Is(err, os.ErrInvalid) {
+		t.Fatalf("invalid Remove path on read-only option = %v, want os.ErrInvalid", err)
+	}
+	if err := v.Rename("../escape", "/b"); !errors.Is(err, os.ErrInvalid) {
+		t.Fatalf("invalid Rename path on read-only option = %v, want os.ErrInvalid", err)
+	}
+	mb.mu.Lock()
+	content := string(mb.files["a"])
+	_, bCreated := mb.files["b"]
+	_, missingCreated := mb.files["missing"]
+	_, newCreated := mb.files["new-readonly"]
+	dirD := mb.dirs["d"]
+	mb.mu.Unlock()
+	if content != "x" || bCreated || missingCreated || newCreated || !dirD {
+		t.Fatalf("denied mutations changed writable backend: a=%q b=%v missing=%v new=%v d=%v", content, bCreated, missingCreated, newCreated, dirD)
+	}
+}
+
+func TestVFSDirectoryOpenFlags(t *testing.T) {
+	for _, readOnly := range []bool{false, true} {
+		caps := Capabilities{RangeReads: true, RandomWrites: !readOnly, ReadOnly: readOnly}
+		v, b := newTestVFS(t, CacheModeOff, caps)
+		b.files["d/a.txt"] = []byte("a")
+		b.dirs["d"] = true
+		for _, flag := range []int{os.O_WRONLY, os.O_RDWR, os.O_RDONLY | os.O_TRUNC} {
+			f, err := v.OpenFile("/d", flag, 0)
+			if err != nil {
+				t.Fatalf("readOnly=%v OpenFile(dir, %#x): %v", readOnly, flag, err)
+			}
+			infos, rerr := f.Readdir(-1)
+			if rerr != nil || len(infos) != 1 || infos[0].Name() != "a.txt" {
+				t.Fatalf("readOnly=%v OpenFile(dir, %#x) readdir = %v, %v", readOnly, flag, infos, rerr)
+			}
+			if cerr := f.Close(); cerr != nil {
+				t.Fatalf("readOnly=%v OpenFile(dir, %#x) close: %v", readOnly, flag, cerr)
+			}
+		}
+		_ = v.Close()
+	}
 }
 
 func TestVFSReaddirAndStat(t *testing.T) {
