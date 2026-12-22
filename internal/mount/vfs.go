@@ -133,6 +133,7 @@ type VFS struct {
 	testHookBeforeWriteSession    func()
 	testHookBeforeOpeningWait     func()
 	testHookBeforeWriteRevalidate func()
+	testRemoveStagingFile         func(string) error
 	renameSeq                     atomic.Uint64
 	renameActive                  atomic.Bool
 	renameState                   atomic.Pointer[renameState]
@@ -142,9 +143,12 @@ type VFS struct {
 	// without making ordinary writes wait for rename/remove backend I/O.
 	lifeMu sync.RWMutex
 
-	closeOnce sync.Once
-	closed    atomic.Bool
-	closeErr  error
+	closeOnce           sync.Once
+	closed              atomic.Bool
+	closeRetryMu        sync.Mutex
+	closeBaseErr        error
+	closePendingStaging []string
+	closeCacheRetry     bool
 }
 
 // NewVFS builds a portable filesystem over backend. opts must be the result
@@ -213,8 +217,8 @@ func (v *VFS) mapClosedError(err error) error {
 // Close cancels in-flight backend requests, releases the disk cache and
 // closes the backend. It is idempotent.
 func (v *VFS) Close() error {
-	var first error
 	v.closeOnce.Do(func() {
+		var baseErr error
 		v.closed.Store(true)
 		v.lifeMu.Lock()
 		defer v.lifeMu.Unlock()
@@ -226,8 +230,8 @@ func (v *VFS) Close() error {
 			if err := s.sync(); err != nil {
 				log.Errorf("mount: flushing %s during close failed: %v", s.rel, err)
 				flushFailed = true
-				if first == nil {
-					first = err
+				if baseErr == nil {
+					baseErr = err
 				}
 			}
 			s.mu.Lock()
@@ -242,7 +246,12 @@ func (v *VFS) Close() error {
 				s.mu.Unlock()
 				continue
 			}
-			_ = os.Remove(s.path)
+			if rmErr := v.removeStagingFile(s.path); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				log.Warnf("mount: remove staging file %s during close: %v", s.path, rmErr)
+				v.closeRetryMu.Lock()
+				v.closePendingStaging = append(v.closePendingStaging, s.path)
+				v.closeRetryMu.Unlock()
+			}
 			s.mu.Unlock()
 		}
 		v.writes = make(map[string]*writeSession)
@@ -253,16 +262,54 @@ func (v *VFS) Close() error {
 		v.aliasCleanupWG.Wait()
 		v.cancel()
 		if v.rangeCache != nil {
-			if err := v.rangeCache.Close(); first == nil {
-				first = err
+			if err := v.rangeCache.Close(); err != nil {
+				v.closeRetryMu.Lock()
+				v.closeCacheRetry = true
+				v.closeRetryMu.Unlock()
 			}
 		}
-		if err := v.backend.Close(); first == nil {
-			first = err
+		if err := v.backend.Close(); err != nil && baseErr == nil {
+			baseErr = err
 		}
-		v.closeErr = first
+		v.closeBaseErr = baseErr
 	})
-	return v.closeErr
+	v.closeRetryMu.Lock()
+	defer v.closeRetryMu.Unlock()
+	retryErr := v.retryCloseCleanupLocked()
+	if v.closeBaseErr != nil {
+		if retryErr != nil {
+			return errors.Join(v.closeBaseErr, retryErr)
+		}
+		return v.closeBaseErr
+	}
+	return retryErr
+}
+
+func (v *VFS) retryCloseCleanupLocked() error {
+	var errs []error
+	kept := v.closePendingStaging[:0]
+	for _, path := range v.closePendingStaging {
+		if err := v.removeStagingFile(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			kept = append(kept, path)
+			errs = append(errs, fmt.Errorf("mount: remove staging file %s: %w", path, err))
+		}
+	}
+	v.closePendingStaging = kept
+	if v.closeCacheRetry && v.rangeCache != nil {
+		if err := v.rangeCache.Close(); err != nil {
+			errs = append(errs, err)
+		} else {
+			v.closeCacheRetry = false
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (v *VFS) removeStagingFile(path string) error {
+	if hook := v.testRemoveStagingFile; hook != nil {
+		return hook(path)
+	}
+	return os.Remove(path)
 }
 
 func cleanRel(name string) (string, error) {

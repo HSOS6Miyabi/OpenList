@@ -3033,3 +3033,31 @@ func TestRangeCacheEmptyKeyStatesPrunedAfterEOFReads(t *testing.T) {
 		t.Fatalf("empty key states retained after EOF-only reads = %d, want 0", keys)
 	}
 }
+
+func TestRangeCacheCloseRetriesSessionDirectoryCleanup(t *testing.T) {
+	c, _ := newRCTestCache(t, 16, 64, 0)
+	realRemove := c.removeDir
+	attempts := 0
+	c.removeDir = func(path string) error {
+		attempts++
+		if attempts <= 2 {
+			return errors.New("injected transient remove failure")
+		}
+		return realRemove(path)
+	}
+	if err := c.Close(); err == nil {
+		t.Fatal("first Close unexpectedly succeeded after two transient remove failures")
+	}
+	if _, err := os.Stat(c.dir); err != nil {
+		t.Fatalf("session dir after failed Close: %v", err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatalf("second Close retry failed: %v", err)
+	}
+	if _, err := os.Stat(c.dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("session dir after successful Close retry: %v; want not exist", err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatalf("idempotent Close after retry success: %v", err)
+	}
+}

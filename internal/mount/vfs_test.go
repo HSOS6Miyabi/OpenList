@@ -2081,6 +2081,92 @@ func TestVFSCloseCleanIdleWriterHandleCloseSucceeds(t *testing.T) {
 	}
 }
 
+func TestVFSCloseRetriesCacheAndStagingCleanup(t *testing.T) {
+	t.Run("cache", func(t *testing.T) {
+		mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+		mb.files["cached"] = []byte("data")
+		v, err := NewVFS(mb, testEffective(CacheModeFull, t.TempDir()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		f, err := v.OpenFile("/cached", os.O_RDONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, 4)
+		if _, err := f.ReadAt(buf, 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		realRemove := v.rangeCache.removeDir
+		attempts := 0
+		v.rangeCache.removeDir = func(path string) error {
+			attempts++
+			if attempts <= 3 {
+				return errors.New("injected transient cache cleanup failure")
+			}
+			return realRemove(path)
+		}
+		if err := v.Close(); err == nil {
+			t.Fatal("first VFS.Close unexpectedly succeeded")
+		}
+		if err := v.Close(); err != nil {
+			t.Fatalf("second VFS.Close retry: %v", err)
+		}
+		if _, err := os.Stat(v.rangeCache.dir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("cache session dir after retry: %v; want not exist", err)
+		}
+	})
+	t.Run("staging", func(t *testing.T) {
+		mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+		fb := &failCreateBackend{memBackend: mb, fail: true}
+		eff := testEffective(CacheModeOff, t.TempDir())
+		v, err := NewVFS(fb, eff)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w, err := v.OpenFile("/lost.txt", os.O_CREATE|os.O_RDWR, 0o666)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte("payload")); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err == nil {
+			t.Fatal("upload Close should fail")
+		}
+		v.writeMu.Lock()
+		session := v.writes["lost.txt"]
+		v.writeMu.Unlock()
+		if session == nil {
+			t.Fatal("failed upload did not retain session")
+		}
+		session.mu.Lock()
+		stagingPath := session.path
+		session.mu.Unlock()
+		fb.setFail(false)
+		attempts := 0
+		v.testRemoveStagingFile = func(path string) error {
+			attempts++
+			if attempts <= 2 {
+				return errors.New("injected transient staging cleanup failure")
+			}
+			return os.Remove(path)
+		}
+		if err := v.Close(); err == nil {
+			t.Fatal("first VFS.Close unexpectedly succeeded")
+		}
+		if err := v.Close(); err != nil {
+			t.Fatalf("second VFS.Close retry: %v", err)
+		}
+		if _, err := os.Stat(stagingPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("staging file after retry: %v; want not exist", err)
+		}
+	})
+}
+
 func TestVFSReadOpenAfterCloseReturnsErrClosed(t *testing.T) {
 	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
 	mb.dirs["dir"] = true

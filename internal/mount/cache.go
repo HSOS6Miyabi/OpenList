@@ -90,8 +90,10 @@ type rangeCache struct {
 	// before deleting the session directory.
 	readWG sync.WaitGroup
 
-	closeOnce sync.Once
-	closeErr  error
+	closeOnce      sync.Once
+	closeCleanupMu sync.Mutex
+	closeErr       error
+	removeDir      func(string) error
 
 	fileSeq atomic.Uint64
 
@@ -252,6 +254,7 @@ func newRangeCache(dir string, blockSize, maxSize int64, maxAge time.Duration) (
 		maxSize:       maxSize,
 		maxAge:        maxAge,
 		now:           time.Now,
+		removeDir:     os.RemoveAll,
 		ctx:           ctx,
 		cancel:        cancel,
 		prefetchCh:    make(chan rangePrefetchTask, rangeCachePrefetchQueue),
@@ -530,18 +533,34 @@ func (c *rangeCache) Close() error {
 		}
 		c.retainedFiles = 0
 		c.mu.Unlock()
-		if err := os.RemoveAll(c.dir); err != nil {
-			c.closeErr = fmt.Errorf("mount: range cache: remove session directory: %w", err)
-		} else {
-			c.mu.Lock()
-			clear(c.removed)
-			clear(c.failedRemoved)
-			c.orphanSize = 0
-			c.orphanPending.Store(false)
-			c.mu.Unlock()
-		}
+		c.closeErr = c.removeSessionDir()
 	})
+	c.closeCleanupMu.Lock()
+	defer c.closeCleanupMu.Unlock()
+	if c.closeErr != nil {
+		// A transient failure (for example a Windows directory handle) must
+		// not latch the session-directory leak forever; retry removal on later
+		// Close calls.
+		c.closeErr = c.removeSessionDir()
+	}
 	return c.closeErr
+}
+
+func (c *rangeCache) removeSessionDir() error {
+	remove := c.removeDir
+	if remove == nil {
+		remove = os.RemoveAll
+	}
+	if err := remove(c.dir); err != nil {
+		return fmt.Errorf("mount: range cache: remove session directory: %w", err)
+	}
+	c.mu.Lock()
+	clear(c.removed)
+	clear(c.failedRemoved)
+	c.orphanSize = 0
+	c.orphanPending.Store(false)
+	c.mu.Unlock()
+	return nil
 }
 
 // keyForReadLocked returns the key state for hash, creating it or resetting
