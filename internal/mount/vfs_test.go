@@ -1953,6 +1953,54 @@ func TestVFSCloseCleanIdleWriterHandleCloseSucceeds(t *testing.T) {
 	}
 }
 
+func TestVFSReadOpenAfterCloseReturnsErrClosed(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.dirs["dir"] = true
+	mb.files["dir/victim"] = []byte("data")
+	bb := &blockingListBeforeBackend{memBackend: mb, blockRel: "dir", started: make(chan struct{}), release: make(chan struct{})}
+	eff := testEffective(CacheModeOff, t.TempDir())
+	eff.AttrTimeout = 0
+	eff.DirCacheTime = 0
+	v, err := NewVFS(bb, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(bb.release) }) }
+	defer release()
+	type openResult struct {
+		f   File
+		err error
+	}
+	openDone := make(chan openResult, 1)
+	go func() {
+		f, err := v.OpenFile("/dir/victim", os.O_RDONLY, 0)
+		openDone <- openResult{f: f, err: err}
+	}()
+	select {
+	case <-bb.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("read open did not reach blocked lookup")
+	}
+	if err := v.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	release()
+	res := <-openDone
+	if res.err == nil || !errors.Is(res.err, os.ErrClosed) || res.f != nil {
+		if res.f != nil {
+			_ = res.f.Close()
+		}
+		t.Fatalf("read OpenFile after Close = (%v, %v), want (nil, os.ErrClosed)", res.f, res.err)
+	}
+	v.readMu.Lock()
+	handles := len(v.readHandles)
+	v.readMu.Unlock()
+	if handles != 0 {
+		t.Fatalf("read handle registered after Close: %d handles", handles)
+	}
+}
+
 func TestWriteSessionSyncCleanRetiredIsNoop(t *testing.T) {
 	clean := &writeSession{}
 	if err := clean.sync(); err != nil {

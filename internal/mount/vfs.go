@@ -1670,6 +1670,10 @@ func (v *VFS) OpenFile(name string, flag int, perm os.FileMode) (File, error) {
 		if errors.Is(err, errWriteOpenStale) {
 			continue
 		}
+		if err == nil && v.closed.Load() {
+			_ = f.Close()
+			return nil, os.ErrClosed
+		}
 		return f, err
 	}
 	return nil, errors.New("mount: file kept changing while opening")
@@ -3086,12 +3090,13 @@ func (v *VFS) Rename(source, target string) error {
 		for _, session := range v.sessionsUnderLocked(aliasBackup) {
 			v.discardSessionLocked(session.s)
 		}
+		// Evict transient backup metadata (and bump the namespace epoch while
+		// the cleanup reservation is still active) before allowing opens to
+		// reserve a new session.
+		v.invalidateSubtree(aliasBackup)
 		delete(v.aliasCleanup, aliasBackup)
 		v.publishWriteViewLocked()
 		v.writeMu.Unlock()
-		// A concurrent listing may have observed the hidden backup while it
-		// was being removed; evict any such transient metadata.
-		v.invalidateSubtree(aliasBackup)
 		v.aliasCleanupWG.Done()
 	}
 	if cleanupErr != nil {
