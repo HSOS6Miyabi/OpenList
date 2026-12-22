@@ -2422,7 +2422,7 @@ func TestVFSLateReadHandleFollowsConsecutiveRenames(t *testing.T) {
 	if err := v.Rename("/mid.txt", "/new.txt"); err != nil {
 		t.Fatal(err)
 	}
-	v.trackFileHandle(f, lookupEpoch, lookupGen, lookupGen, lookupActive, false, false)
+	v.trackFileHandle(f, lookupEpoch, lookupGen, lookupGen, lookupGen, lookupActive, false, false)
 	defer f.Close()
 	if f.rel != "new.txt" {
 		t.Fatalf("late handle rel = %q, want new.txt", f.rel)
@@ -2493,7 +2493,7 @@ func TestVFSRenameAliasGenerationHandlesRecreatedPath(t *testing.T) {
 	if err := nw.Close(); err != nil {
 		t.Fatal(err)
 	}
-	v.trackFileHandle(f, lookupEpoch, lookupGen, lookupGen, lookupActive, false, false)
+	v.trackFileHandle(f, lookupEpoch, lookupGen, lookupGen, lookupGen, lookupActive, false, false)
 	defer f.Close()
 	if f.rel != "c" {
 		t.Fatalf("handle for pre-rename object rel = %q, want c (old path was recreated)", f.rel)
@@ -2534,7 +2534,7 @@ func TestVFSRenameAliasDoesNotRedirectNewRemovedOccupant(t *testing.T) {
 	if err := v.Remove("/a"); err != nil {
 		t.Fatal(err)
 	}
-	v.trackFileHandle(f, lookupEpoch, lookupGen, lookupGen, lookupActive, false, false)
+	v.trackFileHandle(f, lookupEpoch, lookupGen, lookupGen, lookupGen, lookupActive, false, false)
 	if f.rel != "a" {
 		t.Fatalf("new occupant handle rel = %q, want a (must not redirect to historical alias)", f.rel)
 	}
@@ -2693,7 +2693,7 @@ func TestVFSRenameAliasHistoryWhenSourceReused(t *testing.T) {
 	if err := v.Rename("/a", "/c"); err != nil {
 		t.Fatal(err)
 	}
-	v.trackFileHandle(f, lookupEpoch, lookupGen, lookupGen, lookupActive, false, false)
+	v.trackFileHandle(f, lookupEpoch, lookupGen, lookupGen, lookupGen, lookupActive, false, false)
 	defer f.Close()
 	if f.rel != "b" {
 		t.Fatalf("reused source handle rel = %q, want b (earliest alias)", f.rel)
@@ -2728,7 +2728,7 @@ func TestVFSRenameAliasPrefersEarliestNotLongest(t *testing.T) {
 	if err := v.Rename("/a/x", "/z"); err != nil {
 		t.Fatal(err)
 	}
-	v.trackFileHandle(f, lookupEpoch, lookupGen, lookupGen, lookupActive, false, false)
+	v.trackFileHandle(f, lookupEpoch, lookupGen, lookupGen, lookupGen, lookupActive, false, false)
 	defer f.Close()
 	if f.rel != "y/x" {
 		t.Fatalf("subpath handle rel = %q, want y/x (earliest parent rename)", f.rel)
@@ -2763,7 +2763,7 @@ func TestVFSRenameTwiceDuringLookupFollowsAliasChain(t *testing.T) {
 	}
 	// Simulate a lookup that started before both renames and returned after
 	// them with the old path now missing.
-	v.trackFileHandle(f, lookupEpoch, preSeq, observedSeq, true, false, false)
+	v.trackFileHandle(f, lookupEpoch, preSeq, observedSeq, preSeq, true, false, false)
 	defer f.Close()
 	if f.rel != "c" {
 		t.Fatalf("handle rel after two in-flight renames = %q, want c", f.rel)
@@ -2805,7 +2805,7 @@ func TestVFSRenameAliasDoesNotReplayCompletedPreSeqAlias(t *testing.T) {
 		t.Fatal(err)
 	}
 	observedSeq := v.renameSeq.Load()
-	v.trackFileHandle(f, lookupEpoch, preSeq, observedSeq, true, false, preActive)
+	v.trackFileHandle(f, lookupEpoch, preSeq, observedSeq, preSeq, true, false, preActive)
 	defer f.Close()
 	if f.rel != "b" {
 		t.Fatalf("new occupant handle rel = %q, want b (not stale a->c alias)", f.rel)
@@ -2813,6 +2813,45 @@ func TestVFSRenameAliasDoesNotReplayCompletedPreSeqAlias(t *testing.T) {
 	buf := make([]byte, 2)
 	if _, err := f.ReadAt(buf, 0); err != nil || string(buf) != "O2" {
 		t.Fatalf("new occupant content = %q err=%v; want O2", buf, err)
+	}
+}
+
+func TestVFSRenameAfterFreshLookupCompletionStillFollows(t *testing.T) {
+	v, b := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
+	defer v.Close()
+	b.files["a"] = []byte("OLD")
+	lookupEpoch := v.metaEpochValue()
+	preSeq := v.renameSeq.Load()
+	actual, e, err := v.lookup(v.ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &vfsFile{v: v, rel: actual, entry: e, info: v.infoFor(actual, e), allowRead: true,
+		metaEpoch: v.metaEpochValue(), metaRefreshDeadline: v.attrExpiry(actual)}
+	if err := v.Rename("/a", "/c"); err != nil {
+		t.Fatal(err)
+	}
+	nw, err := v.OpenFile("/a", os.O_CREATE|os.O_RDWR, 0o666)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nw.Write([]byte("NEW")); err != nil {
+		t.Fatal(err)
+	}
+	if err := nw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	observedSeq := v.renameSeq.Load()
+	// The lookup result materialized before the rename (observedAtSeq=0),
+	// even though observedSeq was sampled after it; the handle observed OLD.
+	v.trackFileHandle(f, lookupEpoch, preSeq, observedSeq, preSeq, true, false, false)
+	defer f.Close()
+	if f.rel != "c" {
+		t.Fatalf("handle rel = %q, want c (fresh pre-rename observation)", f.rel)
+	}
+	buf := make([]byte, 3)
+	if _, err := f.ReadAt(buf, 0); err != nil || string(buf) != "OLD" {
+		t.Fatalf("handle content = %q err=%v; want OLD", buf, err)
 	}
 }
 
@@ -3991,14 +4030,14 @@ func TestVFSLookupSourcedReportsCacheOrigin(t *testing.T) {
 	v, b := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
 	defer v.Close()
 	b.files["origin.txt"] = []byte("abc")
-	if _, _, hit, err := v.lookupSourced(v.ctx, "origin.txt"); err != nil || hit {
+	if _, _, hit, _, err := v.lookupSourced(v.ctx, "origin.txt"); err != nil || hit {
 		t.Fatalf("initial lookupSourced = hit=%v err=%v; want fresh miss", hit, err)
 	}
-	if _, _, hit, err := v.lookupSourced(v.ctx, "origin.txt"); err != nil || !hit {
+	if _, _, hit, _, err := v.lookupSourced(v.ctx, "origin.txt"); err != nil || !hit {
 		t.Fatalf("second lookupSourced = hit=%v err=%v; want cache hit", hit, err)
 	}
 	v.clearMeta()
-	if _, _, hit, err := v.lookupSourced(v.ctx, "origin.txt"); err != nil || hit {
+	if _, _, hit, _, err := v.lookupSourced(v.ctx, "origin.txt"); err != nil || hit {
 		t.Fatalf("post-invalidation lookupSourced = hit=%v err=%v; want fresh miss", hit, err)
 	}
 }
@@ -4023,7 +4062,7 @@ func TestVFSLookupSourcedCachedDirectoryWithActiveWriteSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer writer.Close()
-	actual, _, hit, err := v.lookupSourced(v.ctx, "a")
+	actual, _, hit, _, err := v.lookupSourced(v.ctx, "a")
 	if err != nil || actual != "a" {
 		t.Fatalf("lookupSourced with active writer = %q, %v", actual, err)
 	}

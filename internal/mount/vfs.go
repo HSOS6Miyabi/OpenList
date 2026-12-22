@@ -585,6 +585,7 @@ type lookupResult struct {
 	actual string
 	entry  Entry
 	cached bool
+	seq    uint64
 }
 
 type dirListResult struct {
@@ -594,22 +595,23 @@ type dirListResult struct {
 
 // lookup resolves rel case-insensitively and returns the remote spelling.
 func (v *VFS) lookup(ctx context.Context, rel string) (string, Entry, error) {
-	actual, e, _, err := v.lookupSourced(ctx, rel)
+	actual, e, _, _, err := v.lookupSourced(ctx, rel)
 	return actual, e, err
 }
 
 // lookupSourced also reports whether the returned metadata came from the
-// metadata cache (rather than a fresh session/backend observation).
-func (v *VFS) lookupSourced(ctx context.Context, rel string) (string, Entry, bool, error) {
+// metadata cache (rather than a fresh session/backend observation), and the
+// rename sequence observed when the result was materialized.
+func (v *VFS) lookupSourced(ctx context.Context, rel string) (string, Entry, bool, uint64, error) {
 	if v.closed.Load() {
-		return "", Entry{}, false, os.ErrClosed
+		return "", Entry{}, false, 0, os.ErrClosed
 	}
 	if rel == "." {
 		if e, ok := v.cachedAttr("."); ok {
 			e.Name = ""
 			e.Size = 0
 			e.IsDir = true
-			return ".", e, true, nil
+			return ".", e, true, v.renameSeq.Load(), nil
 		}
 		epoch := v.metaEpochValue()
 		res, err, _ := v.statGroup.Do(lookupFlightKey(epoch, "."), func() (lookupResult, error) {
@@ -621,26 +623,29 @@ func (v *VFS) lookupSourced(ctx context.Context, rel string) (string, Entry, boo
 			e.Size = 0
 			e.IsDir = true
 			v.rememberEntryAt(".", e, epoch)
-			return lookupResult{actual: ".", entry: e}, nil
+			return lookupResult{actual: ".", entry: e, seq: v.renameSeq.Load()}, nil
 		})
 		if err != nil {
-			return "", Entry{}, false, err
+			return "", Entry{}, false, 0, err
 		}
-		return ".", res.entry, res.cached, nil
+		return ".", res.entry, res.cached, res.seq, nil
 	}
 	if e, ok := v.sessionEntry(rel); ok {
-		return rel, e, false, nil
+		return rel, e, false, v.renameSeq.Load(), nil
 	}
 	if e, ok := v.cachedAttr(rel); ok {
-		return rel, e, true, nil
+		return rel, e, true, v.renameSeq.Load(), nil
 	}
 	flightEpoch := v.metaEpochValue()
 	res, err, _ := v.statGroup.Do(lookupFlightKey(flightEpoch, rel), func() (lookupResult, error) {
+		result := func(actual string, entry Entry, cached bool) lookupResult {
+			return lookupResult{actual: actual, entry: entry, cached: cached, seq: v.renameSeq.Load()}
+		}
 		if e, ok := v.sessionEntry(rel); ok {
-			return lookupResult{actual: rel, entry: e, cached: false}, nil
+			return result(rel, e, false), nil
 		}
 		if e, ok := v.cachedAttr(rel); ok {
-			return lookupResult{actual: rel, entry: e, cached: true}, nil
+			return result(rel, e, true), nil
 		}
 		epoch := v.metaEpochValue()
 		parent := stdpath.Dir(rel)
@@ -679,7 +684,7 @@ func (v *VFS) lookupSourced(ctx context.Context, rel string) (string, Entry, boo
 					}
 					actual := relFromParts(parentActual, candidate.Name)
 					v.rememberEntryAt(actual, candidate, epoch)
-					return lookupResult{actual: actual, entry: candidate, cached: true}, nil
+					return result(actual, candidate, true), nil
 				}
 			}
 			entries, listCached, derr := v.listDirSourced(ctx, parentActual)
@@ -698,7 +703,7 @@ func (v *VFS) lookupSourced(ctx context.Context, rel string) (string, Entry, boo
 					}
 					actual := relFromParts(parentActual, candidate.Name)
 					v.rememberEntryAt(actual, candidate, epoch)
-					return lookupResult{actual: actual, entry: candidate, cached: listCached}, nil
+					return result(actual, candidate, listCached), nil
 				}
 				if folded != nil {
 					if folded.IsDir {
@@ -706,7 +711,7 @@ func (v *VFS) lookupSourced(ctx context.Context, rel string) (string, Entry, boo
 					}
 					actual := relFromParts(parentActual, folded.Name)
 					v.rememberEntryAt(actual, *folded, epoch)
-					return lookupResult{actual: actual, entry: *folded, cached: listCached}, nil
+					return result(actual, *folded, listCached), nil
 				}
 			} else {
 				listErr = derr
@@ -726,7 +731,7 @@ func (v *VFS) lookupSourced(ctx context.Context, rel string) (string, Entry, boo
 				actual = relFromParts(parentActual, e.Name)
 			}
 			v.rememberEntryAt(actual, e, epoch)
-			return lookupResult{actual: actual, entry: e}, nil
+			return result(actual, e, false), nil
 		}
 		if !errors.Is(serr, os.ErrNotExist) {
 			return lookupResult{}, mapBackendError(serr)
@@ -737,9 +742,9 @@ func (v *VFS) lookupSourced(ctx context.Context, rel string) (string, Entry, boo
 		return lookupResult{}, os.ErrNotExist
 	})
 	if err != nil {
-		return "", Entry{}, false, err
+		return "", Entry{}, false, 0, err
 	}
-	return res.actual, res.entry, res.cached, nil
+	return res.actual, res.entry, res.cached, res.seq, nil
 }
 
 type fileInfo struct {
@@ -1552,7 +1557,7 @@ func (v *VFS) openFileRel(rel string, flag int, perm os.FileMode) (File, error) 
 		preSeqActive = state.active
 	}
 	wasRenameActive := preSeqActive
-	actual, e, cacheHit, err := v.lookupSourced(v.ctx, rel)
+	actual, e, cacheHit, observedAtSeq, err := v.lookupSourced(v.ctx, rel)
 	observedSeq := v.renameSeq.Load()
 	observedInFlight := wasRenameActive || v.renameActive.Load() || observedSeq != preSeq
 	observedCached := err == nil && cacheHit
@@ -1590,7 +1595,7 @@ func (v *VFS) openFileRel(rel string, flag int, perm os.FileMode) (File, error) 
 			infos = append(infos, v.infoFor(childRel, child))
 		}
 		sort.Slice(infos, func(i, j int) bool { return strings.ToLower(infos[i].Name()) < strings.ToLower(infos[j].Name()) })
-		return v.trackFileHandle(&vfsFile{v: v, rel: actual, entry: e, info: v.infoFor(actual, e), dir: true, dirEnts: infos, allowRead: true}, lookupEpoch, preSeq, observedSeq, observedInFlight, observedCached, preSeqActive), nil
+		return v.trackFileHandle(&vfsFile{v: v, rel: actual, entry: e, info: v.infoFor(actual, e), dir: true, dirEnts: infos, allowRead: true}, lookupEpoch, preSeq, observedSeq, observedAtSeq, observedInFlight, observedCached, preSeqActive), nil
 	}
 	if exists && flag&os.O_TRUNC != 0 {
 		// truncate is a write even if an unusual caller combined O_RDONLY.
@@ -1635,7 +1640,7 @@ func (v *VFS) openFileRel(rel string, flag int, perm os.FileMode) (File, error) 
 		if !exists {
 			info = &fileInfo{entry: Entry{Name: e.Name, ModTime: e.ModTime}, readOnly: false, path: actual}
 		}
-		return v.trackFileHandle(&vfsFile{v: v, rel: actual, entry: e, info: info, allowRead: allowRead, allowWrite: allowWrite, appendMode: flag&os.O_APPEND != 0, session: s}, lookupEpoch, preSeq, observedSeq, observedInFlight, observedCached, preSeqActive), nil
+		return v.trackFileHandle(&vfsFile{v: v, rel: actual, entry: e, info: info, allowRead: allowRead, allowWrite: allowWrite, appendMode: flag&os.O_APPEND != 0, session: s}, lookupEpoch, preSeq, observedSeq, observedAtSeq, observedInFlight, observedCached, preSeqActive), nil
 	}
 	info := v.infoFor(actual, e)
 	var activeSession *writeSession
@@ -1652,7 +1657,7 @@ func (v *VFS) openFileRel(rel string, flag int, perm os.FileMode) (File, error) 
 		s.mu.Unlock()
 		if serr == nil {
 			live := Entry{Name: stdpath.Base(actual), Size: st.Size(), ModTime: st.ModTime()}
-			return v.trackFileHandle(&vfsFile{v: v, rel: actual, entry: live, info: v.infoFor(actual, live), allowRead: allowRead, allowWrite: false, session: s}, lookupEpoch, preSeq, observedSeq, observedInFlight, observedCached, preSeqActive), nil
+			return v.trackFileHandle(&vfsFile{v: v, rel: actual, entry: live, info: v.infoFor(actual, live), allowRead: allowRead, allowWrite: false, session: s}, lookupEpoch, preSeq, observedSeq, observedAtSeq, observedInFlight, observedCached, preSeqActive), nil
 		}
 		_ = v.releaseWrite(s, false)
 	}
@@ -1673,7 +1678,7 @@ func (v *VFS) openFileRel(rel string, flag int, perm os.FileMode) (File, error) 
 		}
 	}
 	return v.trackFileHandle(&vfsFile{v: v, rel: actual, entry: e, info: info, allowRead: allowRead, allowWrite: false,
-		metaEpoch: finalEpoch, metaRefreshDeadline: deadline}, lookupEpoch, preSeq, observedSeq, observedInFlight, observedCached, preSeqActive), nil
+		metaEpoch: finalEpoch, metaRefreshDeadline: deadline}, lookupEpoch, preSeq, observedSeq, observedAtSeq, observedInFlight, observedCached, preSeqActive), nil
 }
 
 func (v *VFS) lookupEntry(rel string) (Entry, error) {
@@ -1762,7 +1767,7 @@ func (f *vfsFile) rebindPathLocked(newRel string) {
 	f.direct = directReadBuf{}
 }
 
-func (v *VFS) trackFileHandle(f *vfsFile, lookupEpoch, preSeq, observedSeq uint64, observedInFlight, observedCached, preSeqActive bool) *vfsFile {
+func (v *VFS) trackFileHandle(f *vfsFile, lookupEpoch, preSeq, observedSeq, observedAtSeq uint64, observedInFlight, observedCached, preSeqActive bool) *vfsFile {
 	f.renameGen = observedSeq
 	f.renameObservedCached = observedCached
 	v.readMu.Lock()
@@ -1803,7 +1808,7 @@ func (v *VFS) trackFileHandle(f *vfsFile, lookupEpoch, preSeq, observedSeq uint6
 		// old object even if a recreated occupant has identical metadata. A
 		// fresh lookup matching the current object is the new occupant.
 		oldView := observedCached || !sameObservedEntry(current, f.entry)
-		lower, allowSame := observedSeq, false
+		lower, allowSame := observedAtSeq, false
 		if oldView && observedInFlight {
 			// Replays must start at the pre-lookup sequence so a rename that
 			// completed during the lookup is not skipped.
@@ -1815,8 +1820,8 @@ func (v *VFS) trackFileHandle(f *vfsFile, lookupEpoch, preSeq, observedSeq uint6
 	} else if errors.Is(lerr, os.ErrNotExist) {
 		// The observed path disappeared. If any rename overlapped this lookup,
 		// replay from before the lookup so all chained renames are followed.
-		lower, allowSame := observedSeq, false
-		if observedInFlight || observedSeq != preSeq {
+		lower, allowSame := observedAtSeq, false
+		if observedCached && (observedInFlight || observedSeq != preSeq) {
 			lower, allowSame = preSeq, preSeqActive
 		}
 		if newRel, ok := v.resolveRenameAliasesLocked(f.rel, lower, allowSame); ok {
@@ -2102,7 +2107,7 @@ func (f *vfsFile) refreshReadMetadataLocked() {
 		}
 	}
 	epochBefore := f.v.metaEpochValue()
-	actual, e, cacheHit, err := f.v.lookupSourced(f.v.ctx, f.rel)
+	actual, e, cacheHit, _, err := f.v.lookupSourced(f.v.ctx, f.rel)
 	if err != nil || e.IsDir {
 		return
 	}
