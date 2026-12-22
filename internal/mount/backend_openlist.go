@@ -733,6 +733,18 @@ func mapBackendError(err error) error {
 	if errors.Is(err, errs.NotImplement) || errors.Is(err, errs.NotSupport) || errors.Is(err, errs.UploadNotSupported) {
 		return fmt.Errorf("%w: %v", platformNotSupportedError(), err)
 	}
+	var statusErr olnet.HttpStatusCodeError
+	if errors.As(err, &statusErr) {
+		if mapped := mapHTTPStatusError(int(statusErr), err); mapped != nil {
+			return mapped
+		}
+		return err
+	}
+	if code := httpStatusFromErrorText(err.Error()); code != 0 {
+		if mapped := mapHTTPStatusError(code, err); mapped != nil {
+			return mapped
+		}
+	}
 	if errorsIsPermission(err) {
 		return fmt.Errorf("%w: %v", os.ErrPermission, err)
 	}
@@ -752,13 +764,55 @@ func errorsIsPermission(err error) bool {
 	msg := strings.ToLower(err.Error())
 	for _, needle := range []string{
 		"permission denied", "not support upload", "upload not supported",
-		"forbidden", "unauthorized", "access denied",
-		"status: 401", "status: 403", "status code 401", "status code 403",
-		"statuscode: 401", "statuscode: 403", "code: 401", "code: 403",
 	} {
 		if strings.Contains(msg, needle) {
 			return true
 		}
 	}
 	return false
+}
+
+func mapHTTPStatusError(code int, err error) error {
+	switch code {
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return fmt.Errorf("%w: %v", os.ErrPermission, err)
+	case http.StatusNotFound, http.StatusGone:
+		return os.ErrNotExist
+	case http.StatusMethodNotAllowed, http.StatusNotImplemented:
+		return fmt.Errorf("%w: %v", platformNotSupportedError(), err)
+	}
+	return nil
+}
+
+// httpStatusFromErrorText recognizes only status-shaped tokens so filenames
+// and response bodies containing words like "forbidden" are not reclassified.
+func httpStatusFromErrorText(text string) int {
+	msg := strings.ToLower(text)
+	for _, code := range []int{
+		http.StatusUnauthorized, http.StatusForbidden,
+		http.StatusNotFound, http.StatusMethodNotAllowed,
+		http.StatusGone, http.StatusNotImplemented,
+	} {
+		digits := fmt.Sprintf("%d", code)
+		if strings.HasPrefix(msg, digits+" ") {
+			return code
+		}
+		for _, prefix := range []string{"status: ", "status code ", "statuscode: ", "code: "} {
+			for pos := 0; ; {
+				i := strings.Index(msg[pos:], prefix)
+				if i < 0 {
+					break
+				}
+				i += pos + len(prefix)
+				if strings.HasPrefix(msg[i:], digits) {
+					rest := msg[i+len(digits):]
+					if rest == "" || rest[0] < '0' || rest[0] > '9' {
+						return code
+					}
+				}
+				pos = i
+			}
+		}
+	}
+	return 0
 }

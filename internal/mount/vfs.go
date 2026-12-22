@@ -1316,29 +1316,29 @@ func (v *VFS) scanUnknownSize(rel string, write func(off int64, p []byte) error)
 			if errors.Is(err, io.EOF) || isRangeNotSatisfiable(err) {
 				break
 			}
-			return 0, err
+			return 0, v.mapClosedError(err)
 		}
 		n, rerr := io.ReadFull(rc, buf)
 		cerr := rc.Close()
 		if n > 0 {
 			if write != nil {
 				if werr := write(off, buf[:n]); werr != nil {
-					return 0, werr
+					return 0, v.mapClosedError(werr)
 				}
 			}
 			off += int64(n)
 		}
 		if rerr != nil {
 			if !errors.Is(rerr, io.EOF) && !errors.Is(rerr, io.ErrUnexpectedEOF) {
-				return 0, rerr
+				return 0, v.mapClosedError(rerr)
 			}
 			if cerr != nil {
-				return 0, cerr
+				return 0, v.mapClosedError(cerr)
 			}
 			break
 		}
 		if cerr != nil {
-			return 0, cerr
+			return 0, v.mapClosedError(cerr)
 		}
 		if n == 0 {
 			break
@@ -2645,7 +2645,7 @@ func (f *vfsFile) statLocked() (os.FileInfo, error) {
 		scanStarted := time.Now()
 		size, err := f.v.scanUnknownSize(f.rel, nil)
 		if err != nil {
-			return nil, err
+			return nil, f.v.mapClosedError(err)
 		}
 		f.sizeDiscovered = true
 		f.discoveredID = f.entry.ID

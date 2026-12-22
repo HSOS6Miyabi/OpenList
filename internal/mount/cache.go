@@ -212,7 +212,7 @@ const (
 	rangeCacheUnknownFullBlockRevalidate = time.Second
 )
 
-var errRangeCacheClosed = errors.New("mount: range cache is closed")
+var errRangeCacheClosed = fmt.Errorf("mount: range cache is closed: %w", os.ErrClosed)
 
 // newRangeCache creates a block cache rooted at a new, uniquely named
 // subdirectory of dir. dir is created (with 0700 permissions) if necessary;

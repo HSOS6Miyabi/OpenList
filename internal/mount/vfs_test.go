@@ -2466,6 +2466,48 @@ func TestVFSReadAfterCloseMapsContextCanceledToErrClosed(t *testing.T) {
 	}
 }
 
+func TestVFSUnknownSizeStatAfterCloseMapsContextCanceledToErrClosed(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["victim"] = []byte("data")
+	cb := &contextCancelUnknownSizeBackend{
+		unknownSizeBackend: &unknownSizeBackend{memBackend: mb},
+		started:            make(chan struct{}),
+	}
+	v, err := NewVFS(cb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := v.OpenFile("/victim", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := f.Stat()
+		done <- err
+	}()
+	select {
+	case <-cb.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("unknown-size Stat did not reach blocked OpenRange")
+	}
+	if err := v.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := <-done; !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("unknown-size Stat after Close = %v, want os.ErrClosed", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("handle Close: %v", err)
+	}
+}
+
+func TestRangeCacheClosedErrorWrapsErrClosed(t *testing.T) {
+	if !errors.Is(errRangeCacheClosed, os.ErrClosed) {
+		t.Fatalf("errRangeCacheClosed = %v, want errors.Is(os.ErrClosed)", errRangeCacheClosed)
+	}
+}
+
 func TestWriteSessionSyncCleanRetiredIsNoop(t *testing.T) {
 	clean := &writeSession{}
 	if err := clean.sync(); err != nil {
@@ -2650,6 +2692,21 @@ func (b *contextCancelRangeBackend) OpenRange(ctx context.Context, rel string, o
 		return nil, ctx.Err()
 	}
 	return b.memBackend.OpenRange(ctx, rel, offset, length)
+}
+
+type contextCancelUnknownSizeBackend struct {
+	*unknownSizeBackend
+	once    sync.Once
+	started chan struct{}
+}
+
+func (b *contextCancelUnknownSizeBackend) OpenRange(ctx context.Context, rel string, offset, length int64) (io.ReadCloser, error) {
+	if rel == "victim" {
+		b.once.Do(func() { close(b.started) })
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return b.unknownSizeBackend.OpenRange(ctx, rel, offset, length)
 }
 
 type hugeSparseBackend struct {

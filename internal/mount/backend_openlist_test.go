@@ -19,6 +19,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/OpenList/v4/internal/db"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
+	olnet "github.com/OpenListTeam/OpenList/v4/internal/net"
 	"github.com/OpenListTeam/OpenList/v4/internal/op"
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
@@ -733,7 +734,6 @@ func TestMapBackendErrorClassifiesHTTPAuthFailures(t *testing.T) {
 		"request failed,code: 403, message: denied",
 		"request failed,code: 401, message: token invalid",
 		"403 Forbidden",
-		"access denied",
 		"upload not supported",
 	} {
 		mapped := mapBackendError(errors.New(msg))
@@ -749,6 +749,50 @@ func TestMapBackendErrorClassifiesHTTPAuthFailures(t *testing.T) {
 		mapped := mapBackendError(errors.New(msg))
 		if errors.Is(mapped, os.ErrPermission) {
 			t.Fatalf("mapBackendError(%q) = %v, unexpectedly permission", msg, mapped)
+		}
+	}
+}
+
+func TestMapBackendErrorHTTPStatusAndTextBoundaries(t *testing.T) {
+	structured := []struct {
+		code int
+		want error
+	}{
+		{401, os.ErrPermission},
+		{403, os.ErrPermission},
+		{404, os.ErrNotExist},
+		{410, os.ErrNotExist},
+		{405, platformNotSupportedError()},
+		{501, platformNotSupportedError()},
+	}
+	for _, tc := range structured {
+		err := fmt.Errorf("http request failure,status: %w response:body", olnet.HttpStatusCodeError(tc.code))
+		mapped := mapBackendError(err)
+		if !errors.Is(mapped, tc.want) {
+			t.Fatalf("structured HTTP %d mapped to %v, want %v", tc.code, mapped, tc.want)
+		}
+	}
+	for _, tc := range []struct {
+		msg  string
+		want error
+	}{
+		{"request failed, status: 404 Not Found", os.ErrNotExist},
+		{"request failed, status: 405 Method Not Allowed", platformNotSupportedError()},
+		{"request failed, status: 501 Not Implemented", platformNotSupportedError()},
+	} {
+		if mapped := mapBackendError(errors.New(tc.msg)); !errors.Is(mapped, tc.want) {
+			t.Fatalf("mapBackendError(%q) = %v, want %v", tc.msg, mapped, tc.want)
+		}
+	}
+	for _, msg := range []string{
+		"open /mnt/forbidden: no such file or directory",
+		"open /mnt/unauthorized/file.txt: no such file or directory",
+		"stat /mnt/forbidden.txt/child: not a directory",
+		"request failed: code: 4031 numeric id unknown",
+		"request failed, status: 500 Internal Server Error body: access denied",
+	} {
+		if mapped := mapBackendError(errors.New(msg)); errors.Is(mapped, os.ErrPermission) {
+			t.Fatalf("mapBackendError(%q) = %v, incorrectly permission", msg, mapped)
 		}
 	}
 }
