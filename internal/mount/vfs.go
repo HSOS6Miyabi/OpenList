@@ -91,9 +91,11 @@ type VFS struct {
 
 	rangeCache *rangeCache
 
-	writeMu sync.RWMutex
-	writes  map[string]*writeSession
-	opening map[string]*pendingWriteOpen
+	writeMu     sync.RWMutex
+	writes      map[string]*writeSession
+	opening     map[string]*pendingWriteOpen
+	readMu      sync.Mutex
+	readHandles map[*vfsFile]struct{}
 	// lifeMu excludes VFS.Close from in-flight file mutations (Write/Truncate)
 	// without making ordinary writes wait for rename/remove backend I/O.
 	lifeMu sync.RWMutex
@@ -122,6 +124,7 @@ func NewVFS(backend Backend, opts EffectiveOptions) (*VFS, error) {
 		fileEpoch:      make(map[string]uint64),
 		writes:         make(map[string]*writeSession),
 		opening:        make(map[string]*pendingWriteOpen),
+		readHandles:    make(map[*vfsFile]struct{}),
 	}
 	useReadCache := opts.CacheMode == CacheModeFull
 	if !useReadCache && (opts.CacheMode == CacheModeMinimal || opts.CacheMode == CacheModeWrites) {
@@ -790,9 +793,8 @@ func (v *VFS) afterMutationWrite(rel string, size int64) {
 		parent = "."
 	}
 	delete(v.dirs, parent)
-	if parent == "." {
-		delete(v.attrs, ".")
-	}
+	delete(v.attrs, parent)
+	delete(v.attrs, ".")
 	if v.cacheKeyActive[rel] == 0 {
 		delete(v.cacheKeys, rel)
 	}
@@ -1277,6 +1279,7 @@ func (v *VFS) openFileRel(rel string, flag int, perm os.FileMode) (File, error) 
 		return nil, os.ErrClosed
 	}
 	openNamespace := v.writeOpenNamespaceEpoch()
+	lookupEpoch := v.metaEpochValue()
 	actual, e, err := v.lookup(v.ctx, rel)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
@@ -1357,7 +1360,7 @@ func (v *VFS) openFileRel(rel string, flag int, perm os.FileMode) (File, error) 
 		if !exists {
 			info = &fileInfo{entry: Entry{Name: e.Name, ModTime: e.ModTime}, readOnly: false, path: actual}
 		}
-		return &vfsFile{v: v, rel: actual, entry: e, info: info, allowRead: allowRead, allowWrite: allowWrite, appendMode: flag&os.O_APPEND != 0, session: s}, nil
+		return v.trackFileHandle(&vfsFile{v: v, rel: actual, entry: e, info: info, allowRead: allowRead, allowWrite: allowWrite, appendMode: flag&os.O_APPEND != 0, session: s}), nil
 	}
 	info := v.infoFor(actual, e)
 	var activeSession *writeSession
@@ -1374,12 +1377,19 @@ func (v *VFS) openFileRel(rel string, flag int, perm os.FileMode) (File, error) 
 		s.mu.Unlock()
 		if serr == nil {
 			live := Entry{Name: stdpath.Base(actual), Size: st.Size(), ModTime: st.ModTime()}
-			return &vfsFile{v: v, rel: actual, entry: live, info: v.infoFor(actual, live), allowRead: allowRead, allowWrite: false, session: s}, nil
+			return v.trackFileHandle(&vfsFile{v: v, rel: actual, entry: live, info: v.infoFor(actual, live), allowRead: allowRead, allowWrite: false, session: s}), nil
 		}
 		_ = v.releaseWrite(s, false)
 	}
-	return &vfsFile{v: v, rel: actual, entry: e, info: info, allowRead: allowRead, allowWrite: false,
-		metaEpoch: v.metaEpochValue(), metaRefreshDeadline: v.attrExpiry(actual)}, nil
+	finalEpoch := v.metaEpochValue()
+	deadline := v.attrExpiry(actual)
+	if finalEpoch != lookupEpoch {
+		// A mutation overlapped the open lookup; require the first read to
+		// refresh instead of trusting a possibly old entry for a full TTL.
+		deadline = time.Time{}
+	}
+	return v.trackFileHandle(&vfsFile{v: v, rel: actual, entry: e, info: info, allowRead: allowRead, allowWrite: false,
+		metaEpoch: finalEpoch, metaRefreshDeadline: deadline}), nil
 }
 
 func (v *VFS) lookupEntry(rel string) (Entry, error) {
@@ -1395,6 +1405,41 @@ func (v *VFS) retainWriteSession(rel string) *writeSession {
 		return s
 	}
 	return nil
+}
+
+func (v *VFS) trackFileHandle(f *vfsFile) *vfsFile {
+	v.readMu.Lock()
+	if v.readHandles == nil {
+		v.readHandles = make(map[*vfsFile]struct{})
+	}
+	v.readHandles[f] = struct{}{}
+	v.readMu.Unlock()
+	return f
+}
+
+func (v *VFS) untrackFileHandle(f *vfsFile) {
+	v.readMu.Lock()
+	delete(v.readHandles, f)
+	v.readMu.Unlock()
+}
+
+// rebindReadHandles makes open read handles follow a completed rename. It is
+// called after writeMu is released so a reader waiting on writeMu.RLock while
+// holding f.mu cannot deadlock with the rename.
+func (v *VFS) rebindReadHandles(oldActual, newActual string) {
+	prefix := oldActual + "/"
+	v.readMu.Lock()
+	defer v.readMu.Unlock()
+	for f := range v.readHandles {
+		f.mu.Lock()
+		if !f.closed && (f.rel == oldActual || strings.HasPrefix(f.rel, prefix)) {
+			f.rel = newActual + strings.TrimPrefix(f.rel, oldActual)
+			f.metaEpoch = 0
+			f.metaRefreshDeadline = time.Time{}
+			f.direct = directReadBuf{}
+		}
+		f.mu.Unlock()
+	}
 }
 
 type keyedWriteSession struct {
@@ -1580,7 +1625,12 @@ func (f *vfsFile) refreshReadMetadataLocked() {
 		// no mutation happened since the last lookup. Still attach if another
 		// handle opened a write session for this path.
 		if _, active := f.v.sessionEntry(f.rel); !active {
-			return
+			// The epoch may have advanced and a session finished while we
+			// checked the session table; only take the fast path if both are
+			// still consistent after the session probe.
+			if time.Now().Before(f.metaRefreshDeadline) && f.v.metaEpochValue() == f.metaEpoch {
+				return
+			}
 		}
 	}
 	epochBefore := f.v.metaEpochValue()
@@ -1625,7 +1675,13 @@ func (f *vfsFile) refreshReadMetadataLocked() {
 	f.entry = e
 	f.info = f.v.infoFor(actual, e)
 	f.metaEpoch = epochAfter
-	f.metaRefreshDeadline = f.v.attrExpiry(actual)
+	if epochBefore == epochAfter {
+		f.metaRefreshDeadline = f.v.attrExpiry(actual)
+	} else {
+		// The lookup snapshot and current epoch differ; force another refresh
+		// on the next read rather than trusting old metadata for a full TTL.
+		f.metaRefreshDeadline = time.Time{}
+	}
 	if changed {
 		f.direct = directReadBuf{}
 	}
@@ -1910,6 +1966,7 @@ func (f *vfsFile) Close() error {
 	f.closed = true
 	s := f.session
 	f.mu.Unlock()
+	f.v.untrackFileHandle(f)
 	if s == nil {
 		return nil
 	}
@@ -2030,10 +2087,10 @@ func (v *VFS) Rename(source, target string) error {
 	// close cannot recreate the old path. Any staging session that belonged to
 	// an existing destination is discarded once the rename replaces it.
 	v.writeMu.Lock()
-	defer v.writeMu.Unlock()
 	sourceSessions := v.sessionsUnderLocked(oldActual)
 	for _, session := range sourceSessions {
 		if err := session.s.sync(); err != nil {
+			v.writeMu.Unlock()
 			return mapBackendError(err)
 		}
 	}
@@ -2047,6 +2104,7 @@ func (v *VFS) Rename(source, target string) error {
 	renameErr := v.backend.Rename(v.ctx, oldActual, newRel)
 	var cleanupErr *renameCleanupError
 	if renameErr != nil && !errors.As(renameErr, &cleanupErr) {
+		v.writeMu.Unlock()
 		return mapBackendError(renameErr)
 	}
 
@@ -2076,7 +2134,10 @@ func (v *VFS) Rename(source, target string) error {
 	if targetActual != newRel {
 		v.invalidateSubtree(targetActual)
 	}
-	v.clearMeta()
+	// Release writeMu before touching read handles: a read holding f.mu may
+	// be waiting for writeMu.RLock in its metadata refresh path.
+	v.writeMu.Unlock()
+	v.rebindReadHandles(oldActual, newRel)
 	if cleanupErr != nil {
 		// The namespace change happened. Keep VFS session/metadata state in
 		// sync with it and surface the leftover-backup problem via logs; a
@@ -2116,6 +2177,7 @@ func (v *VFS) invalidateSubtree(rel string) {
 	if rel != "." {
 		if parent := stdpath.Dir(rel); parent != "/" && parent != "." {
 			delete(v.dirs, parent)
+			delete(v.attrs, parent)
 		} else {
 			delete(v.dirs, ".")
 		}

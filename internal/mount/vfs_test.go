@@ -1974,27 +1974,85 @@ func TestVFSMkdirKeepsUnrelatedMetadataCaches(t *testing.T) {
 	b.files["other.txt"] = []byte("keep")
 	b.dirs["docs"] = true
 	b.dirs["docs/sub"] = true
+	b.dirs["keepdir"] = true
 	if _, err := v.Stat("/other.txt"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := v.listDir(v.ctx, "docs"); err != nil {
 		t.Fatal(err)
 	}
-	if err := v.Mkdir("/newdir", 0o755); err != nil {
+	if _, err := v.listDir(v.ctx, "keepdir"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Stat("/docs"); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Mkdir("/docs/newdir", 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := v.cachedAttr("other.txt"); !ok {
 		t.Fatal("Mkdir wiped unrelated attribute cache")
 	}
-	if _, ok := v.cachedDir("docs"); !ok {
+	if _, ok := v.cachedDir("keepdir"); !ok {
 		t.Fatal("Mkdir wiped unrelated directory cache")
 	}
-	if _, ok := v.cachedDir("."); ok {
-		t.Fatal("Mkdir did not invalidate the parent directory listing")
+	if _, ok := v.cachedAttr("docs"); ok {
+		t.Fatal("Mkdir left parent directory attribute cache stale")
 	}
-	if _, err := v.Stat("/newdir"); err != nil {
+	if _, ok := v.cachedDir("docs"); ok {
+		t.Fatal("Mkdir left parent directory listing cache stale")
+	}
+	if _, ok := v.cachedDir("."); !ok {
+		t.Fatal("Mkdir wiped the unrelated root directory listing")
+	}
+	if _, err := v.Stat("/docs/newdir"); err != nil {
 		t.Fatalf("new directory not visible: %v", err)
 	}
+}
+
+func TestVFSReadHandleFollowsRename(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["old.txt"] = []byte("0123456789abcdef")
+	mb.dirs["olddir"] = true
+	mb.files["olddir/child.txt"] = []byte("ABCDEFGHIJKLMNOP")
+	eff := testEffective(CacheModeOff, t.TempDir())
+	eff.ReadChunkSize = 4
+	eff.ReadAhead = 0
+	v, err := NewVFS(mb, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	readTailAfterRename := func(reader File, oldPath, newPath, tailWant string) {
+		t.Helper()
+		first := make([]byte, 4)
+		if _, err := reader.ReadAt(first, 0); err != nil {
+			t.Fatalf("%s initial read: %v", oldPath, err)
+		}
+		if err := v.Rename(oldPath, newPath); err != nil {
+			t.Fatalf("rename %s -> %s: %v", oldPath, newPath, err)
+		}
+		if _, err := v.Stat(newPath); err != nil {
+			t.Fatalf("stat renamed %s: %v", newPath, err)
+		}
+		tail := make([]byte, 8)
+		if n, err := reader.ReadAt(tail, 8); err != nil || n != 8 || string(tail) != tailWant {
+			t.Fatalf("%s after rename read = %q n=%d err=%v; want %q", oldPath, tail, n, err, tailWant)
+		}
+		if err := reader.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fileReader, err := v.OpenFile("/old.txt", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readTailAfterRename(fileReader, "/old.txt", "/new.txt", "89abcdef")
+	dirReader, err := v.OpenFile("/olddir/child.txt", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readTailAfterRename(dirReader, "/olddir", "/newdir", "IJKLMNOP")
 }
 
 func (b *delayedStatBackend) Stat(ctx context.Context, rel string) (Entry, error) {
