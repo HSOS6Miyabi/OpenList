@@ -1579,8 +1579,6 @@ type vfsFile struct {
 	discoveredModTime    time.Time
 	sizeDiscoveredAt     time.Time
 	sizeRevalidateDelay  time.Duration
-	lastScannedSize      int64
-	hasScannedSize       bool
 }
 
 func (f *vfsFile) failClosed() error {
@@ -2212,7 +2210,6 @@ func (f *vfsFile) refreshReadMetadataLocked() {
 		// unknown-size identity must not be reused if metadata becomes
 		// unknown again for a different object.
 		f.sizeDiscovered = false
-		f.hasScannedSize = false
 	} else if f.sizeDiscovered && f.entry.Size >= 0 {
 		// Keep a size discovered by statLocked only while the observed
 		// identity is unchanged; a new object (growth/replacement) must be
@@ -2542,8 +2539,6 @@ func (f *vfsFile) statLocked() (os.FileInfo, error) {
 		f.discoveredName = f.entry.Name
 		f.discoveredModTime = f.entry.ModTime
 		f.entry.Size = size
-		f.lastScannedSize = size
-		f.hasScannedSize = true
 		f.sizeDiscoveredAt = time.Now()
 		f.sizeRevalidateDelay = 2 * time.Since(scanStarted)
 		if f.sizeRevalidateDelay < rangeCacheUnknownEOFRevalidate {

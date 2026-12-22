@@ -2901,3 +2901,28 @@ func TestRangeCacheTrimBlocksRejectsPreTrimFlight(t *testing.T) {
 		t.Fatalf("read after trim + old flight = %q n=%d err=%v; want 4/EOF", buf[:n], n, err)
 	}
 }
+
+func TestRangeCacheTrimPreservesExpiryOrder(t *testing.T) {
+	const block = int64(4)
+	c, _ := newRCTestCache(t, block, 0, 10*time.Minute)
+	clock := newRCTestClock()
+	c.now = clock.Now
+	src := newRCTestSource(rcTestContent(int(block)))
+	rcTestMustRead(t, c, "b", block, 0, int(block), src.fetch, 0)
+	clock.Advance(time.Minute)
+	rcTestMustRead(t, c, "a", block, 0, int(block), src.fetch, 0)
+	c.TrimBlocksToSize("a", block)
+	c.mu.Lock()
+	var prev time.Time
+	first := true
+	for f := c.expOrder.Front(); f != nil; f = f.Next() {
+		e := f.Value.(*rangeBlockEntry)
+		if !first && e.cachedAt.Before(prev) {
+			c.mu.Unlock()
+			t.Fatalf("expOrder not sorted after trim: %v before %v", prev, e.cachedAt)
+		}
+		first = false
+		prev = e.cachedAt
+	}
+	c.mu.Unlock()
+}
