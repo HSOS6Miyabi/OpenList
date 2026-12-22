@@ -2167,6 +2167,39 @@ func TestVFSCloseRetriesCacheAndStagingCleanup(t *testing.T) {
 	})
 }
 
+func TestVFSCloseAggregatesBaseErrors(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	b := &closeAndUploadFailBackend{memBackend: mb, closeErr: errCloseBackend}
+	v, err := NewVFS(b, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"/a", "/b"} {
+		w, err := v.OpenFile(name, os.O_CREATE|os.O_RDWR, 0o666)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte("data")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(closeErr error) {
+		t.Helper()
+		if closeErr == nil {
+			t.Fatal("Close returned nil")
+		}
+		if !errors.Is(closeErr, errCloseBackend) || !errors.Is(closeErr, errUploadBackend) {
+			t.Fatalf("Close error = %v; want backend-close and upload errors", closeErr)
+		}
+		msg := closeErr.Error()
+		if !strings.Contains(msg, "upload failure 1") || !strings.Contains(msg, "upload failure 2") {
+			t.Fatalf("Close error did not retain both flush failures: %v", closeErr)
+		}
+	}
+	check(v.Close())
+	check(v.Close())
+}
+
 func TestVFSReadOpenAfterCloseReturnsErrClosed(t *testing.T) {
 	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
 	mb.dirs["dir"] = true
@@ -2765,7 +2798,26 @@ type blockingMakeDirBackend struct {
 var (
 	errRenameSource  = errors.New("injected source rename failure")
 	errRenameRestore = errors.New("injected restore rename failure")
+	errUploadBackend = errors.New("injected upload failure")
+	errCloseBackend  = errors.New("injected backend close failure")
 )
+
+type closeAndUploadFailBackend struct {
+	*memBackend
+	mu       sync.Mutex
+	uploads  int
+	closeErr error
+}
+
+func (b *closeAndUploadFailBackend) Create(_ context.Context, rel string, r io.Reader, size int64, _ time.Time, _ bool) error {
+	b.mu.Lock()
+	b.uploads++
+	n := b.uploads
+	b.mu.Unlock()
+	return fmt.Errorf("upload failure %d: %w", n, errUploadBackend)
+}
+
+func (b *closeAndUploadFailBackend) Close() error { return b.closeErr }
 
 type renameFaultBackend struct {
 	*memBackend

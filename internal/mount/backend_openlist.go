@@ -928,24 +928,12 @@ func stripURLSpans(text string) string {
 			}
 			if c == ',' {
 				tail := text[j+1:]
-				// A colon-form status token after a comma is a real status-list
-				// delimiter even if prose follows (...?status=404,status:403").
-				// Equals-form fields whose left side is a bare value
-				// (fields=status,code=500) are a query list and stay inside.
-				// Otherwise an equals-form token starts a status list.
-				if strings.HasPrefix(tail, "status:") || strings.HasPrefix(tail, "code:") {
-					break
-				}
-				if strings.HasPrefix(tail, "status=") || strings.HasPrefix(tail, "code=") {
-					left := strings.TrimRight(text[:j], " ")
-					// Only split when the item before the comma ends with a
-					// three-digit status value (...status=404,status=403);
-					// query lists such as fields=id,code=404 stay in the URL.
-					n := len(left)
-					if n >= 3 && left[n-1] >= '0' && left[n-1] <= '9' &&
-						left[n-2] >= '0' && left[n-2] <= '9' &&
-						left[n-3] >= '0' && left[n-3] <= '9' &&
-						(n == 3 || left[n-4] == '=' || left[n-4] == ':') {
+				// A status-list split requires the item before the comma to be
+				// an actual status/code=NNN value. Ordinary query pairs such as
+				// fields=id,code=404 or page=100,status=403 stay in the URL.
+				if strings.HasPrefix(tail, "status:") || strings.HasPrefix(tail, "code:") ||
+					strings.HasPrefix(tail, "status=") || strings.HasPrefix(tail, "code=") {
+					if endsWithStatusCodeValue(text[:j]) {
 						break
 					}
 				}
@@ -956,6 +944,20 @@ func stripURLSpans(text string) string {
 		i = j
 	}
 	return out.String()
+}
+
+func endsWithStatusCodeValue(s string) bool {
+	s = strings.TrimRight(s, " ")
+	n := len(s)
+	if n < 3 || s[n-1] < '0' || s[n-1] > '9' || s[n-2] < '0' || s[n-2] > '9' || s[n-3] < '0' || s[n-3] > '9' {
+		return false
+	}
+	prefix := s[:n-3]
+	if prefix == "" || (prefix[len(prefix)-1] != '=' && prefix[len(prefix)-1] != ':') {
+		return false
+	}
+	key := prefix[:len(prefix)-1]
+	return strings.HasSuffix(key, "status") || strings.HasSuffix(key, "code")
 }
 
 func isStatusWordBoundary(ch byte) bool {
