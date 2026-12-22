@@ -455,7 +455,7 @@ func parseMountSize(s string) (int64, error) {
 		return 0, fmt.Errorf("size %q out of range", s)
 	}
 	bytes := int64(val + 0.5)
-	if val > 0 && bytes == 0 {
+	if val > 0 && val < 1 {
 		return 0, fmt.Errorf("size %q is positive but smaller than 1 byte; use 0 or off to disable", s)
 	}
 	return bytes, nil
