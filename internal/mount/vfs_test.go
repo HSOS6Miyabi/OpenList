@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	stdpath "path"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -1992,17 +1993,36 @@ func TestVFSStagingPathsUniqueAcrossRenameReopen(t *testing.T) {
 		if p1 == p2 {
 			t.Fatalf("iteration %d: reopened src reused renamed session staging path %s", i, p1)
 		}
+		st1, err := os.Stat(p1)
+		if err != nil {
+			t.Fatalf("iteration %d: renamed session staging file missing: %v", i, err)
+		}
+		st2, err := os.Stat(p2)
+		if err != nil {
+			t.Fatalf("iteration %d: reopened session staging file missing: %v", i, err)
+		}
+		if os.SameFile(st1, st2) {
+			t.Fatalf("iteration %d: distinct staging paths name the same file", i)
+		}
 		if st, err := w1.Stat(); err != nil || st.Size() != 3 {
 			t.Fatalf("iteration %d: renamed session size after reopen = %v, %v; want 3", i, st, err)
 		}
 		if n, werr := w2.WriteAt([]byte("two!"), 0); n != 4 || werr != nil {
 			t.Fatalf("iteration %d: w2.WriteAt = %d, %v", i, n, werr)
 		}
+		buf := make([]byte, 3)
+		if n, rerr := w1.ReadAt(buf, 0); n != 3 || rerr != nil || string(buf) != "one" {
+			t.Fatalf("iteration %d: renamed session data after new staging write = %q n=%d err=%v", i, buf[:n], n, rerr)
+		}
+		writeDir := filepath.Dir(p1)
 		if err := w1.Close(); err != nil {
 			t.Fatal(err)
 		}
 		if err := w2.Close(); err != nil {
 			t.Fatal(err)
+		}
+		if entries, err := os.ReadDir(writeDir); err != nil || len(entries) != 0 {
+			t.Fatalf("iteration %d: staging directory leftovers=%v err=%v", i, entries, err)
 		}
 	}
 }

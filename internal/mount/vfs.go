@@ -2698,8 +2698,8 @@ func (v *VFS) retireClosedSession(s *writeSession) {
 			log.Warnf("mount: remove retired staging file %s: %v", stagingPath, err)
 		}
 	}
-	// Keep writeMu until the staging pathname is gone so a concurrent reopen
-	// cannot create a replacement session at the same deterministic path.
+	// Keep writeMu until the staging pathname is gone so cleanup is fully
+	// serialized with any concurrent reopen or session retirement.
 	v.writeMu.Unlock()
 }
 
