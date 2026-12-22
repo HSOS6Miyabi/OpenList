@@ -3454,6 +3454,44 @@ func TestUnknownScanBufferSizeBounded(t *testing.T) {
 	}
 }
 
+func TestVFSUnknownSizeTailBlockCached(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["tail.bin"] = []byte("0123456789")
+	cb := &countingRangeBackend{Backend: &unknownSizeBackend{memBackend: mb}}
+	eff := testEffective(CacheModeFull, t.TempDir())
+	eff.ReadChunkSize = 4
+	eff.ReadAhead = 0
+	eff.AttrTimeout = 0
+	eff.DirCacheTime = 0
+	v, err := NewVFS(cb, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	f, err := v.OpenFile("/tail.bin", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	buf := make([]byte, 4)
+	for attempt := 0; attempt < 2; attempt++ {
+		n, rerr := f.ReadAt(buf, 8)
+		if n != 2 || !errors.Is(rerr, io.EOF) || string(buf[:n]) != "89" {
+			t.Fatalf("tail read #%d = %q, n=%d, err=%v; want 89/EOF", attempt, buf[:n], n, rerr)
+		}
+	}
+	n, rerr := f.ReadAt(buf[:1], 9)
+	if n != 1 || rerr != nil || string(buf[:1]) != "9" {
+		t.Fatalf("cached tail byte = %q, n=%d, err=%v", buf[:1], n, rerr)
+	}
+	cb.mu.Lock()
+	fetches := append([]int64(nil), cb.offsets...)
+	cb.mu.Unlock()
+	if len(fetches) != 1 || fetches[0] != 8 {
+		t.Fatalf("tail fetches = %v, want one fetch at offset 8", fetches)
+	}
+}
+
 func (b *delayedStatBackend) Stat(ctx context.Context, rel string) (Entry, error) {
 	if rel == b.blockRel {
 		b.mu.Lock()

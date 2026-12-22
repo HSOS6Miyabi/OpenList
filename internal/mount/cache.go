@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sync"
@@ -31,8 +32,10 @@ import (
 // only after every byte of the block was received. Cached files are
 // immutable. A cache hit is validated (length and expected block geometry)
 // before it is served; a short, missing, or corrupted block is dropped and
-// fetched again rather than being zero-filled. Failures and short reads are
-// never cached.
+// fetched again rather than being zero-filled. Failures are never cached.
+// A short source is normally retried, except the terminal block of an
+// unknown-size read (size == math.MaxInt64), which is stored at its actual
+// length so repeated tail reads stay local.
 //
 // Concurrency:
 //   - All bookkeeping (LRU, expiry order, in-flight map) is guarded by one
@@ -801,7 +804,9 @@ func (c *rangeCache) acquireBlock(hash string, size, blockIdx, want int64, fetch
 	}
 	ks, stale := c.keyForReadLocked(hash, size, now)
 	if existing := ks.blocks[blockIdx]; existing != nil {
-		if existing.length == want && (c.maxAge <= 0 || now.Sub(existing.cachedAt) < c.maxAge) {
+		validLength := existing.length == want ||
+			(size == math.MaxInt64 && existing.length > 0 && existing.length < want)
+		if validLength && (c.maxAge <= 0 || now.Sub(existing.cachedAt) < c.maxAge) {
 			existing.pins++
 			existing.lastUsed = now
 			if existing.lruElem != nil {
@@ -854,9 +859,24 @@ func (c *rangeCache) readBlock(ctx context.Context, hash string, size, blockIdx 
 			return 0, err
 		}
 		if entry != nil {
-			rerr := c.readEntry(entry, blockOff, dst)
+			// A cached unknown-size terminal block can be shorter than the
+			// nominal block length; serve its available prefix and report EOF.
+			target := dst
+			if available := entry.length - int64(blockOff); available < int64(len(target)) {
+				if available < 0 {
+					available = 0
+				}
+				target = dst[:available]
+			}
+			var rerr error
+			if len(target) > 0 {
+				rerr = c.readEntry(entry, blockOff, target)
+			}
 			if rerr == nil {
 				c.unpinEntry(entry)
+				if len(target) < len(dst) {
+					return len(target), io.EOF
+				}
 				return len(dst), nil
 			}
 			lastErr = rerr
@@ -1021,8 +1041,9 @@ func (c *rangeCache) runFlight(fl *rangeBlockFlight, fetch rangeFetchFunc) {
 // fetchBlock performs the network fetch for one flight using the cache
 // lifetime context. It reads exactly want bytes or returns the shorter data
 // and error. A short reader (EOF before want bytes) is reported as nil error
-// with short data and is not cacheable. The reader is always closed. Read
-// errors are wrapped so errors.Is still finds the underlying error.
+// with short data; it is cacheable only as the terminal block of an
+// unknown-size read. The reader is always closed. Read errors are wrapped so
+// errors.Is still finds the underlying error.
 func (c *rangeCache) fetchBlock(fl *rangeBlockFlight, fetch rangeFetchFunc) (data []byte, cacheable bool, err error) {
 	if cerr := c.ctx.Err(); cerr != nil {
 		return nil, false, errRangeCacheClosed
@@ -1047,6 +1068,11 @@ func (c *rangeCache) fetchBlock(fl *rangeBlockFlight, fetch rangeFetchFunc) (dat
 	case nil:
 		return data, true, nil
 	case io.EOF, io.ErrUnexpectedEOF:
+		// For unknown-size reads the backend EOF defines the terminal block;
+		// cache the short block so repeated reads in the tail stay local.
+		if fl.size == math.MaxInt64 && len(data) > 0 {
+			return data, true, nil
+		}
 		return data, false, nil
 	default:
 		return data, false, fmt.Errorf("mount: range cache: read block %d: %w", fl.block, rerr)
@@ -1058,7 +1084,8 @@ func (c *rangeCache) fetchBlock(fl *rangeBlockFlight, fetch rangeFetchFunc) (dat
 // was started for. All disk I/O and the expensive validation happen outside
 // c.mu; only index updates and budget checks hold it.
 func (c *rangeCache) commitBlock(fl *rangeBlockFlight, data []byte) {
-	if int64(len(data)) != fl.want || fl.want <= 0 {
+	dataLen := int64(len(data))
+	if dataLen <= 0 || dataLen > fl.want || (dataLen != fl.want && fl.size != math.MaxInt64) {
 		return
 	}
 	// A transient delete failure may have left orphan files counted against
@@ -1079,7 +1106,7 @@ func (c *rangeCache) commitBlock(fl *rangeBlockFlight, data []byte) {
 	}
 	final := filepath.Join(c.dir, fmt.Sprintf("%s-%d-%d.blk", fl.keyHash, fl.block, c.fileSeq.Add(1)))
 	if rerr := os.Rename(tmp, final); rerr != nil {
-		c.discardUnadmitted(tmp, fl.want)
+		c.discardUnadmitted(tmp, dataLen)
 		return
 	}
 
@@ -1091,7 +1118,7 @@ func (c *rangeCache) commitBlock(fl *rangeBlockFlight, data []byte) {
 		// Invalidate or a size change raced with the write; the filename is
 		// unique to this flight, so removing it cannot affect a newer entry.
 		c.mu.Unlock()
-		c.discardUnadmitted(final, fl.want)
+		c.discardUnadmitted(final, dataLen)
 		return
 	}
 	ks := fl.ks
@@ -1107,7 +1134,7 @@ func (c *rangeCache) commitBlock(fl *rangeBlockFlight, data []byte) {
 		if old.length == fl.want && (c.maxAge <= 0 || now.Sub(old.cachedAt) < c.maxAge) {
 			// Another flight already admitted a valid block for this index.
 			c.mu.Unlock()
-			c.discardUnadmitted(final, fl.want)
+			c.discardUnadmitted(final, dataLen)
 			return
 		}
 		if p := c.removeEntryLocked(old); p != "" {
@@ -1123,25 +1150,25 @@ func (c *rangeCache) commitBlock(fl *rangeBlockFlight, data []byte) {
 		emptied = append(emptied, e...)
 	}
 	if c.maxSize > 0 {
-		if fl.want > c.maxSize {
+		if dataLen > c.maxSize {
 			// A single block larger than the budget is passed through to the
 			// caller from flight memory but is never cached.
 			pruneEmptied(true)
 			c.mu.Unlock()
-			c.discardUnadmitted(final, fl.want)
+			c.discardUnadmitted(final, dataLen)
 			c.removePaths(paths)
 			c.enforceBudget()
 			return
 		}
-		p, e := c.evictForLocked(fl.want)
+		p, e := c.evictForLocked(dataLen)
 		paths = append(paths, p...)
 		emptied = append(emptied, e...)
-		if c.totalSize+c.orphanSize+fl.want > c.maxSize {
+		if c.totalSize+c.orphanSize+dataLen > c.maxSize {
 			// Pinned blocks occupy the remaining budget; skip caching this
 			// block instead of exceeding maxSize or evicting a pinned block.
 			pruneEmptied(true)
 			c.mu.Unlock()
-			c.discardUnadmitted(final, fl.want)
+			c.discardUnadmitted(final, dataLen)
 			c.removePaths(paths)
 			c.enforceBudget()
 			return
@@ -1151,7 +1178,7 @@ func (c *rangeCache) commitBlock(fl *rangeBlockFlight, data []byte) {
 		ks:       ks,
 		block:    fl.block,
 		path:     final,
-		length:   fl.want,
+		length:   dataLen,
 		cachedAt: now,
 		lastUsed: now,
 	}
