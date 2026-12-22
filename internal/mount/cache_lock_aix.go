@@ -21,18 +21,18 @@ var aixLeaseRegistry = struct {
 }{held: make(map[string]struct{})}
 
 func acquireCacheSessionLease(path string) (*cacheSessionLease, error) {
-	path = filepath.Clean(path)
+	key := canonicalAIXLeasePath(path)
 	aixLeaseRegistry.Lock()
-	if _, busy := aixLeaseRegistry.held[path]; busy {
+	if _, busy := aixLeaseRegistry.held[key]; busy {
 		aixLeaseRegistry.Unlock()
 		return nil, os.ErrExist
 	}
-	aixLeaseRegistry.held[path] = struct{}{}
+	aixLeaseRegistry.held[key] = struct{}{}
 	aixLeaseRegistry.Unlock()
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		aixLeaseRegistry.Lock()
-		delete(aixLeaseRegistry.held, path)
+		delete(aixLeaseRegistry.held, key)
 		aixLeaseRegistry.Unlock()
 		return nil, err
 	}
@@ -40,11 +40,24 @@ func acquireCacheSessionLease(path string) (*cacheSessionLease, error) {
 	if err := unix.FcntlFlock(f.Fd(), unix.F_SETLK, &lk); err != nil {
 		_ = f.Close()
 		aixLeaseRegistry.Lock()
-		delete(aixLeaseRegistry.held, path)
+		delete(aixLeaseRegistry.held, key)
 		aixLeaseRegistry.Unlock()
 		return nil, err
 	}
-	return &cacheSessionLease{f: f, path: path}, nil
+	return &cacheSessionLease{f: f, path: key}, nil
+}
+
+func canonicalAIXLeasePath(path string) string {
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
+	}
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return resolved
+	}
+	if resolved, err := filepath.EvalSymlinks(filepath.Dir(path)); err == nil {
+		return filepath.Join(resolved, filepath.Base(path))
+	}
+	return filepath.Clean(path)
 }
 
 func (l *cacheSessionLease) release() error {
@@ -58,7 +71,7 @@ func (l *cacheSessionLease) release() error {
 	// F_SETLK locks are process-scoped; the in-process registry is what keeps
 	// a second newRangeCache in the same process from reaping a live session.
 	aixLeaseRegistry.Lock()
-	delete(aixLeaseRegistry.held, filepath.Clean(l.path))
+	delete(aixLeaseRegistry.held, l.path)
 	aixLeaseRegistry.Unlock()
 	return err
 }
