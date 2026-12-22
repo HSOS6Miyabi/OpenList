@@ -128,6 +128,7 @@ type VFS struct {
 	renameMu                   sync.Mutex
 	testHookBeforeRenameLock   func()
 	testHookBeforeWriteSession func()
+	testHookBeforeOpeningWait  func()
 	renameSeq                  atomic.Uint64
 	renameActive               atomic.Bool
 	renameState                atomic.Pointer[renameState]
@@ -1058,10 +1059,16 @@ func (v *VFS) acquireWrite(req writeOpenRequest) (*writeSession, error) {
 		if p := v.opening[rel]; p != nil {
 			done := p.done
 			v.writeMu.Unlock()
+			if hook := v.testHookBeforeOpeningWait; hook != nil {
+				hook()
+			}
 			select {
 			case <-done:
 				continue
 			case <-v.ctx.Done():
+				if v.closed.Load() {
+					return nil, os.ErrClosed
+				}
 				return nil, v.ctx.Err()
 			}
 		}

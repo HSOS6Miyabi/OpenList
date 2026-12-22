@@ -2248,6 +2248,68 @@ func TestVFSWriteOpenAfterCloseMapsContextCanceledToErrClosed(t *testing.T) {
 	}
 }
 
+func TestVFSWriteOpenWaiterAfterCloseReturnsErrClosed(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["victim"] = []byte("data")
+	v, err := NewVFS(mb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstEntered := make(chan struct{})
+	firstRelease := make(chan struct{})
+	waiterEntered := make(chan struct{})
+	v.testHookBeforeWriteSession = func() {
+		close(firstEntered)
+		<-firstRelease
+	}
+	v.testHookBeforeOpeningWait = func() { close(waiterEntered) }
+	type openResult struct {
+		f   File
+		err error
+	}
+	firstDone := make(chan openResult, 1)
+	waiterDone := make(chan openResult, 1)
+	go func() {
+		f, err := v.OpenFile("/victim", os.O_RDWR, 0)
+		firstDone <- openResult{f: f, err: err}
+	}()
+	select {
+	case <-firstEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first write open did not reach session hook")
+	}
+	go func() {
+		f, err := v.OpenFile("/victim", os.O_RDWR, 0)
+		waiterDone <- openResult{f: f, err: err}
+	}()
+	select {
+	case <-waiterEntered:
+	case <-time.After(5 * time.Second):
+		close(firstRelease)
+		t.Fatal("second write open did not wait on the per-path opener")
+	}
+	if err := v.Close(); err != nil {
+		close(firstRelease)
+		t.Fatalf("Close: %v", err)
+	}
+	wres := <-waiterDone
+	if wres.err == nil || !errors.Is(wres.err, os.ErrClosed) || wres.f != nil {
+		if wres.f != nil {
+			_ = wres.f.Close()
+		}
+		close(firstRelease)
+		t.Fatalf("waiting OpenFile after Close = (%v, %v), want (nil, os.ErrClosed)", wres.f, wres.err)
+	}
+	close(firstRelease)
+	fres := <-firstDone
+	if fres.err == nil || !errors.Is(fres.err, os.ErrClosed) || fres.f != nil {
+		if fres.f != nil {
+			_ = fres.f.Close()
+		}
+		t.Fatalf("first OpenFile after Close = (%v, %v), want (nil, os.ErrClosed)", fres.f, fres.err)
+	}
+}
+
 func TestWriteSessionSyncCleanRetiredIsNoop(t *testing.T) {
 	clean := &writeSession{}
 	if err := clean.sync(); err != nil {
