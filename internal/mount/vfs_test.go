@@ -2021,6 +2021,12 @@ func TestVFSStagingPathsUniqueAcrossRenameReopen(t *testing.T) {
 		if err := w2.Close(); err != nil {
 			t.Fatal(err)
 		}
+		if got := readVFSFile(t, v, dst); got != "one" {
+			t.Fatalf("iteration %d: backend renamed target after closes = %q, want one", i, got)
+		}
+		if got := readVFSFile(t, v, src); got != "two!" {
+			t.Fatalf("iteration %d: backend replacement after closes = %q, want two!", i, got)
+		}
 		if entries, err := os.ReadDir(writeDir); err != nil || len(entries) != 0 {
 			t.Fatalf("iteration %d: staging directory leftovers=%v err=%v", i, entries, err)
 		}

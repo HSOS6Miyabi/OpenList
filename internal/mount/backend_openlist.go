@@ -635,7 +635,7 @@ func (b *OpenListBackend) Rename(ctx context.Context, oldRel, newRel string) err
 				// One immediate retry; a transient backend error should not
 				// leave the unrelated file stranded under the backup name.
 				if retryErr := op.Rename(cleanupCtx, b.storage, bk.backup, stdpath.Base(bk.original)); retryErr != nil {
-					cleanupErrs = append(cleanupErrs, fmt.Errorf("rename succeeded but restoring unrelated file %s from %s failed: %w", bk.original, bk.backup, err))
+					cleanupErrs = append(cleanupErrs, fmt.Errorf("rename succeeded but restoring unrelated file %s from %s failed: %w", bk.original, bk.backup, errors.Join(err, retryErr)))
 				}
 			}
 		} else if err := op.Remove(cleanupCtx, b.storage, bk.backup); err != nil {

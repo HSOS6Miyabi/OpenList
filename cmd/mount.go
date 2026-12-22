@@ -289,7 +289,7 @@ func runMount(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	if mountCacheDirNeeded(effective.CacheMode, effective.ReadOnly, c.dryRun, caps.StreamingOnly, caps.RangeReads) {
+	if mountCacheDirNeeded(effective.CacheMode, effective.ReadOnly, caps.StreamingOnly, caps.RangeReads) {
 		if err := validateMountCacheDir(effective.CacheDir); err != nil {
 			return err
 		}
@@ -379,17 +379,17 @@ func runMount(cmd *cobra.Command, args []string) error {
 // validateMountCacheDir rejects an existing non-directory cache path (and
 // non-directory existing ancestors) before a dry-run reports success. It does
 // not create directories; real startup creates missing ones as needed.
-func mountCacheDirNeeded(mode mount.CacheMode, readOnly, dryRun, streamingOnly, rangeReads bool) bool {
+func mountCacheDirNeeded(mode mount.CacheMode, readOnly, streamingOnly, rangeReads bool) bool {
 	switch mode {
 	case mount.CacheModeFull:
 		return true
 	case mount.CacheModeMinimal, mount.CacheModeWrites:
 		// These modes use a read cache only for streaming/non-range
 		// backends; otherwise the directory is only used for write staging.
-		return streamingOnly || !rangeReads || (!readOnly && !dryRun)
+		return streamingOnly || !rangeReads || !readOnly
 	default:
 		// Off only needs the cache directory for write staging.
-		return !readOnly && !dryRun
+		return !readOnly
 	}
 }
 
