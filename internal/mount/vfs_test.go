@@ -3207,6 +3207,9 @@ func TestVFSReadHandleOperationsFailAfterVFSClose(t *testing.T) {
 			if _, err := reader.Seek(0, io.SeekStart); !errors.Is(err, os.ErrClosed) {
 				t.Fatalf("Seek after VFS.Close = %v; want ErrClosed", err)
 			}
+			if err := reader.Sync(); !errors.Is(err, os.ErrClosed) {
+				t.Fatalf("Sync after VFS.Close = %v; want ErrClosed", err)
+			}
 		})
 	}
 }

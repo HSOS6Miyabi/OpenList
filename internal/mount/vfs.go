@@ -97,6 +97,7 @@ type VFS struct {
 	writes        map[string]*writeSession
 	opening       map[string]*pendingWriteOpen
 	writeView     atomic.Pointer[writeSessionView]
+	sessionEpoch  atomic.Uint64
 	readMu        sync.Mutex
 	readHandles   map[*vfsFile]struct{}
 	renameMu      sync.Mutex
@@ -425,6 +426,7 @@ func (v *VFS) publishWriteViewLocked() {
 		snapshot.byDir[parent] = append(snapshot.byDir[parent], writeDirSession{rel: rel, s: s})
 	}
 	v.writeView.Store(snapshot)
+	v.sessionEpoch.Add(1)
 }
 
 func (v *VFS) writeSnapshot() *writeSessionView {
@@ -1944,11 +1946,13 @@ func (f *vfsFile) refreshReadMetadataLocked() {
 		// Common cached-read fast path: metadata is still within its TTL and
 		// no mutation happened since the last lookup. Still attach if another
 		// handle opened a write session for this path.
+		sessionEpoch := f.v.sessionEpoch.Load()
 		if _, active := f.v.sessionEntry(f.rel); !active {
 			// The epoch may have advanced and a session finished while we
 			// checked the session table; only take the fast path if both are
 			// still consistent after the session probe.
-			if time.Now().Before(f.metaRefreshDeadline) && f.v.metaEpochValue() == f.metaEpoch {
+			if time.Now().Before(f.metaRefreshDeadline) && f.v.metaEpochValue() == f.metaEpoch &&
+				f.v.sessionEpoch.Load() == sessionEpoch {
 				return
 			}
 		}
@@ -2273,8 +2277,13 @@ func (f *vfsFile) statLocked() (os.FileInfo, error) {
 func (f *vfsFile) Sync() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if err := f.failClosed(); err != nil && !errors.Is(err, os.ErrClosed) {
-		return err
+	if err := f.failClosed(); err != nil {
+		if f.v.closed.Load() {
+			return err
+		}
+		if !errors.Is(err, os.ErrClosed) {
+			return err
+		}
 	}
 	if f.session == nil {
 		return nil
