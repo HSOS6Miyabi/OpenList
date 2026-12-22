@@ -41,6 +41,8 @@ func TestParseMountDuration(t *testing.T) {
 		"0":        0,
 		"off":      0,
 		"500ms":    500 * time.Millisecond,
+		"1µs":      time.Microsecond,
+		"1μs":      time.Microsecond,
 		"30s":      30 * time.Second,
 		"1.5m":     90 * time.Second,
 		"2h":       2 * time.Hour,

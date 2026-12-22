@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/OpenListTeam/OpenList/v4/cmd/flags"
 	"github.com/OpenListTeam/OpenList/v4/internal/bootstrap"
@@ -495,8 +496,12 @@ func parseMountDuration(s string) (time.Duration, error) {
 		}
 		body = body[i:]
 		j := 0
-		for j < len(body) && unicode.IsLetter(rune(body[j])) {
-			j++
+		for j < len(body) {
+			r, size := utf8.DecodeRuneInString(body[j:])
+			if !unicode.IsLetter(r) {
+				break
+			}
+			j += size
 		}
 		if j == 0 {
 			return 0, fmt.Errorf("invalid duration %q: missing unit", s)
@@ -507,7 +512,7 @@ func parseMountDuration(s string) (time.Duration, error) {
 		switch unit {
 		case "ns":
 			mult = time.Nanosecond
-		case "us", "µs":
+		case "us", "µs", "μs":
 			mult = time.Microsecond
 		case "ms":
 			mult = time.Millisecond
