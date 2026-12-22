@@ -1082,6 +1082,24 @@ func (b *blockingListBackend) List(ctx context.Context, rel string) ([]Entry, er
 	return entries, err
 }
 
+type blockingListBeforeBackend struct {
+	*memBackend
+	once     sync.Once
+	blockRel string
+	started  chan struct{}
+	release  chan struct{}
+}
+
+func (b *blockingListBeforeBackend) List(ctx context.Context, rel string) ([]Entry, error) {
+	if rel == b.blockRel {
+		b.once.Do(func() {
+			close(b.started)
+			<-b.release
+		})
+	}
+	return b.memBackend.List(ctx, rel)
+}
+
 func TestVFSInFlightListDoesNotRepopulateAfterInvalidation(t *testing.T) {
 	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
 	mb.files["gone.txt"] = []byte("soon gone")
@@ -2358,7 +2376,7 @@ func TestVFSRenameAliasGenerationHandlesRecreatedPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := nw.Write([]byte("NEW")); err != nil {
+	if _, err := nw.Write([]byte("NEWER")); err != nil {
 		t.Fatal(err)
 	}
 	if err := nw.Close(); err != nil {
@@ -2468,6 +2486,216 @@ func TestVFSReadHandleOpenedDuringRenameKeepsNewOccupant(t *testing.T) {
 	buf := make([]byte, 3)
 	if _, err := res.f.ReadAt(buf, 0); err != nil || string(buf) != "NEW" {
 		t.Fatalf("handle opened during rename content = %q, err=%v; want NEW", buf, err)
+	}
+}
+
+func TestVFSInFlightOpenObservedOldObjectFollowsRenameAfterRecreate(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["a"] = []byte("OLD")
+	bb := &blockingRenameBackend{memBackend: mb, started: make(chan struct{}), release: make(chan struct{})}
+	v, err := NewVFS(bb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	// Warm the attr cache with the old object so the open below observes it.
+	if _, err := v.Stat("/a"); err != nil {
+		t.Fatal(err)
+	}
+	renameDone := make(chan error, 1)
+	go func() { renameDone <- v.Rename("/a", "/b") }()
+	select {
+	case <-bb.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("rename did not reach backend")
+	}
+	mb.mu.Lock()
+	mb.files["a"] = []byte("NEWDATA")
+	mb.mu.Unlock()
+	type openResult struct {
+		f   File
+		err error
+	}
+	opened := make(chan openResult, 1)
+	go func() {
+		f, err := v.OpenFile("/a", os.O_RDONLY, 0)
+		opened <- openResult{f: f, err: err}
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		v.readMu.Lock()
+		n := len(v.readHandles)
+		v.readMu.Unlock()
+		if n > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(bb.release)
+			t.Fatal("in-flight open did not register a handle")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	close(bb.release)
+	if err := <-renameDone; err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	res := <-opened
+	if res.err != nil {
+		t.Fatalf("open during rename: %v", res.err)
+	}
+	defer res.f.Close()
+	buf := make([]byte, 3)
+	if _, err := res.f.ReadAt(buf, 0); err != nil || string(buf) != "OLD" {
+		t.Fatalf("handle that observed old object content = %q err=%v; want OLD", buf, err)
+	}
+}
+
+func TestVFSRenameDuringBlockedLookupKeepsRecreatedObject(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.dirs["a"] = true
+	mb.files["a/x"] = []byte("OLD")
+	bb := &blockingListBeforeBackend{memBackend: mb, blockRel: "a", started: make(chan struct{}), release: make(chan struct{})}
+	v, err := NewVFS(bb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	// Warm the root listing so the reader reaches List("a") and blocks there,
+	// after it has already snapshotted the rename generation.
+	if _, err := v.listDir(v.ctx, "."); err != nil {
+		t.Fatal(err)
+	}
+	type openResult struct {
+		f   File
+		err error
+	}
+	opened := make(chan openResult, 1)
+	go func() {
+		f, err := v.OpenFile("/a/x", os.O_RDONLY, 0)
+		opened <- openResult{f: f, err: err}
+	}()
+	select {
+	case <-bb.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("reader lookup did not block in List(a)")
+	}
+	if err := v.Rename("/a", "/b"); err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	mb.mu.Lock()
+	mb.dirs["a"] = true
+	mb.files["a/x"] = []byte("NEW")
+	mb.mu.Unlock()
+	close(bb.release)
+	res := <-opened
+	if res.err != nil {
+		t.Fatalf("open after blocked lookup: %v", res.err)
+	}
+	defer res.f.Close()
+	buf := make([]byte, 3)
+	if _, err := res.f.ReadAt(buf, 0); err != nil || string(buf) != "NEW" {
+		t.Fatalf("handle whose lookup observed recreated path = %q, err=%v; want NEW", buf, err)
+	}
+}
+
+type failingMetaBackend struct {
+	*memBackend
+	fail atomic.Bool
+}
+
+func (b *failingMetaBackend) Stat(ctx context.Context, rel string) (Entry, error) {
+	if b.fail.Load() {
+		return Entry{}, errors.New("injected metadata failure")
+	}
+	return b.memBackend.Stat(ctx, rel)
+}
+
+func (b *failingMetaBackend) List(ctx context.Context, rel string) ([]Entry, error) {
+	if b.fail.Load() {
+		return nil, errors.New("injected metadata failure")
+	}
+	return b.memBackend.List(ctx, rel)
+}
+
+func TestVFSRenamedReadHandlePreservesMetadataOnTransientFailure(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["a"] = []byte("OLD")
+	fb := &failingMetaBackend{memBackend: mb}
+	v, err := NewVFS(fb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	reader, err := v.OpenFile("/a", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	buf := make([]byte, 3)
+	if _, err := reader.ReadAt(buf, 0); err != nil || string(buf) != "OLD" {
+		t.Fatalf("initial read = %q, %v", buf, err)
+	}
+	if err := v.Rename("/a", "/b"); err != nil {
+		t.Fatal(err)
+	}
+	fb.fail.Store(true)
+	buf = make([]byte, 3)
+	if n, err := reader.ReadAt(buf, 0); err != nil || n != 3 || string(buf) != "OLD" {
+		t.Fatalf("read after rename with metadata failure = %q, n=%d, err=%v; want OLD", buf, n, err)
+	}
+	if st, err := reader.Stat(); err != nil || st.Size() != 3 {
+		t.Fatalf("stat after rename with metadata failure = %v, %v; want size 3", st, err)
+	}
+}
+
+type unknownSizeBackend struct {
+	*memBackend
+}
+
+func (b *unknownSizeBackend) Stat(ctx context.Context, rel string) (Entry, error) {
+	e, err := b.memBackend.Stat(ctx, rel)
+	if err == nil && !e.IsDir {
+		e.Size = -1
+	}
+	return e, err
+}
+
+func (b *unknownSizeBackend) List(ctx context.Context, rel string) ([]Entry, error) {
+	entries, err := b.memBackend.List(ctx, rel)
+	for i := range entries {
+		if !entries[i].IsDir {
+			entries[i].Size = -1
+		}
+	}
+	return entries, err
+}
+
+func TestVFSUnknownSizePartialOverwritePreservesTail(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["unknown.bin"] = []byte("0123456789")
+	v, err := NewVFS(&unknownSizeBackend{memBackend: mb}, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	f, err := v.OpenFile("/unknown.bin", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteAt([]byte("Z"), 2); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := f.Stat(); err != nil || st.Size() != 10 {
+		t.Fatalf("staging size = %v, %v; want 10", st, err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	mb.mu.Lock()
+	got := string(mb.files["unknown.bin"])
+	mb.mu.Unlock()
+	if got != "01Z3456789" {
+		t.Fatalf("unknown-size partial overwrite = %q, want 01Z3456789", got)
 	}
 }
 

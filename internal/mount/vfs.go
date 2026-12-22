@@ -1055,7 +1055,7 @@ func (v *VFS) createWriteSession(rel string, e Entry, materialize, dirty bool) (
 		_ = os.Remove(tmpPath)
 		return nil, err
 	}
-	if materialize && e.Size > 0 {
+	if materialize {
 		if err := v.materialize(rel, e, f); err != nil {
 			return cleanup(err)
 		}
@@ -1071,7 +1071,10 @@ func (v *VFS) mountIdentity() string {
 
 func (v *VFS) materialize(rel string, e Entry, dst *os.File) error {
 	size := e.Size
-	if size <= 0 {
+	if size < 0 {
+		return v.materializeUnknownSize(rel, dst)
+	}
+	if size == 0 {
 		return nil
 	}
 	buf := make([]byte, 1<<20)
@@ -1097,6 +1100,48 @@ func (v *VFS) materialize(rel string, e Entry, dst *os.File) error {
 	}
 	if off != size {
 		return fmt.Errorf("mount: short cache materialization for %s: got %d of %d bytes", rel, off, size)
+	}
+	_, err := dst.Seek(0, io.SeekStart)
+	return err
+}
+
+// materializeUnknownSize copies a source whose metadata reports size -1 until
+// the backend reaches EOF. Using the normal fixed-size loop would leave the
+// staging file empty and let a partial overwrite silently drop the old tail.
+func (v *VFS) materializeUnknownSize(rel string, dst *os.File) error {
+	buf := make([]byte, 1<<20)
+	var off int64
+	for {
+		rc, err := v.backend.OpenRange(v.ctx, rel, off, int64(len(buf)))
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return err
+		}
+		n, rerr := io.ReadFull(rc, buf)
+		cerr := rc.Close()
+		if n > 0 {
+			if _, werr := dst.WriteAt(buf[:n], off); werr != nil {
+				return werr
+			}
+			off += int64(n)
+		}
+		if rerr != nil {
+			if !errors.Is(rerr, io.EOF) && !errors.Is(rerr, io.ErrUnexpectedEOF) {
+				return rerr
+			}
+			if cerr != nil {
+				return cerr
+			}
+			break
+		}
+		if cerr != nil {
+			return cerr
+		}
+		if n == 0 {
+			break
+		}
 	}
 	_, err := dst.Seek(0, io.SeekStart)
 	return err
@@ -1498,9 +1543,26 @@ type renameTarget struct {
 	newRel    string
 }
 
+func sameObservedEntry(a, b Entry) bool {
+	if a.IsDir != b.IsDir {
+		return false
+	}
+	if a.ID != "" && b.ID != "" && a.ID != b.ID {
+		return false
+	}
+	return a.Name == b.Name && a.Size == b.Size && a.ModTime.Equal(b.ModTime)
+}
+
 func (f *vfsFile) rebindPathLocked(newRel string) {
 	f.rel = newRel
-	f.entry = Entry{Name: stdpath.Base(newRel), IsDir: f.dir}
+	// Preserve observed size/ID/ModTime so a transient metadata failure after
+	// the rename cannot turn the handle into an empty file; refresh will update
+	// them when metadata becomes available again.
+	f.entry.Name = stdpath.Base(newRel)
+	f.entry.IsDir = f.dir
+	if f.dir {
+		f.entry.Size = 0
+	}
 	f.info = f.v.infoFor(newRel, f.entry)
 	f.metaEpoch = 0
 	f.metaRefreshDeadline = time.Time{}
@@ -1523,7 +1585,10 @@ func (v *VFS) trackFileHandle(f *vfsFile, lookupEpoch, lookupGen uint64, lookupA
 			return f
 		}
 	} else if rt := v.renameTarget.Load(); rt != nil {
-		affected := f.rel == rt.oldActual || strings.HasPrefix(f.rel, rt.oldActual+"/")
+		f.mu.Lock()
+		rel := f.rel
+		f.mu.Unlock()
+		affected := rel == rt.oldActual || strings.HasPrefix(rel, rt.oldActual+"/")
 		if !affected && v.metaEpochValue() == lookupEpoch {
 			return f
 		}
@@ -1540,14 +1605,14 @@ func (v *VFS) trackFileHandle(f *vfsFile, lookupEpoch, lookupGen uint64, lookupA
 	}
 	currentGen := v.renameSeq.Load()
 	if currentGen > lookupGen || lookupActive {
-		_, _, lerr := v.lookup(v.ctx, f.rel)
+		_, current, lerr := v.lookup(v.ctx, f.rel)
 		if lerr == nil {
-			// A rename older than this lookup was superseded by a recreated
-			// path; only aliases created after the lookup apply. If the lookup
-			// started during an in-flight rename, an existing path is the new
-			// occupant and must stay put.
-			if !lookupActive {
-				if newRel, ok := v.resolveRenameAliasesLocked(f.rel, lookupGen, false); ok {
+			// If the path now names the same object this lookup observed, a
+			// concurrent rename either did not touch it or the path was
+			// recreated with a new occupant. Only a different object means
+			// the observed object moved and this handle must follow it.
+			if !sameObservedEntry(current, f.entry) {
+				if newRel, ok := v.resolveRenameAliasesLocked(f.rel, lookupGen, lookupActive); ok {
 					f.rebindPathLocked(newRel)
 				}
 			}
@@ -1603,9 +1668,11 @@ func (v *VFS) rebindReadHandles(oldActual, newActual string, renameGen uint64) {
 			rebind := f.renameGen < renameGen
 			if f.renameGen == renameGen {
 				// Opened while this rename was in flight. If the old path is
-				// now occupied again, this handle belongs to the new occupant;
-				// otherwise it saw the pre-rename object and must follow it.
-				if _, _, err := v.lookup(v.ctx, f.rel); err != nil && errors.Is(err, os.ErrNotExist) {
+				// now occupied by a different object, this handle saw the
+				// pre-rename object and must follow it.
+				if _, current, err := v.lookup(v.ctx, f.rel); err != nil && errors.Is(err, os.ErrNotExist) {
+					rebind = true
+				} else if err == nil && !sameObservedEntry(current, f.entry) {
 					rebind = true
 				}
 			}
