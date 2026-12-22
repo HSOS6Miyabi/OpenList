@@ -3077,6 +3077,18 @@ func TestRangeCacheStartupReapsStaleSessionsButKeepsLive(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(stale, "old.blk"), []byte("stale"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	newStale := filepath.Join(root, ".rangecache-new-dead")
+	if err := os.Mkdir(newStale, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	oldLease := filepath.Join(root, ".rangecache-lease-dead")
+	if err := os.WriteFile(oldLease, []byte("lease"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	orphanLease := filepath.Join(root, ".rangecache-lease-orphan")
+	if err := os.WriteFile(orphanLease, []byte("orphan"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	other, err := newRangeCache(root, 16, 64, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -3084,6 +3096,11 @@ func TestRangeCacheStartupReapsStaleSessionsButKeepsLive(t *testing.T) {
 	defer other.Close()
 	if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("stale session directory after startup reaping: %v; want not exist", err)
+	}
+	for _, path := range []string{newStale, oldLease, orphanLease} {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("stale publish/lease artifact %s after startup reaping: %v; want not exist", path, err)
+		}
 	}
 	if _, err := os.Stat(live.dir); err != nil {
 		t.Fatalf("live sibling session directory was removed: %v", err)

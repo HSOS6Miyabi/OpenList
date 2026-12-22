@@ -247,23 +247,36 @@ func newRangeCache(dir string, blockSize, maxSize int64, maxAge time.Duration) (
 		return nil, fmt.Errorf("mount: range cache: create cache root: %w", err)
 	}
 	reapStaleRangeCacheSessions(dir)
-	tempRoot, err := os.MkdirTemp(dir, ".rangecache-new-")
-	if err != nil {
-		return nil, fmt.Errorf("mount: range cache: create session directory: %w", err)
+	var lease *cacheSessionLease
+	var leasePath, root string
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		tempRoot, err := os.MkdirTemp(dir, ".rangecache-new-")
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		suffix := strings.TrimPrefix(filepath.Base(tempRoot), ".rangecache-new-")
+		candidateLeasePath := filepath.Join(dir, ".rangecache-lease-"+suffix)
+		candidateLease, err := acquireCacheSessionLease(candidateLeasePath)
+		if err != nil {
+			lastErr = err
+			_ = os.RemoveAll(tempRoot)
+			continue
+		}
+		candidateRoot := filepath.Join(dir, "rangecache-"+suffix)
+		if err := os.Rename(tempRoot, candidateRoot); err != nil {
+			lastErr = err
+			_ = candidateLease.release()
+			_ = os.Remove(candidateLeasePath)
+			_ = os.RemoveAll(tempRoot)
+			continue
+		}
+		lease, leasePath, root = candidateLease, candidateLeasePath, candidateRoot
+		break
 	}
-	suffix := strings.TrimPrefix(filepath.Base(tempRoot), ".rangecache-new-")
-	leasePath := filepath.Join(dir, ".rangecache-lease-"+suffix)
-	lease, err := acquireCacheSessionLease(leasePath)
-	if err != nil {
-		_ = os.RemoveAll(tempRoot)
-		return nil, fmt.Errorf("mount: range cache: lease session directory: %w", err)
-	}
-	root := filepath.Join(dir, "rangecache-"+suffix)
-	if err := os.Rename(tempRoot, root); err != nil {
-		_ = lease.release()
-		_ = os.Remove(leasePath)
-		_ = os.RemoveAll(tempRoot)
-		return nil, fmt.Errorf("mount: range cache: publish session directory: %w", err)
+	if lease == nil || root == "" {
+		return nil, fmt.Errorf("mount: range cache: create leased session directory: %w", lastErr)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &rangeCache{
@@ -295,26 +308,56 @@ func newRangeCache(dir string, blockSize, maxSize int64, maxAge time.Duration) (
 	return c, nil
 }
 
-// reapStaleRangeCacheSessions removes sibling rangecache-* directories whose
-// per-session lease can be acquired, proving their owner is gone. A live
-// session holds an exclusive lock on its sibling .rangecache-lease-* file for
-// its lifetime.
+// reapStaleRangeCacheSessions removes sibling rangecache-* / .rangecache-new-*
+// directories whose per-session lease can be acquired, proving their owner is
+// gone, plus orphaned lease files with no matching directory. A live session
+// holds an exclusive lock on its sibling .rangecache-lease-* file for its
+// lifetime.
 func reapStaleRangeCacheSessions(dir string) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
 	}
+	sessions := make(map[string]string)
 	for _, entry := range entries {
-		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "rangecache-") {
+		if !entry.IsDir() {
 			continue
 		}
-		path := filepath.Join(dir, entry.Name())
-		leasePath := filepath.Join(dir, ".rangecache-lease-"+strings.TrimPrefix(entry.Name(), "rangecache-"))
+		name := entry.Name()
+		var suffix string
+		switch {
+		case strings.HasPrefix(name, "rangecache-"):
+			suffix = strings.TrimPrefix(name, "rangecache-")
+		case strings.HasPrefix(name, ".rangecache-new-"):
+			suffix = strings.TrimPrefix(name, ".rangecache-new-")
+		default:
+			continue
+		}
+		sessions[suffix] = filepath.Join(dir, name)
+	}
+	for suffix, path := range sessions {
+		leasePath := filepath.Join(dir, ".rangecache-lease-"+suffix)
 		lease, err := acquireCacheSessionLease(leasePath)
 		if err != nil {
 			continue
 		}
 		_ = os.RemoveAll(path)
+		_ = lease.release()
+		_ = os.Remove(leasePath)
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasPrefix(name, ".rangecache-lease-") {
+			continue
+		}
+		if _, ok := sessions[strings.TrimPrefix(name, ".rangecache-lease-")]; ok {
+			continue
+		}
+		leasePath := filepath.Join(dir, name)
+		lease, err := acquireCacheSessionLease(leasePath)
+		if err != nil {
+			continue
+		}
 		_ = lease.release()
 		_ = os.Remove(leasePath)
 	}
