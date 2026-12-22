@@ -2237,6 +2237,48 @@ func TestVFSRenameDirectoryIntoItselfRejected(t *testing.T) {
 	}
 }
 
+func TestVFSRenameReplacesCaseAliasTarget(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["foo"] = []byte("old-target")
+	mb.files["bar"] = []byte("source")
+	v, err := NewVFS(mb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	target, err := v.OpenFile("/foo", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, werr := target.WriteAt([]byte("NEWTARGET!"), 0); n != 10 || werr != nil {
+		t.Fatalf("target write = %d, %v", n, werr)
+	}
+	if err := v.Rename("/bar", "/FOO"); err != nil {
+		t.Fatalf("rename onto case alias target: %v", err)
+	}
+	mb.mu.Lock()
+	foo, fooExists := mb.files["foo"]
+	upper, upperExists := mb.files["FOO"]
+	_, barExists := mb.files["bar"]
+	mb.mu.Unlock()
+	if fooExists || !upperExists || barExists || string(upper) != "source" {
+		t.Fatalf("backend after case-alias replace: foo=%q(%v) FOO=%q(%v) bar=%v; want only FOO=source", foo, fooExists, upper, upperExists, barExists)
+	}
+	if err := target.Close(); err != nil {
+		t.Fatal(err)
+	}
+	mb.mu.Lock()
+	foo, fooExists = mb.files["foo"]
+	upper = append([]byte(nil), mb.files["FOO"]...)
+	mb.mu.Unlock()
+	if fooExists || string(upper) != "source" {
+		t.Fatalf("after closing replaced target session: foo=%q(%v) FOO=%q; want only FOO=source", foo, fooExists, upper)
+	}
+	if got := readVFSFile(t, v, "/FOO"); got != "source" {
+		t.Fatalf("read replacement FOO = %q, want source", got)
+	}
+}
+
 func TestVFSOverlayUsesPerDirectorySessionIndex(t *testing.T) {
 	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
 	mb.dirs["dirA"] = true
