@@ -116,19 +116,20 @@ type VFS struct {
 
 	rangeCache *rangeCache
 
-	writeMu       sync.RWMutex
-	writes        map[string]*writeSession
-	opening       map[string]*pendingWriteOpen
-	writeView     atomic.Pointer[writeSessionView]
-	sessionEpoch  atomic.Uint64
-	readMu        sync.Mutex
-	readHandles   map[*vfsFile]struct{}
-	renameMu      sync.Mutex
-	renameSeq     atomic.Uint64
-	renameActive  atomic.Bool
-	renameState   atomic.Pointer[renameState]
-	renameTarget  atomic.Pointer[renameTarget]
-	renameAliases []renameAlias
+	writeMu                  sync.RWMutex
+	writes                   map[string]*writeSession
+	opening                  map[string]*pendingWriteOpen
+	writeView                atomic.Pointer[writeSessionView]
+	sessionEpoch             atomic.Uint64
+	readMu                   sync.Mutex
+	readHandles              map[*vfsFile]struct{}
+	renameMu                 sync.Mutex
+	testHookBeforeRenameLock func()
+	renameSeq                atomic.Uint64
+	renameActive             atomic.Bool
+	renameState              atomic.Pointer[renameState]
+	renameTarget             atomic.Pointer[renameTarget]
+	renameAliases            []renameAlias
 	// lifeMu excludes VFS.Close from in-flight file mutations (Write/Truncate)
 	// without making ordinary writes wait for rename/remove backend I/O.
 	lifeMu sync.RWMutex
@@ -929,6 +930,11 @@ func (s *writeSession) sync() error {
 	}
 	if s.f == nil {
 		s.mu.Unlock()
+		if !s.dirty {
+			// A clean session retired by VFS.Close or a retry has no staging
+			// file left; syncing it again is an already-flushed no-op.
+			return nil
+		}
 		return os.ErrClosed
 	}
 	if !s.dirty {
@@ -2687,13 +2693,15 @@ func (v *VFS) retireClosedSession(s *writeSession) {
 		v.publishWriteViewLocked()
 	}
 	s.mu.Unlock()
-	v.writeMu.Unlock()
 	_ = staging.Close()
 	if stagingPath != "" {
 		if err := os.Remove(stagingPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			log.Warnf("mount: remove retired staging file %s: %v", stagingPath, err)
 		}
 	}
+	// Keep writeMu until the staging pathname is gone so a concurrent reopen
+	// cannot create a replacement session at the same deterministic path.
+	v.writeMu.Unlock()
 }
 
 func (f *vfsFile) Truncate(size int64) error {
@@ -2757,6 +2765,9 @@ func (v *VFS) Mkdir(name string, perm os.FileMode) error {
 	}
 	if rel == "." {
 		return os.ErrExist
+	}
+	if hook := v.testHookBeforeRenameLock; hook != nil {
+		hook()
 	}
 	// Serialize with rename so cached parent metadata cannot be used after
 	// the backend move but before the old subtree is invalidated.

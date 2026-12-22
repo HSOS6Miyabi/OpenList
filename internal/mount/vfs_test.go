@@ -1911,8 +1911,8 @@ func TestVFSNamespaceOpsAfterCloseDoNotMutate(t *testing.T) {
 		v.renameMu.Lock()
 		started := make(chan struct{})
 		mkdirDone := make(chan error, 1)
+		v.testHookBeforeRenameLock = func() { close(started) }
 		go func() {
-			close(started)
 			mkdirDone <- v.Mkdir("/new", 0o777)
 		}()
 		<-started
@@ -1949,6 +1949,17 @@ func TestVFSCloseCleanIdleWriterHandleCloseSucceeds(t *testing.T) {
 	}
 	if err := writer.Close(); err != nil {
 		t.Fatalf("closing idle writer after VFS.Close = %v, want nil", err)
+	}
+}
+
+func TestWriteSessionSyncCleanRetiredIsNoop(t *testing.T) {
+	clean := &writeSession{}
+	if err := clean.sync(); err != nil {
+		t.Fatalf("sync on clean retired session = %v, want nil", err)
+	}
+	dirty := &writeSession{dirty: true}
+	if err := dirty.sync(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("sync on dirty session without staging = %v, want os.ErrClosed", err)
 	}
 }
 
