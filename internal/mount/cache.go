@@ -859,6 +859,18 @@ func (c *rangeCache) readBlock(ctx context.Context, hash string, size, blockIdx 
 			return 0, err
 		}
 		if entry != nil {
+			// A cached unknown-size terminal block is only a point-in-time EOF
+			// observation. If this read reaches or crosses its cached end,
+			// refetch to detect in-place growth instead of returning stale EOF.
+			if entry.length < want && entry.length-int64(blockOff) < int64(len(dst)) {
+				c.mu.Lock()
+				p := c.removeEntryLocked(entry)
+				c.maybePruneEmptyKeyLocked(entry.ks)
+				c.mu.Unlock()
+				c.removePaths([]string{p})
+				c.unpinEntry(entry)
+				continue
+			}
 			// A cached unknown-size terminal block can be shorter than the
 			// nominal block length; serve its available prefix and report EOF.
 			target := dst

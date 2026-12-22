@@ -3475,9 +3475,9 @@ func TestVFSUnknownSizeTailBlockCached(t *testing.T) {
 	defer f.Close()
 	buf := make([]byte, 4)
 	for attempt := 0; attempt < 2; attempt++ {
-		n, rerr := f.ReadAt(buf, 8)
-		if n != 2 || !errors.Is(rerr, io.EOF) || string(buf[:n]) != "89" {
-			t.Fatalf("tail read #%d = %q, n=%d, err=%v; want 89/EOF", attempt, buf[:n], n, rerr)
+		n, rerr := f.ReadAt(buf[:2], 8)
+		if n != 2 || rerr != nil || string(buf[:n]) != "89" {
+			t.Fatalf("tail prefix read #%d = %q, n=%d, err=%v; want 89/nil", attempt, buf[:n], n, rerr)
 		}
 	}
 	n, rerr := f.ReadAt(buf[:1], 9)
@@ -3489,6 +3489,81 @@ func TestVFSUnknownSizeTailBlockCached(t *testing.T) {
 	cb.mu.Unlock()
 	if len(fetches) != 1 || fetches[0] != 8 {
 		t.Fatalf("tail fetches = %v, want one fetch at offset 8", fetches)
+	}
+	// A request crossing the cached short end revalidates EOF with one new
+	// fetch (so in-place growth can be observed).
+	n, rerr = f.ReadAt(buf, 8)
+	if n != 2 || !errors.Is(rerr, io.EOF) || string(buf[:n]) != "89" {
+		t.Fatalf("crossing tail read = %q, n=%d, err=%v; want 89/EOF", buf[:n], n, rerr)
+	}
+	cb.mu.Lock()
+	fetches = append([]int64(nil), cb.offsets...)
+	cb.mu.Unlock()
+	if len(fetches) != 2 || fetches[1] != 8 {
+		t.Fatalf("tail revalidation fetches = %v, want second fetch at offset 8", fetches)
+	}
+}
+
+type stableUnknownSizeBackend struct {
+	*memBackend
+}
+
+func (b *stableUnknownSizeBackend) Stat(ctx context.Context, rel string) (Entry, error) {
+	e, err := b.memBackend.Stat(ctx, rel)
+	if err == nil && !e.IsDir {
+		e.Size = -1
+		e.ID = "stable:" + rel
+		e.ModTime = time.Unix(1700000000, 0)
+	}
+	return e, err
+}
+
+func (b *stableUnknownSizeBackend) List(ctx context.Context, rel string) ([]Entry, error) {
+	entries, err := b.memBackend.List(ctx, rel)
+	for i := range entries {
+		if !entries[i].IsDir {
+			key := entries[i].Name
+			if rel != "." && rel != "" {
+				key = rel + "/" + entries[i].Name
+			}
+			entries[i].Size = -1
+			entries[i].ID = "stable:" + key
+			entries[i].ModTime = time.Unix(1700000000, 0)
+		}
+	}
+	return entries, err
+}
+
+func TestVFSUnknownSizeTailRevalidatesGrowth(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["grow-tail.bin"] = []byte("0123456789")
+	cb := &countingRangeBackend{Backend: &stableUnknownSizeBackend{memBackend: mb}}
+	eff := testEffective(CacheModeFull, t.TempDir())
+	eff.ReadChunkSize = 4
+	eff.ReadAhead = 0
+	eff.AttrTimeout = 0
+	eff.DirCacheTime = 0
+	v, err := NewVFS(cb, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	f, err := v.OpenFile("/grow-tail.bin", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	buf := make([]byte, 4)
+	n, rerr := f.ReadAt(buf[:2], 8)
+	if n != 2 || rerr != nil || string(buf[:n]) != "89" {
+		t.Fatalf("initial tail read = %q, n=%d, err=%v", buf[:n], n, rerr)
+	}
+	mb.mu.Lock()
+	mb.files["grow-tail.bin"] = []byte("0123456789ab")
+	mb.mu.Unlock()
+	n, rerr = f.ReadAt(buf, 8)
+	if n != 4 || rerr != nil || string(buf[:n]) != "89ab" {
+		t.Fatalf("tail read after same-identity growth = %q, n=%d, err=%v; want 89ab", buf[:n], n, rerr)
 	}
 }
 
