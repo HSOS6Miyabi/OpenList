@@ -2883,6 +2883,40 @@ func TestVFSFreshInFlightRenameObservationFollowsAlias(t *testing.T) {
 	}
 }
 
+func TestVFSFreshNewOccupantRemovedBeforeRegistrationStays(t *testing.T) {
+	v, b := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
+	defer v.Close()
+	b.files["a"] = []byte("OLD")
+	if err := v.Rename("/a", "/b"); err != nil {
+		t.Fatal(err)
+	}
+	seq := v.renameSeq.Load()
+	b.mu.Lock()
+	b.files["a"] = []byte("NEW!")
+	b.mu.Unlock()
+	lookupEpoch := v.metaEpochValue()
+	actual, e, err := v.lookup(v.ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if e.Size != 4 {
+		t.Fatalf("new occupant size = %d, want 4", e.Size)
+	}
+	f := &vfsFile{v: v, rel: actual, entry: e, info: v.infoFor(actual, e), allowRead: true,
+		metaEpoch: v.metaEpochValue(), metaRefreshDeadline: v.attrExpiry(actual)}
+	b.mu.Lock()
+	delete(b.files, "a")
+	b.mu.Unlock()
+	v.clearMeta()
+	// Fresh observation at the active rename sequence, but it saw the
+	// recreated NEW occupant, which is then removed before registration.
+	v.trackFileHandle(f, lookupEpoch, seq, seq, seq, true, false, true)
+	defer f.Close()
+	if f.rel != "a" {
+		t.Fatalf("removed new-occupant handle rel = %q, want a (must not follow old a->b)", f.rel)
+	}
+}
+
 func TestVFSRenameAliasHistoryIsBounded(t *testing.T) {
 	v, _ := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
 	defer v.Close()

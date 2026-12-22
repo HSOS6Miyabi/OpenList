@@ -1750,6 +1750,10 @@ func sameObservedEntry(a, b Entry) bool {
 	return a.Name == b.Name && a.Size == b.Size && a.ModTime.Equal(b.ModTime)
 }
 
+func sameObservedShape(a, b Entry) bool {
+	return a.IsDir == b.IsDir && a.Size == b.Size && a.ModTime.Equal(b.ModTime)
+}
+
 func sameCachedObservation(a, b Entry) bool {
 	if a.ID != "" && b.ID != "" && a.ID != b.ID {
 		return false
@@ -1824,7 +1828,19 @@ func (v *VFS) trackFileHandle(f *vfsFile, lookupEpoch, preSeq, observedSeq, obse
 			lower, allowSame = preSeq, preSeqActive
 		}
 		if newRel, ok := v.resolveRenameAliasesLocked(f.rel, lower, allowSame); ok {
-			f.rebindPathLocked(newRel)
+			rebind := true
+			if observedInFlight && !observedCached && observedAtSeq == preSeq && preSeqActive {
+				// A fresh observation overlapping the active rename is
+				// ambiguous when the old path disappeared. Only follow the
+				// same-sequence alias if the move target still looks like the
+				// observed object rather than a recreated occupant.
+				if _, target, terr := v.lookup(v.ctx, newRel); terr != nil || !sameObservedShape(target, f.entry) {
+					rebind = false
+				}
+			}
+			if rebind {
+				f.rebindPathLocked(newRel)
+			}
 		}
 	} else if errors.Is(lerr, os.ErrNotExist) {
 		// The observed path disappeared. If any rename overlapped this lookup,
@@ -1834,7 +1850,15 @@ func (v *VFS) trackFileHandle(f *vfsFile, lookupEpoch, preSeq, observedSeq, obse
 			lower, allowSame = preSeq, preSeqActive
 		}
 		if newRel, ok := v.resolveRenameAliasesLocked(f.rel, lower, allowSame); ok {
-			f.rebindPathLocked(newRel)
+			rebind := true
+			if observedInFlight && !observedCached && observedAtSeq == preSeq && preSeqActive {
+				if _, target, terr := v.lookup(v.ctx, newRel); terr != nil || !sameObservedShape(target, f.entry) {
+					rebind = false
+				}
+			}
+			if rebind {
+				f.rebindPathLocked(newRel)
+			}
 		}
 	}
 	return f
