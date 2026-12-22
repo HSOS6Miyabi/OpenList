@@ -2917,6 +2917,10 @@ func (v *VFS) Rename(source, target string) error {
 	if targetActual != newRel {
 		targetSessions = append(targetSessions, v.sessionsUnderLocked(newRel)...)
 	}
+	sourceSet := make(map[*writeSession]bool, len(sourceSessions))
+	for _, session := range sourceSessions {
+		sourceSet[session.s] = true
+	}
 	// A case-insensitive namespace can resolve a target spelling such as
 	// "FOO" to an existing object named "foo". On a case-sensitive backend
 	// Rename(old, "FOO") would create a new FOO and leave foo in place, so
@@ -2934,25 +2938,28 @@ func (v *VFS) Rename(source, target string) error {
 		}
 	}
 	var aliasBackup string
+	var cleanupErr *renameCleanupError
 	if aliasTarget {
 		backupRel, bkErr := v.uniqueRenameBackupRel(v.ctx, targetActual)
 		if bkErr != nil {
 			v.writeMu.Unlock()
 			return fmt.Errorf("rename %s -> %s: prepare case-alias target backup: %w", oldActual, newRel, bkErr)
 		}
-		if err := v.backend.Rename(v.ctx, targetActual, backupRel); err != nil {
+		var backupCleanup *renameCleanupError
+		if err := v.backend.Rename(v.ctx, targetActual, backupRel); err != nil && !errors.As(err, &backupCleanup) {
 			v.writeMu.Unlock()
 			return fmt.Errorf("rename %s -> %s: backup case-alias target %s: %w", oldActual, newRel, targetActual, mapBackendError(err))
 		}
 		aliasBackup = backupRel
+		cleanupErr = backupCleanup
 	}
 
 	// Preserve the target's requested spelling (the destination might not
 	// exist yet); only the source needs canonical case.
 	v.renameState.Store(&renameState{seq: renameGen, active: true, moving: true})
 	renameErr := v.backend.Rename(v.ctx, oldActual, newRel)
-	var cleanupErr *renameCleanupError
-	if renameErr != nil && !errors.As(renameErr, &cleanupErr) {
+	var renameCleanup *renameCleanupError
+	if renameErr != nil && !errors.As(renameErr, &renameCleanup) {
 		if aliasBackup != "" {
 			restoreCtx, cancelRestore := context.WithTimeout(context.WithoutCancel(v.ctx), 30*time.Second)
 			restoreErr := v.backend.Rename(restoreCtx, aliasBackup, targetActual)
@@ -2960,12 +2967,22 @@ func (v *VFS) Rename(source, target string) error {
 			if restoreErr != nil {
 				var restoreCleanup *renameCleanupError
 				if errors.As(restoreErr, &restoreCleanup) {
+					v.invalidateSubtree(oldActual)
 					v.invalidateSubtree(targetActual)
 					v.invalidateSubtree(aliasBackup)
 					v.invalidateSubtree(newRel)
 					v.writeMu.Unlock()
 					return fmt.Errorf("rename %s -> %s: %w (restore case-alias target completed with cleanup error: %w)", oldActual, newRel, mapBackendError(renameErr), restoreCleanup.Err)
 				}
+				discarded := make(map[*writeSession]bool)
+				for _, session := range targetSessions {
+					if sourceSet[session.s] || discarded[session.s] {
+						continue
+					}
+					discarded[session.s] = true
+					v.discardSessionLocked(session.s)
+				}
+				v.publishWriteViewLocked()
 				v.invalidateSubtree(oldActual)
 				v.invalidateSubtree(newRel)
 				v.invalidateSubtree(targetActual)
@@ -2973,13 +2990,24 @@ func (v *VFS) Rename(source, target string) error {
 				v.writeMu.Unlock()
 				return fmt.Errorf("rename %s -> %s: %w (restore case-alias target failed; backup retained at %s: %w)", oldActual, newRel, mapBackendError(renameErr), aliasBackup, mapBackendError(restoreErr))
 			}
+			v.invalidateSubtree(oldActual)
+			v.invalidateSubtree(newRel)
+			v.invalidateSubtree(targetActual)
+			v.invalidateSubtree(aliasBackup)
 		}
 		v.writeMu.Unlock()
 		return mapBackendError(renameErr)
 	}
+	if renameCleanup != nil {
+		if cleanupErr != nil {
+			cleanupErr = &renameCleanupError{Err: errors.Join(cleanupErr.Err, renameCleanup.Err)}
+		} else {
+			cleanupErr = renameCleanup
+		}
+	}
 	if aliasBackup != "" {
 		removeCtx, cancelRemove := context.WithTimeout(context.WithoutCancel(v.ctx), 30*time.Second)
-		removeErr := v.backend.Remove(removeCtx, aliasBackup)
+		removeErr := v.removeBackupTree(removeCtx, aliasBackup)
 		cancelRemove()
 		if removeErr != nil {
 			aliasErr := fmt.Errorf("rename succeeded but removing case-alias target backup %s failed: %w", aliasBackup, removeErr)
@@ -2991,9 +3019,7 @@ func (v *VFS) Rename(source, target string) error {
 		}
 	}
 
-	sourceSet := make(map[*writeSession]bool, len(sourceSessions))
 	for _, session := range sourceSessions {
-		sourceSet[session.s] = true
 		suffix := strings.TrimPrefix(session.key, oldActual)
 		newKey := newRel + suffix
 		if v.writes[session.key] == session.s {
@@ -3017,6 +3043,9 @@ func (v *VFS) Rename(source, target string) error {
 	if targetActual != newRel {
 		v.invalidateSubtree(targetActual)
 	}
+	if aliasBackup != "" {
+		v.invalidateSubtree(aliasBackup)
+	}
 	v.publishWriteViewLocked()
 	// Release writeMu before touching read handles: a read holding f.mu may
 	// be waiting for writeMu.RLock in its metadata refresh path.
@@ -3039,7 +3068,7 @@ func (v *VFS) uniqueRenameBackupRel(ctx context.Context, target string) (string,
 	for i := 0; i < 32; i++ {
 		name := fmt.Sprintf(".openlist-rename-%s-%d-%d", short, time.Now().UnixNano(), i)
 		rel := relFromParts(parent, name)
-		if v.writes[rel] != nil || len(v.sessionsUnderLocked(rel)) > 0 {
+		if v.writes[rel] != nil || v.opening[rel] != nil || len(v.sessionsUnderLocked(rel)) > 0 {
 			continue
 		}
 		if _, err := v.backend.Stat(ctx, rel); errors.Is(err, os.ErrNotExist) {
@@ -3049,6 +3078,26 @@ func (v *VFS) uniqueRenameBackupRel(ctx context.Context, target string) (string,
 		}
 	}
 	return "", errors.New("could not allocate a unique rename backup name")
+}
+
+func (v *VFS) removeBackupTree(ctx context.Context, rel string) error {
+	e, err := v.backend.Stat(ctx, rel)
+	if err != nil {
+		return err
+	}
+	if !e.IsDir {
+		return v.backend.Remove(ctx, rel)
+	}
+	entries, err := v.backend.List(ctx, rel)
+	if err != nil {
+		return err
+	}
+	for _, child := range entries {
+		if err := v.removeBackupTree(ctx, relFromParts(rel, child.Name)); err != nil {
+			return err
+		}
+	}
+	return v.backend.Remove(ctx, rel)
 }
 
 func (v *VFS) invalidateSubtree(rel string) {

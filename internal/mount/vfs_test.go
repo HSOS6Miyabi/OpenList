@@ -2066,10 +2066,14 @@ type renameFaultBackend struct {
 	*memBackend
 	failSource  bool
 	failRestore bool
+	sourceHook  func()
 }
 
 func (b *renameFaultBackend) Rename(ctx context.Context, oldRel, newRel string) error {
 	if b.failSource && oldRel == "bar" && newRel == "FOO" {
+		if b.sourceHook != nil {
+			b.sourceHook()
+		}
 		return errRenameSource
 	}
 	if b.failRestore && strings.HasPrefix(oldRel, ".openlist-rename-") && newRel == "foo" {
@@ -2319,6 +2323,13 @@ func TestVFSRenameCaseAliasRollbackFailureInvalidatesCaches(t *testing.T) {
 	if _, err := v.listDir(v.ctx, "."); err != nil {
 		t.Fatal(err)
 	}
+	target, err := v.OpenFile("/foo", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, werr := target.WriteAt([]byte("dirty-target"), 0); n != 12 || werr != nil {
+		t.Fatalf("target write = %d, %v", n, werr)
+	}
 	err = v.Rename("/bar", "/FOO")
 	if !errors.Is(err, errRenameSource) || !errors.Is(err, errRenameRestore) {
 		t.Fatalf("rename rollback failure = %v; want both source and restore errors", err)
@@ -2343,6 +2354,126 @@ func TestVFSRenameCaseAliasRollbackFailureInvalidatesCaches(t *testing.T) {
 	}
 	if !foundBar || !foundBackup || foundFoo {
 		t.Fatalf("listDir after failed restore = %+v; want bar and hidden backup, not foo/FOO", entries)
+	}
+	if err := target.Close(); err != nil {
+		t.Fatal(err)
+	}
+	mb.mu.Lock()
+	_, fooRecreated := mb.files["foo"]
+	_, backupStill := mb.files["bar"]
+	backupCount := 0
+	for key := range mb.files {
+		if strings.HasPrefix(key, ".openlist-rename-") {
+			backupCount++
+		}
+	}
+	mb.mu.Unlock()
+	if fooRecreated || !backupStill || backupCount != 1 {
+		t.Fatalf("after closing rolled-back target session: foo=%v bar=%v backups=%d; want no foo, bar present, one backup", fooRecreated, backupStill, backupCount)
+	}
+}
+
+func TestVFSRenameCaseAliasRollbackSuccessInvalidatesCaches(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["foo"] = []byte("old-target")
+	mb.files["bar"] = []byte("source")
+	fb := &renameFaultBackend{memBackend: mb, failSource: true}
+	eff := testEffective(CacheModeOff, t.TempDir())
+	eff.AttrTimeout = time.Hour
+	eff.DirCacheTime = time.Hour
+	v, err := NewVFS(fb, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	fb.sourceHook = func() {
+		close(entered)
+		<-release
+	}
+	renameDone := make(chan error, 1)
+	go func() { renameDone <- v.Rename("/bar", "/FOO") }()
+	<-entered
+	// Clear metadata caches while the alias target is parked under the hidden
+	// backup name so a concurrent listing caches that transient state.
+	v.clearMeta()
+	transient, err := v.listDir(v.ctx, ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundTransientBackup := false
+	for _, entry := range transient {
+		if strings.HasPrefix(entry.Name, ".openlist-rename-") {
+			foundTransientBackup = true
+		}
+	}
+	if !foundTransientBackup {
+		close(release)
+		t.Fatalf("transient listing did not observe hidden backup: %+v", transient)
+	}
+	close(release)
+	if err := <-renameDone; !errors.Is(err, errRenameSource) || errors.Is(err, errRenameRestore) {
+		t.Fatalf("source rename failure with successful rollback = %v", err)
+	}
+	if _, err := v.Stat("/foo"); err != nil {
+		t.Fatalf("Stat(/foo) after successful rollback = %v", err)
+	}
+	entries, err := v.listDir(v.ctx, ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundFoo, foundBar, foundBackup := false, false, false
+	for _, entry := range entries {
+		switch {
+		case entry.Name == "foo":
+			foundFoo = true
+		case entry.Name == "bar":
+			foundBar = true
+		case strings.HasPrefix(entry.Name, ".openlist-rename-"):
+			foundBackup = true
+		}
+	}
+	if !foundFoo || !foundBar || foundBackup {
+		t.Fatalf("listDir after successful rollback = %+v; want foo and bar without backup", entries)
+	}
+}
+
+func TestVFSRenameReplacesCaseAliasDirectoryTarget(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.dirs["foo"] = true
+	mb.files["foo/old.txt"] = []byte("old-target")
+	mb.dirs["foo/sub"] = true
+	mb.dirs["bar"] = true
+	mb.files["bar/source.txt"] = []byte("source")
+	v, err := NewVFS(mb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	if err := v.Rename("/bar", "/FOO"); err != nil {
+		t.Fatalf("rename directory onto case alias target: %v", err)
+	}
+	mb.mu.Lock()
+	_, oldFooDir := mb.dirs["foo"]
+	_, oldFooChild := mb.files["foo/old.txt"]
+	_, newFooDir := mb.dirs["FOO"]
+	_, newFooChild := mb.files["FOO/source.txt"]
+	_, barDir := mb.dirs["bar"]
+	leftovers := 0
+	for key := range mb.files {
+		if strings.HasPrefix(key, ".openlist-rename-") {
+			leftovers++
+		}
+	}
+	for key := range mb.dirs {
+		if strings.HasPrefix(key, ".openlist-rename-") {
+			leftovers++
+		}
+	}
+	mb.mu.Unlock()
+	if oldFooDir || oldFooChild || !newFooDir || !newFooChild || barDir || leftovers != 0 {
+		t.Fatalf("directory alias replacement: oldFoo=%v/%v newFoo=%v/%v bar=%v leftovers=%d", oldFooDir, oldFooChild, newFooDir, newFooChild, barDir, leftovers)
 	}
 }
 
