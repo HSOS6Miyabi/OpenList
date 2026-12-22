@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -126,7 +127,10 @@ func TestValidateMountCacheDirMissingVolumeRoot(t *testing.T) {
 		t.Skip("volume-root absence is Windows-specific")
 	}
 	missing := ""
-	for drive := 'Z'; drive >= 'D'; drive-- {
+	for drive := 'Z'; drive >= 'A'; drive-- {
+		if drive == 'C' {
+			continue
+		}
 		root := string(drive) + `:\`
 		if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
 			missing = root
@@ -136,8 +140,12 @@ func TestValidateMountCacheDirMissingVolumeRoot(t *testing.T) {
 	if missing == "" {
 		t.Skip("no absent drive letter available")
 	}
-	if err := validateMountCacheDir(filepath.Join(missing, "cache")); err == nil {
+	err := validateMountCacheDir(filepath.Join(missing, "cache"))
+	if err == nil {
 		t.Fatalf("cache path under missing volume root %q was accepted", missing)
+	}
+	if !strings.Contains(err.Error(), "does not exist") || !strings.Contains(err.Error(), missing) {
+		t.Fatalf("missing volume root error = %v; want root %q does not exist", err, missing)
 	}
 }
 
