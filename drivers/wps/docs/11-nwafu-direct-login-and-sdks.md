@@ -21,6 +21,8 @@
 
 完整逐请求说明和可运行原型见临时资料 `Temp\nwafu-login-spec\spec.md`、`final_flow.py`（不入库真实凭据）。原原型多次 live 通过。注意：同一账号短时间多客户端并发登录会触发 CAS 账号冻结/图形验证码；冻结不是代码错误，需等待解冻/串行登录。
 
+**2026-12-22 10:49–10:51 最终复核**：CAS 风控冷却后，Rust SDK NWAFU 示例直登成功；CloudSync release `wps-inspect` 在无 Cookie、仅配置环境凭据时自动登录成功，并在故意提供失效 Cookie 时自动完成完整 NWAFU 重登后成功；Java SDK `NwafuLoginExample` 也直登成功（`userId=1662033382`, `Spaces=4`）。Go/Java/Rust 三条直登路径均完成 live 验证。
+
 ## OpenList Go 实现
 
 - `meta.go` 新增 `nwafu_username`、`nwafu_password`(secret)、`nwafu_totp_secret`(secret)；Cookie 可选，未配置 NWAFU 时行为不变。
