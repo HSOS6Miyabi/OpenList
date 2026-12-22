@@ -1845,6 +1845,62 @@ func TestVFSNamespaceOpsWaitForBlockedRemove(t *testing.T) {
 	}
 }
 
+func TestVFSNamespaceOpsAfterCloseDoNotMutate(t *testing.T) {
+	for _, kind := range []string{"remove", "rename"} {
+		t.Run(kind, func(t *testing.T) {
+			mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+			mb.dirs["dir"] = true
+			mb.files["dir/victim"] = []byte("data")
+			mb.files["x"] = []byte("x")
+			bb := &blockingListBeforeBackend{memBackend: mb, blockRel: "dir", started: make(chan struct{}), release: make(chan struct{})}
+			eff := testEffective(CacheModeOff, t.TempDir())
+			eff.AttrTimeout = 0
+			eff.DirCacheTime = 0
+			v, err := NewVFS(bb, eff)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var releaseOnce sync.Once
+			release := func() { releaseOnce.Do(func() { close(bb.release) }) }
+			defer release()
+			opDone := make(chan error, 1)
+			if kind == "remove" {
+				go func() { opDone <- v.Remove("/dir/victim") }()
+			} else {
+				go func() { opDone <- v.Rename("/x", "/dir/y") }()
+			}
+			select {
+			case <-bb.started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("operation did not reach blocked lookup")
+			}
+			closeDone := make(chan error, 1)
+			go func() { closeDone <- v.Close() }()
+			select {
+			case err := <-closeDone:
+				if err != nil {
+					t.Fatalf("Close: %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				release()
+				t.Fatal("Close blocked behind a namespace operation still in lookup")
+			}
+			release()
+			if err := <-opDone; !errors.Is(err, os.ErrClosed) {
+				t.Fatalf("%s after Close = %v, want os.ErrClosed", kind, err)
+			}
+			mb.mu.Lock()
+			_, victim := mb.files["dir/victim"]
+			_, x := mb.files["x"]
+			_, y := mb.files["dir/y"]
+			mb.mu.Unlock()
+			if !victim || !x || y {
+				t.Fatalf("post-Close namespace mutated: victim=%v x=%v dir/y=%v", victim, x, y)
+			}
+		})
+	}
+}
+
 type blockingCreateBackend struct {
 	*memBackend
 	blockRel string

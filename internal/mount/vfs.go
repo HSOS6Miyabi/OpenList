@@ -2761,6 +2761,9 @@ func (v *VFS) Mkdir(name string, perm os.FileMode) error {
 	// O_CREATE write cannot install a regular-file session for this path.
 	v.writeMu.Lock()
 	defer v.writeMu.Unlock()
+	if v.closed.Load() {
+		return os.ErrClosed
+	}
 	if _, _, err := v.lookup(v.ctx, rel); err == nil {
 		return os.ErrExist
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -2805,6 +2808,9 @@ func (v *VFS) Remove(name string) error {
 	}
 	v.writeMu.Lock()
 	defer v.writeMu.Unlock()
+	if v.closed.Load() {
+		return os.ErrClosed
+	}
 	sessions := v.sessionsUnderLocked(actual)
 	removeErr := mapBackendError(v.backend.Remove(v.ctx, actual))
 	if removeErr != nil {
@@ -2876,6 +2882,10 @@ func (v *VFS) Rename(source, target string) error {
 	// close cannot recreate the old path. Any staging session that belonged to
 	// an existing destination is discarded once the rename replaces it.
 	v.writeMu.Lock()
+	if v.closed.Load() {
+		v.writeMu.Unlock()
+		return os.ErrClosed
+	}
 	sourceSessions := v.sessionsUnderLocked(oldActual)
 	for _, session := range sourceSessions {
 		if err := session.s.sync(); err != nil {
