@@ -139,6 +139,7 @@ type rangeBlockEntry struct {
 	lastUsed time.Time
 	pins     int
 	removed  bool
+	file     *os.File
 	lruElem  *list.Element
 	expElem  *list.Element
 }
@@ -439,6 +440,16 @@ func (c *rangeCache) Close() error {
 		// removing files they may still be reading.
 		c.wg.Wait()
 		c.readWG.Wait()
+		c.mu.Lock()
+		for _, ks := range c.keys {
+			for _, e := range ks.blocks {
+				if e.file != nil {
+					_ = e.file.Close()
+					e.file = nil
+				}
+			}
+		}
+		c.mu.Unlock()
 		if err := os.RemoveAll(c.dir); err != nil {
 			c.closeErr = fmt.Errorf("mount: range cache: remove session directory: %w", err)
 		} else {
@@ -517,6 +528,10 @@ func (c *rangeCache) removeEntryLocked(e *rangeBlockEntry) string {
 	}
 	c.totalSize -= e.length
 	if e.pins == 0 {
+		if e.file != nil {
+			_ = e.file.Close()
+			e.file = nil
+		}
 		return e.path
 	}
 	return ""
@@ -793,7 +808,7 @@ func (c *rangeCache) readBlock(ctx context.Context, hash string, size, blockIdx 
 			return 0, err
 		}
 		if entry != nil {
-			rerr := readEntryAt(entry.path, entry.length, blockOff, dst)
+			rerr := c.readEntry(entry, blockOff, dst)
 			if rerr == nil {
 				c.unpinEntry(entry)
 				return len(dst), nil
@@ -835,34 +850,61 @@ func (c *rangeCache) readBlock(ctx context.Context, hash string, size, blockIdx 
 	return 0, fmt.Errorf("mount: range cache: block %d: %w", blockIdx, lastErr)
 }
 
-// readEntryAt reads len(dst) bytes at off from a cached block file. Before
-// reading it verifies that the file still has exactly the expected length so
-// a truncated or externally replaced file is treated as a miss rather than
-// being silently served.
-func readEntryAt(path string, expectedLen int64, off int, dst []byte) error {
-	f, err := os.Open(path)
+// entryFile returns a cached read-only handle for an entry, opening and
+// validating the block file once. The caller must hold a pin on the entry;
+// removal closes cached handles only after the last pin is released.
+func (c *rangeCache) entryFile(entry *rangeBlockEntry) (*os.File, error) {
+	c.mu.Lock()
+	f := entry.file
+	c.mu.Unlock()
+	if f != nil {
+		// Revalidate the cached handle so in-place truncation or replacement
+		// is still reported as corruption; avoids open/close per hit.
+		fi, statErr := f.Stat()
+		if statErr != nil {
+			return nil, statErr
+		}
+		if fi.Size() != entry.length {
+			return nil, fmt.Errorf("cached block file size %d, want %d", fi.Size(), entry.length)
+		}
+		return f, nil
+	}
+	f, err := os.Open(entry.path)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	fi, statErr := f.Stat()
 	if statErr != nil {
 		_ = f.Close()
-		return statErr
+		return nil, statErr
 	}
-	if fi.Size() != expectedLen {
+	if fi.Size() != entry.length {
 		_ = f.Close()
-		return fmt.Errorf("cached block file size %d, want %d", fi.Size(), expectedLen)
+		return nil, fmt.Errorf("cached block file size %d, want %d", fi.Size(), entry.length)
+	}
+	c.mu.Lock()
+	if entry.file == nil {
+		entry.file = f
+		c.mu.Unlock()
+		return f, nil
+	}
+	existing := entry.file
+	c.mu.Unlock()
+	_ = f.Close()
+	return existing, nil
+}
+
+func (c *rangeCache) readEntry(entry *rangeBlockEntry, off int, dst []byte) error {
+	f, err := c.entryFile(entry)
+	if err != nil {
+		return err
 	}
 	n, rerr := f.ReadAt(dst, int64(off))
-	cerr := f.Close()
 	if n == len(dst) {
 		return nil
 	}
 	if rerr != nil {
 		return rerr
-	}
-	if cerr != nil {
-		return cerr
 	}
 	return io.ErrUnexpectedEOF
 }
@@ -873,10 +915,16 @@ func (c *rangeCache) unpinEntry(e *rangeBlockEntry) {
 	c.mu.Lock()
 	e.pins--
 	var path string
+	var file *os.File
 	if e.pins == 0 && e.removed {
 		path = e.path
+		file = e.file
+		e.file = nil
 	}
 	c.mu.Unlock()
+	if file != nil {
+		_ = file.Close()
+	}
 	if path != "" {
 		c.removePaths([]string{path})
 		c.enforceBudget()

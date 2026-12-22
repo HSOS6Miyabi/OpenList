@@ -737,6 +737,43 @@ func TestRangeCacheCacheHitAndCorruptBlockRefetch(t *testing.T) {
 	}
 }
 
+func TestRangeCacheCacheHitReusesOpenReadHandle(t *testing.T) {
+	const block = int64(16)
+	c, _ := newRCTestCache(t, block, 0, 0)
+	content := rcTestContent(32)
+	src := newRCTestSource(content)
+	rcTestMustRead(t, c, "k", int64(len(content)), 0, int(block), src.fetch, 0)
+	entry := rcTestEntry(c, "k", 0)
+	if entry == nil {
+		t.Fatal("block 0 missing after first fetch")
+	}
+	// First cache hit opens and caches the block file handle.
+	rcTestMustRead(t, c, "k", int64(len(content)), 2, 8, src.fetch, 0)
+	c.mu.Lock()
+	first := entry.file
+	c.mu.Unlock()
+	if first == nil {
+		t.Fatal("cache hit did not retain a block file handle")
+	}
+	// A second cache hit must reuse the same open handle.
+	rcTestMustRead(t, c, "k", int64(len(content)), 5, 8, src.fetch, 0)
+	c.mu.Lock()
+	second := entry.file
+	c.mu.Unlock()
+	if second != first {
+		t.Fatal("second cache hit reopened block file instead of reusing handle")
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	c.mu.Lock()
+	closed := entry.file
+	c.mu.Unlock()
+	if closed != nil {
+		t.Fatal("cache Close did not release cached block file handle")
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Singleflight and cancellation
 // ---------------------------------------------------------------------------
