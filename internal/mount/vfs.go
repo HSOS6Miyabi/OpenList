@@ -332,6 +332,8 @@ func (v *VFS) retryClosePendingFlush(deferPending bool) error {
 	}
 	v.writeMu.Lock()
 	defer v.writeMu.Unlock()
+	flushCtx, cancelFlush := context.WithTimeout(context.WithoutCancel(v.ctx), 30*time.Second)
+	defer cancelFlush()
 	var errs []error
 	for s := range v.closePendingFlush {
 		s.mu.Lock()
@@ -348,10 +350,11 @@ func (v *VFS) retryClosePendingFlush(deferPending bool) error {
 			}
 		}
 		s.mu.Unlock()
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(v.ctx), 30*time.Second)
-		err := s.syncContext(ctx)
-		cancel()
+		err := s.syncContext(flushCtx)
 		if err != nil {
+			if flushCtx.Err() != nil {
+				err = errors.Join(err, flushCtx.Err())
+			}
 			s.mu.Lock()
 			if s.f != nil {
 				_ = s.f.Close()
