@@ -793,24 +793,20 @@ func (c *rangeCache) evictForLocked(need int64) (paths []string, emptied []*rang
 	if c.maxSize <= 0 {
 		return nil, nil
 	}
-	for c.totalSize+c.orphanSize+need > c.maxSize {
-		var victim *rangeBlockEntry
-		for f := c.lru.Front(); f != nil; f = f.Next() {
-			e := f.Value.(*rangeBlockEntry)
-			if e.pins == 0 {
-				victim = e
-				break
+	// Walk the LRU once instead of restarting from the front after every
+	// eviction; otherwise a pinned prefix is rescanned for each victim.
+	for f := c.lru.Front(); f != nil && c.totalSize+c.orphanSize+need > c.maxSize; {
+		next := f.Next()
+		e := f.Value.(*rangeBlockEntry)
+		if e.pins == 0 {
+			if p := c.removeEntryLocked(e); p != "" {
+				paths = append(paths, p)
+			}
+			if len(e.ks.blocks) == 0 {
+				emptied = append(emptied, e.ks)
 			}
 		}
-		if victim == nil {
-			break
-		}
-		if p := c.removeEntryLocked(victim); p != "" {
-			paths = append(paths, p)
-		}
-		if len(victim.ks.blocks) == 0 {
-			emptied = append(emptied, victim.ks)
-		}
+		f = next
 	}
 	return paths, emptied
 }

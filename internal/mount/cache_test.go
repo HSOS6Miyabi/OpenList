@@ -1787,6 +1787,37 @@ func TestRangeCacheEvictionWhileFlightInProgress(t *testing.T) {
 	}
 }
 
+func TestRangeCacheEvictSkipsPinnedPrefixAndRemovesMultipleVictims(t *testing.T) {
+	const block = int64(16)
+	content := rcTestContent(4 * int(block))
+	size := int64(len(content))
+	src := newRCTestSource(content)
+	c, _ := newRCTestCache(t, block, 4*block, 0)
+	for off := int64(0); off < size; off += block {
+		rcTestMustRead(t, c, "k", size, off, int(block), src.fetch, 0)
+	}
+	e0, e1 := rcTestEntry(c, "k", 0), rcTestEntry(c, "k", 1)
+	if e0 == nil || e1 == nil {
+		t.Fatal("blocks 0/1 not cached")
+	}
+	c.mu.Lock()
+	e0.pins++
+	e1.pins++
+	paths, _ := c.evictForLocked(2 * block)
+	c.mu.Unlock()
+	c.removePaths(paths)
+	if rcTestEntry(c, "k", 0) != e0 || rcTestEntry(c, "k", 1) != e1 {
+		t.Fatal("pinned prefix was evicted")
+	}
+	if rcTestEntry(c, "k", 2) != nil || rcTestEntry(c, "k", 3) != nil {
+		t.Fatal("unpinned LRU victims survived eviction")
+	}
+	total, entries, _ := rcTestCacheState(c)
+	if total != 2*block || entries != 2 {
+		t.Fatalf("cache after multi-victim eviction: total=%d entries=%d, want %d/2", total, entries, 2*block)
+	}
+}
+
 func TestRangeCacheMaxAgeExpiry(t *testing.T) {
 	const block = int64(16)
 	content := rcTestContent(3 * int(block))
