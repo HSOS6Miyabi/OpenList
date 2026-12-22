@@ -2484,6 +2484,33 @@ func TestVFSRenameOverwriteKeepsOpenTargetHandlesUsable(t *testing.T) {
 	}
 }
 
+func TestVFSCloseCleansRenameDiscardedHandleStaging(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["src.txt"] = []byte("SOURCE")
+	mb.files["dst.txt"] = []byte("TARGET")
+	v, err := NewVFS(mb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst, err := v.OpenFile("/dst.txt", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stagingPath := dst.(*vfsFile).session.path
+	if err := v.Rename("/src.txt", "/dst.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Close(); err != nil {
+		t.Fatalf("VFS.Close: %v", err)
+	}
+	if _, err := os.Stat(stagingPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rename-discarded staging path after VFS.Close: %v; want not exist", err)
+	}
+	if err := dst.Close(); err != nil {
+		t.Fatalf("late handle Close after VFS.Close: %v", err)
+	}
+}
+
 func TestVFSStagingCleanupFailureDeferredToClose(t *testing.T) {
 	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
 	v, err := NewVFS(mb, testEffective(CacheModeOff, t.TempDir()))

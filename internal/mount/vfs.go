@@ -156,6 +156,7 @@ type VFS struct {
 	closeBackendAttempted   bool
 	closeBackendErr         error
 	testCloseFlushTimeout   time.Duration
+	discardedWrites         map[*writeSession]struct{}
 }
 
 // NewVFS builds a portable filesystem over backend. opts must be the result
@@ -275,6 +276,19 @@ func (v *VFS) Close() error {
 				v.closeRetryMu.Unlock()
 			}
 			s.mu.Unlock()
+		}
+		for s := range v.discardedWrites {
+			s.mu.Lock()
+			if s.f != nil {
+				_ = s.f.Close()
+				s.f = nil
+			}
+			path := s.path
+			s.mu.Unlock()
+			if path != "" {
+				v.cleanupStagingPath(path)
+			}
+			delete(v.discardedWrites, s)
 		}
 		v.writes = make(map[string]*writeSession)
 		v.publishWriteViewLocked()
@@ -2436,6 +2450,10 @@ func (v *VFS) discardRenameTargetSessionLocked(s *writeSession) {
 			v.cleanupStagingPath(path)
 		}
 	} else {
+		if v.discardedWrites == nil {
+			v.discardedWrites = make(map[*writeSession]struct{})
+		}
+		v.discardedWrites[s] = struct{}{}
 		s.mu.Unlock()
 	}
 	for key, current := range v.writes {
@@ -2477,6 +2495,7 @@ func (v *VFS) releaseWrite(s *writeSession, upload bool) error {
 	remaining := s.refs.Add(-1)
 	if s.discarded {
 		if remaining <= 0 {
+			delete(v.discardedWrites, s)
 			if s.f != nil {
 				_ = s.f.Close()
 				s.f = nil
