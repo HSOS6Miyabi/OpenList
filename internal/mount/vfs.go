@@ -1650,24 +1650,6 @@ func (v *VFS) noteUnknownRangeIdentity(rel string, e Entry) {
 	v.cacheKeyMu.Unlock()
 }
 
-// seedUnknownRangeIdentity records an identity only when none was observed
-// yet, so stale cached opens cannot overwrite a newer fresh observation.
-func (v *VFS) seedUnknownRangeIdentity(rel string, e Entry) {
-	if v.rangeCache == nil {
-		return
-	}
-	ident := unknownRangeIdentity{id: e.ID, name: e.Name, modTime: e.ModTime.UnixNano(), isDir: e.IsDir}
-	v.cacheKeyMu.Lock()
-	if v.unknownRangeIdent == nil {
-		v.unknownRangeIdent = make(map[string]unknownRangeIdentity)
-	}
-	if _, seen := v.unknownRangeIdent[rel]; !seen {
-		v.unknownRangeIdent[rel] = ident
-	}
-	v.pruneRangeCacheKeysLocked(rel)
-	v.cacheKeyMu.Unlock()
-}
-
 func (v *VFS) readAt(ctx context.Context, rel string, e Entry, off int64, p []byte, direct *directReadBuf) (int, error) {
 	if off < 0 {
 		return 0, invalidOperation("mount: negative read offset %d", off)
@@ -1880,7 +1862,10 @@ func (v *VFS) openFileRel(rel string, flag int, perm os.FileMode) (File, error) 
 			// unknown-size identity; a stale cached open must not roll it back.
 			v.noteUnknownRangeIdentity(actual, e)
 		} else {
-			v.seedUnknownRangeIdentity(actual, e)
+			// Cached unknown-size metadata may be newer than the identity
+			// recorded by an older OpenFile; reconcile it so stale blocks are
+			// invalidated instead of being served forever.
+			v.noteUnknownRangeIdentity(actual, e)
 		}
 	}
 	return v.trackFileHandle(&vfsFile{v: v, rel: actual, entry: e, info: info, allowRead: allowRead, allowWrite: false,
@@ -2433,7 +2418,7 @@ func (f *vfsFile) refreshReadMetadataLocked() {
 			// freshest observed identity and invalidate only when it changed.
 			f.v.noteUnknownRangeIdentity(actual, e)
 		} else {
-			f.v.seedUnknownRangeIdentity(actual, e)
+			f.v.noteUnknownRangeIdentity(actual, e)
 		}
 	}
 }

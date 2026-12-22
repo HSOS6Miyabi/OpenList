@@ -825,6 +825,9 @@ func mapHTTPStatusError(code int, err error) error {
 // by an upstream/body token later in the message.
 func httpStatusFromErrorText(text string) int {
 	msg := strings.ToLower(text)
+	if reason, ok := osErrorReason(msg); ok {
+		msg = reason
+	}
 	msg = strings.ReplaceAll(stripURLSpans(msg), "|", " ")
 	bestPos, bestCode := len(msg)+1, 0
 	consider := func(pos, code int) {
@@ -869,6 +872,29 @@ func httpStatusFromErrorText(text string) int {
 	return bestCode
 }
 
+// osErrorReason avoids treating status-shaped path components as HTTP status
+// tokens: for os.PathError-style messages only the reason after the final
+// ": " is classified.
+func osErrorReason(msg string) (string, bool) {
+	for _, verb := range []string{"open ", "stat ", "lstat ", "read ", "write ", "remove ", "rename ", "mkdir ", "chdir ", "access ", "create "} {
+		for search := 0; ; {
+			i := strings.Index(msg[search:], verb)
+			if i < 0 {
+				break
+			}
+			i += search
+			if i == 0 || strings.HasSuffix(msg[:i], ": ") {
+				if last := strings.LastIndex(msg, ": "); last >= i {
+					return msg[last+2:], true
+				}
+				break
+			}
+			search = i + 1
+		}
+	}
+	return "", false
+}
+
 func stripURLSpans(text string) string {
 	var out strings.Builder
 	for i := 0; i < len(text); {
@@ -898,15 +924,10 @@ func stripURLSpans(text string) string {
 			}
 			if c == ',' && (strings.HasPrefix(text[j+1:], "status") || strings.HasPrefix(text[j+1:], "code")) {
 				// A comma can be a query-list separator (fields=status,code=500)
-				// or a real delimiter before an adjacent status token. Only
-				// end the URL here when no other status token follows the next
-				// whitespace outside the URL.
-				tail := text[j+1:]
-				keepInURL := false
-				if ws := strings.IndexAny(tail, " \t\n\r"); ws >= 0 {
-					keepInURL = httpStatusFromErrorText(tail[ws:]) != 0
-				}
-				if !keepInURL {
+				// or a delimiter before an adjacent status token. Only end the
+				// URL when the rest of the token has no prose/whitespace, as in
+				// "...?status=404,status:403"; otherwise keep it inside the URL.
+				if !strings.ContainsAny(text[j+1:], " \t\n\r") {
 					break
 				}
 			}

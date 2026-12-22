@@ -805,6 +805,8 @@ func TestMapBackendErrorHTTPStatusAndTextBoundaries(t *testing.T) {
 		"open /mnt/403 Forbidden/file: no such file or directory",
 		"open /mnt/no such file or directory.txt: input/output error",
 		"open /mnt/code=403 notes.txt: input/output error",
+		`Get "https://example.com/download?fields=status,code=404": dial tcp: connection refused`,
+		"get size from url https://example.com/download?fields=status,code=403 failed: connection reset",
 		"code: 404abc",
 	} {
 		if mapped := mapBackendError(errors.New(msg)); errors.Is(mapped, os.ErrPermission) {
@@ -822,6 +824,8 @@ func TestMapBackendErrorHTTPStatusAndTextBoundaries(t *testing.T) {
 		"open /mnt/code:404/notes.txt: permission denied",
 		"open /mnt/code:404.txt: permission denied",
 		"open /mnt/status=404 notes.txt: permission denied",
+		"open status=404 notes.txt: permission denied",
+		"open 404 Not Found notes.txt: permission denied",
 	} {
 		if mapped := mapBackendError(errors.New(msg)); !errors.Is(mapped, os.ErrPermission) {
 			t.Fatalf("path status token masked permission for %q: %v", msg, mapped)
@@ -905,5 +909,17 @@ func TestMapBackendErrorHTTPStatusAndTextBoundaries(t *testing.T) {
 	}
 	if isRangeNotSatisfiable(errors.New("open /mnt/status=416 report.bin: input/output error")) {
 		t.Fatal("status=416 filename misclassified as range-not-satisfiable")
+	}
+	if isRangeNotSatisfiable(errors.New("open status=416 report.bin: input/output error")) {
+		t.Fatal("relative status=416 filename misclassified as range-not-satisfiable")
+	}
+	for _, msg := range []string{
+		`Get "https://example.com/download?fields=status,code=404": dial tcp: connection refused`,
+		"get size from url https://example.com/download?fields=status,code=403 failed: connection reset",
+	} {
+		mapped := mapBackendError(errors.New(msg))
+		if errors.Is(mapped, os.ErrNotExist) || errors.Is(mapped, os.ErrPermission) {
+			t.Fatalf("URL query comma token leaked for %q: %v", msg, mapped)
+		}
 	}
 }

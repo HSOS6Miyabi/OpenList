@@ -2530,6 +2530,42 @@ func TestVFSUnknownSizeStatAfterCloseMapsContextCanceledToErrClosed(t *testing.T
 	}
 }
 
+func TestVFSUnknownSizeCachedMetadataIdentityChangeInvalidatesBlocks(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["f"] = []byte("AAAA")
+	eff := testEffective(CacheModeFull, t.TempDir())
+	eff.AttrTimeout = 40 * time.Millisecond
+	eff.DirCacheTime = 40 * time.Millisecond
+	v, err := NewVFS(&unknownSizeBackend{memBackend: mb}, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	first, err := v.OpenFile("/f", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := io.ReadAll(first); err != nil || string(got) != "AAAA" {
+		t.Fatalf("initial unknown-size read = %q, %v", got, err)
+	}
+	time.Sleep(70 * time.Millisecond)
+	mb.mu.Lock()
+	mb.files["f"] = []byte("BBBBBB")
+	mb.mu.Unlock()
+	if _, err := v.Stat("/f"); err != nil {
+		t.Fatalf("fresh Stat after replacement: %v", err)
+	}
+	second, err := v.OpenFile("/f", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := io.ReadAll(second); err != nil || string(got) != "BBBBBB" {
+		t.Fatalf("unknown-size read after cached metadata identity change = %q, %v; want BBBBBB", got, err)
+	}
+	_ = first.Close()
+	_ = second.Close()
+}
+
 func TestRangeCacheClosedErrorWrapsErrClosed(t *testing.T) {
 	if !errors.Is(errRangeCacheClosed, os.ErrClosed) {
 		t.Fatalf("errRangeCacheClosed = %v, want errors.Is(os.ErrClosed)", errRangeCacheClosed)
