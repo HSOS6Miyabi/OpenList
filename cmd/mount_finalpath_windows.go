@@ -4,6 +4,7 @@ package cmd
 
 import (
 	"net"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -113,13 +114,19 @@ func normalizeWindowsUNCAuthority(path string) string {
 		return path
 	}
 	authority := rest[:slash]
-	bracket := ""
-	if strings.HasSuffix(authority, "]") {
-		bracket = "]"
-		authority = authority[:len(authority)-1]
+	bracketed := strings.HasPrefix(authority, "[") && strings.HasSuffix(authority, "]")
+	if bracketed {
+		authority = authority[1 : len(authority)-1]
 	}
-	if pct := strings.LastIndexByte(authority, '%'); pct >= 0 && pct+1 < len(authority) {
-		scope := authority[pct+1:]
+	host, zone := authority, ""
+	if pct := strings.LastIndexByte(authority, '%'); pct >= 0 {
+		host, zone = authority[:pct], authority[pct+1:]
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		host = addr.String()
+	}
+	if zone != "" {
+		scope := zone
 		allDigits := true
 		for i := 0; i < len(scope); i++ {
 			if scope[i] < '0' || scope[i] > '9' {
@@ -129,9 +136,13 @@ func normalizeWindowsUNCAuthority(path string) string {
 		}
 		if allDigits {
 			if n, err := strconv.ParseUint(scope, 10, 32); err == nil {
-				authority = authority[:pct+1] + strconv.FormatUint(n, 10)
+				zone = strconv.FormatUint(n, 10)
 			}
 		}
+		host += "%" + zone
 	}
-	return `\\` + authority + bracket + rest[slash:]
+	if bracketed {
+		host = "[" + host + "]"
+	}
+	return `\\` + host + rest[slash:]
 }

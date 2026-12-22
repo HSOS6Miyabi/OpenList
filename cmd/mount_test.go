@@ -384,6 +384,18 @@ func TestNormalizeWindowsFinalPath(t *testing.T) {
 	if got := normalizeWindowsUNCAuthority(`\\[fe80::1%00016]\D$\x`); got != `\\[fe80::1%16]\D$\x` {
 		t.Errorf("normalizeWindowsUNCAuthority padded scope = %q", got)
 	}
+	if got := normalizeWindowsUNCAuthority(`\\[fe80:0:0:0:31bf:9005:1879:4b3e%00016]\D$\x`); got != `\\[fe80::31bf:9005:1879:4b3e%16]\D$\x` {
+		t.Errorf("normalizeWindowsUNCAuthority expanded IPv6 = %q", got)
+	}
+	if got := normalizeWindowsUNCAuthority(`\\[0000:0000:0000:0000:0000:0000:0000:0001]\D$\x`); got != `\\[::1]\D$\x` {
+		t.Errorf("normalizeWindowsUNCAuthority expanded loopback = %q", got)
+	}
+	if got := normalizeWindowsUNCAuthority(`\\[fe80::192.168.1.1%16]\x`); got != `\\[fe80::c0a8:101%16]\x` {
+		t.Errorf("normalizeWindowsUNCAuthority IPv4-embedded = %q", got)
+	}
+	if got := normalizeWindowsLocalAdminShare(`\\[0000:0000:0000:0000:0000:0000:0000:0001]\D$\dir`); got != `D:\dir` {
+		t.Errorf("expanded loopback admin share normalized to %q", got)
+	}
 }
 
 func TestMountOptionsValidatedBeforeRemoteAccess(t *testing.T) {
