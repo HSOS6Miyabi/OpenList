@@ -109,6 +109,7 @@ type rangeCache struct {
 	// until deletion succeeds or a retry removes them.
 	removeFile    func(string) error
 	removed       map[string]removedCacheFile
+	failedRemoved map[string]struct{}
 	orphanSize    int64
 	orphanPending atomic.Bool
 	prefetchRefs  map[*rangeKeyState]int
@@ -246,22 +247,23 @@ func newRangeCache(dir string, blockSize, maxSize int64, maxAge time.Duration) (
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &rangeCache{
-		dir:          root,
-		blockSize:    blockSize,
-		maxSize:      maxSize,
-		maxAge:       maxAge,
-		now:          time.Now,
-		ctx:          ctx,
-		cancel:       cancel,
-		prefetchCh:   make(chan rangePrefetchTask, rangeCachePrefetchQueue),
-		keys:         make(map[string]*rangeKeyState),
-		lru:          list.New(),
-		expOrder:     list.New(),
-		inflight:     make(map[rangeFlightID]*rangeBlockFlight),
-		removed:      make(map[string]removedCacheFile),
-		prefetchRefs: make(map[*rangeKeyState]int),
-		removeFile:   os.Remove,
-		nextGen:      1,
+		dir:           root,
+		blockSize:     blockSize,
+		maxSize:       maxSize,
+		maxAge:        maxAge,
+		now:           time.Now,
+		ctx:           ctx,
+		cancel:        cancel,
+		prefetchCh:    make(chan rangePrefetchTask, rangeCachePrefetchQueue),
+		keys:          make(map[string]*rangeKeyState),
+		lru:           list.New(),
+		expOrder:      list.New(),
+		inflight:      make(map[rangeFlightID]*rangeBlockFlight),
+		removed:       make(map[string]removedCacheFile),
+		failedRemoved: make(map[string]struct{}),
+		prefetchRefs:  make(map[*rangeKeyState]int),
+		removeFile:    os.Remove,
+		nextGen:       1,
 	}
 	c.wg.Add(rangeCachePrefetchWorkers)
 	for i := 0; i < rangeCachePrefetchWorkers; i++ {
@@ -533,6 +535,7 @@ func (c *rangeCache) Close() error {
 		} else {
 			c.mu.Lock()
 			clear(c.removed)
+			clear(c.failedRemoved)
 			c.orphanSize = 0
 			c.orphanPending.Store(false)
 			c.mu.Unlock()
@@ -655,8 +658,8 @@ func (c *rangeCache) removePaths(paths []string) {
 		}
 	}
 	c.mu.Lock()
-	for p, info := range c.removed {
-		if info.failed && !seen[p] {
+	for p := range c.failedRemoved {
+		if !seen[p] {
 			if seen == nil {
 				seen = make(map[string]bool, len(paths))
 			}
@@ -675,6 +678,7 @@ func (c *rangeCache) removePaths(paths []string) {
 			c.mu.Lock()
 			if info, ok := c.removed[p]; ok {
 				delete(c.removed, p)
+				delete(c.failedRemoved, p)
 				if info.accounted {
 					c.orphanSize -= info.size
 					if c.orphanSize < 0 {
@@ -693,6 +697,7 @@ func (c *rangeCache) removePaths(paths []string) {
 				c.orphanSize += info.size
 			}
 			c.removed[p] = info
+			c.failedRemoved[p] = struct{}{}
 			c.orphanPending.Store(true)
 		}
 		c.mu.Unlock()
@@ -706,27 +711,9 @@ func (c *rangeCache) retryOrphans() {
 	if !c.orphanPending.Load() {
 		return
 	}
+	c.removePaths(nil)
 	c.mu.Lock()
-	hasFailed := false
-	for _, info := range c.removed {
-		if info.failed {
-			hasFailed = true
-			break
-		}
-	}
-	c.mu.Unlock()
-	if hasFailed {
-		c.removePaths(nil)
-	}
-	c.mu.Lock()
-	pending := false
-	for _, info := range c.removed {
-		if info.failed {
-			pending = true
-			break
-		}
-	}
-	c.orphanPending.Store(pending)
+	c.orphanPending.Store(len(c.failedRemoved) > 0)
 	c.mu.Unlock()
 }
 
@@ -1238,7 +1225,6 @@ func (c *rangeCache) commitBlock(fl *rangeBlockFlight, data []byte) {
 		return
 	}
 
-	now := c.now()
 	var paths []string
 	var emptied []*rangeKeyState
 	c.mu.Lock()
@@ -1249,6 +1235,7 @@ func (c *rangeCache) commitBlock(fl *rangeBlockFlight, data []byte) {
 		c.discardUnadmitted(final, dataLen)
 		return
 	}
+	now := c.now()
 	ks := fl.ks
 	pruneEmptied := func(includeCurrent bool) {
 		for _, ek := range emptied {
@@ -1313,10 +1300,9 @@ func (c *rangeCache) commitBlock(fl *rangeBlockFlight, data []byte) {
 	e.lruElem = c.lru.PushBack(e)
 	if c.maxAge > 0 {
 		e.expElem = c.expOrder.PushBack(e)
-		// cachedAt comes from c.now() sampled before c.mu was acquired, so
-		// concurrent admissions can arrive slightly out of timestamp order.
-		// Keep expOrder sorted by cachedAt so expireLocked may safely stop at
-		// the first still-valid entry.
+		// cachedAt is sampled under c.mu, so admissions are normally already in
+		// timestamp order; the backward walk still handles clock jumps.
+		// expireLocked may safely stop at the first still-valid entry.
 		for prev := e.expElem.Prev(); prev != nil; prev = e.expElem.Prev() {
 			if !prev.Value.(*rangeBlockEntry).cachedAt.After(e.cachedAt) {
 				break
