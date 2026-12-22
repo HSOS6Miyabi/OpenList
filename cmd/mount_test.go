@@ -1,8 +1,12 @@
 package cmd
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/OpenListTeam/OpenList/v4/internal/mount"
 )
 
 func TestParseMountSize(t *testing.T) {
@@ -54,5 +58,35 @@ func TestParseMountDuration(t *testing.T) {
 		if got, err := parseMountDuration(input); err == nil {
 			t.Errorf("parseMountDuration(%q) = %s, want error", input, got)
 		}
+	}
+}
+
+func TestValidateMountCacheDir(t *testing.T) {
+	dir := t.TempDir()
+	if err := validateMountCacheDir(dir); err != nil {
+		t.Fatalf("existing directory rejected: %v", err)
+	}
+	if err := validateMountCacheDir(filepath.Join(dir, "missing", "cache")); err != nil {
+		t.Fatalf("missing cache path with directory parent rejected: %v", err)
+	}
+	file := filepath.Join(dir, "cache-file")
+	if err := os.WriteFile(file, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateMountCacheDir(file); err == nil {
+		t.Fatal("existing cache file was accepted")
+	}
+	if err := validateMountCacheDir(filepath.Join(file, "cache")); err == nil {
+		t.Fatal("cache path under a non-directory ancestor was accepted")
+	}
+}
+
+func TestMountOptionsValidatedBeforeRemoteAccess(t *testing.T) {
+	o := mount.DefaultOptions()
+	o.Explicit = map[string]bool{"vfs-read-chunk-size": true, "vfs-read-chunk-size-limit": true}
+	o.ReadChunkSize = 2 << 20
+	o.ReadChunkSizeLimit = 1 << 20
+	if err := o.Validate(); err == nil {
+		t.Fatal("invalid chunk-size/chunk-limit combination passed Validate")
 	}
 }

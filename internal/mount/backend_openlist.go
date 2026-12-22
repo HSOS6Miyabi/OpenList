@@ -70,16 +70,31 @@ func NewOpenListBackend(storage driver.Driver, basePath string) *OpenListBackend
 func (b *OpenListBackend) Capabilities() Capabilities { return b.caps }
 
 func (b *OpenListBackend) full(rel string) string {
+	full, _ := b.fullPath(rel)
+	return full
+}
+
+func (b *OpenListBackend) fullPath(rel string) (string, error) {
+	raw := rel
 	rel = strings.ReplaceAll(rel, "\\", "/")
+	for _, part := range strings.Split(rel, "/") {
+		if part == ".." {
+			return "", fmt.Errorf("%w: backend path %q escapes mounted root", os.ErrInvalid, raw)
+		}
+	}
 	rel = strings.TrimLeft(rel, "/")
 	if rel == "" || rel == "." {
-		return b.basePath
+		return b.basePath, nil
 	}
-	return utils.FixAndCleanPath(stdpath.Join(b.basePath, rel))
+	return utils.FixAndCleanPath(stdpath.Join(b.basePath, rel)), nil
 }
 
 func (b *OpenListBackend) List(ctx context.Context, rel string) ([]Entry, error) {
-	objs, err := op.List(ctx, b.storage, b.full(rel), model.ListArgs{})
+	full, err := b.fullPath(rel)
+	if err != nil {
+		return nil, err
+	}
+	objs, err := op.List(ctx, b.storage, full, model.ListArgs{})
 	if err != nil {
 		return nil, mapBackendError(err)
 	}
@@ -115,7 +130,11 @@ func (b *OpenListBackend) Stat(ctx context.Context, rel string) (Entry, error) {
 		}
 		return Entry{Name: "", IsDir: true, ModTime: st.Modified}, nil
 	}
-	obj, err := op.Get(ctx, b.storage, b.full(rel), true)
+	full, err := b.fullPath(rel)
+	if err != nil {
+		return Entry{}, err
+	}
+	obj, err := op.Get(ctx, b.storage, full, true)
 	if err != nil {
 		return Entry{}, mapBackendError(err)
 	}
@@ -182,7 +201,10 @@ func (b *OpenListBackend) OpenRange(ctx context.Context, rel string, offset, len
 	if length == 0 {
 		return io.NopCloser(bytes.NewReader(nil)), nil
 	}
-	full := b.full(rel)
+	full, err := b.fullPath(rel)
+	if err != nil {
+		return nil, err
+	}
 	obj, err := op.GetUnwrap(ctx, b.storage, full)
 	if err != nil {
 		return nil, mapBackendError(err)
@@ -337,7 +359,10 @@ func (b *OpenListBackend) Create(ctx context.Context, rel string, r io.Reader, s
 	if b.caps.ReadOnly {
 		return os.ErrPermission
 	}
-	full := b.full(rel)
+	full, err := b.fullPath(rel)
+	if err != nil {
+		return err
+	}
 	if full == b.basePath {
 		return fmt.Errorf("%w: cannot replace the mounted root", os.ErrInvalid)
 	}
@@ -375,7 +400,11 @@ func (b *OpenListBackend) MakeDir(ctx context.Context, rel string) error {
 	if rel == "" || rel == "." {
 		return nil
 	}
-	return mapBackendError(op.MakeDir(ctx, b.storage, b.full(rel)))
+	full, err := b.fullPath(rel)
+	if err != nil {
+		return err
+	}
+	return mapBackendError(op.MakeDir(ctx, b.storage, full))
 }
 
 func (b *OpenListBackend) Remove(ctx context.Context, rel string) error {
@@ -385,15 +414,25 @@ func (b *OpenListBackend) Remove(ctx context.Context, rel string) error {
 	if rel == "" || rel == "." {
 		return os.ErrPermission
 	}
-	return mapBackendError(op.Remove(ctx, b.storage, b.full(rel)))
+	full, err := b.fullPath(rel)
+	if err != nil {
+		return err
+	}
+	return mapBackendError(op.Remove(ctx, b.storage, full))
 }
 
 func (b *OpenListBackend) Rename(ctx context.Context, oldRel, newRel string) error {
 	if b.caps.ReadOnly {
 		return os.ErrPermission
 	}
-	oldFull := b.full(oldRel)
-	newFull := b.full(newRel)
+	oldFull, err := b.fullPath(oldRel)
+	if err != nil {
+		return err
+	}
+	newFull, err := b.fullPath(newRel)
+	if err != nil {
+		return err
+	}
 	if oldFull == newFull {
 		return nil
 	}

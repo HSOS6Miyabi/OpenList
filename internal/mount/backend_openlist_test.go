@@ -406,6 +406,44 @@ func TestOpenRangeReusesResolvedObjectForLink(t *testing.T) {
 	}
 }
 
+func TestOpenListBackendRejectsParentTraversal(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "outside.txt"), []byte("outside"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	baseBackend := loadLocalTestStorage(t, root)
+	b := NewOpenListBackend(baseBackend.storage, "/sub")
+	ctx := context.Background()
+	checkInvalid := func(name string, err error) {
+		t.Helper()
+		if !errors.Is(err, os.ErrInvalid) {
+			t.Fatalf("%s error = %v, want os.ErrInvalid", name, err)
+		}
+	}
+	_, err := b.Stat(ctx, "../outside.txt")
+	checkInvalid("Stat", err)
+	_, err = b.List(ctx, "..")
+	checkInvalid("List", err)
+	_, err = b.OpenRange(ctx, "../outside.txt", 0, 1)
+	checkInvalid("OpenRange", err)
+	err = b.Create(ctx, "../escape.txt", strings.NewReader("x"), 1, time.Now(), true)
+	checkInvalid("Create", err)
+	err = b.MakeDir(ctx, "../newdir")
+	checkInvalid("MakeDir", err)
+	err = b.Remove(ctx, "../outside.txt")
+	checkInvalid("Remove", err)
+	err = b.Rename(ctx, "../outside.txt", "inside.txt")
+	checkInvalid("Rename source", err)
+	err = b.Rename(ctx, "missing.txt", "../outside.txt")
+	checkInvalid("Rename target", err)
+	// Parent traversal is rejected even when it would clean back inside.
+	_, err = b.Stat(ctx, "a/../outside.txt")
+	checkInvalid("cleaned traversal", err)
+}
+
 func TestOpenListBackendVFSLocalWritesAndRenameReplacement(t *testing.T) {
 	root := t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "edit.txt"), []byte("hello world"), 0o600); err != nil {

@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -233,6 +234,9 @@ func runMount(cmd *cobra.Command, args []string) error {
 			return fmt.Errorf("--attr-timeout: %w", err)
 		}
 	}
+	if err := opts.Validate(); err != nil {
+		return err
+	}
 
 	if !c.dryRun && runtime.GOOS != "windows" {
 		return errors.New("WinFsp mounts are only supported on Windows")
@@ -275,6 +279,9 @@ func runMount(cmd *cobra.Command, args []string) error {
 	caps := backend.Capabilities()
 	effective, err := opts.Resolve(caps)
 	if err != nil {
+		return err
+	}
+	if err := validateMountCacheDir(effective.CacheDir); err != nil {
 		return err
 	}
 	out := cmd.OutOrStdout()
@@ -348,6 +355,34 @@ func runMount(cmd *cobra.Command, args []string) error {
 
 // parseMountSize parses rclone-like byte sizes. Single-letter and IEC
 // suffixes are binary, matching rclone's SizeSuffix flags.
+// validateMountCacheDir rejects an existing non-directory cache path (and
+// non-directory existing ancestors) before a dry-run reports success. It does
+// not create directories; real startup creates missing ones as needed.
+func validateMountCacheDir(path string) error {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return nil
+	}
+	cur := filepath.Clean(path)
+	for {
+		info, err := os.Stat(cur)
+		if err == nil {
+			if !info.IsDir() {
+				return fmt.Errorf("--vfs-cache-dir %q: %q is not a directory", path, cur)
+			}
+			return nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("--vfs-cache-dir %q: %w", path, err)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return nil
+		}
+		cur = parent
+	}
+}
+
 func parseMountSize(s string) (int64, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
