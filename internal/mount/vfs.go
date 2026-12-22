@@ -318,7 +318,7 @@ func (v *VFS) rememberEntryAt(rel string, e Entry, epoch uint64) {
 	if v.opts.AttrTimeout > 0 {
 		activeRename := false
 		if state := v.renameState.Load(); state != nil {
-			activeRename = state.active
+			activeRename = state.active && state.moving
 		}
 		v.metaMu.Lock()
 		if v.metaEpoch == epoch {
@@ -463,7 +463,7 @@ func (v *VFS) storeDir(rel string, entries []Entry, epoch uint64) {
 		}
 		activeRename := false
 		if state := v.renameState.Load(); state != nil {
-			activeRename = state.active
+			activeRename = state.active && state.moving
 		}
 		v.dirs[rel] = dirCacheEntry{entries: cp, expires: expires, exact: exact, folded: folded, activeRename: activeRename}
 		if v.opts.AttrTimeout > 0 {
@@ -1551,6 +1551,7 @@ type vfsFile struct {
 	discoveredID         string
 	discoveredName       string
 	discoveredModTime    time.Time
+	sizeDiscoveredAt     time.Time
 }
 
 func (f *vfsFile) failClosed() error {
@@ -1747,6 +1748,7 @@ type renameAlias struct {
 type renameState struct {
 	seq    uint64
 	active bool
+	moving bool
 }
 
 const maxRenameAliasHistory = 4096
@@ -2488,7 +2490,15 @@ func (f *vfsFile) statLocked() (os.FileInfo, error) {
 		return &fileInfo{entry: e, readOnly: f.v.readOnly(), path: f.session.rel}, nil
 	}
 	f.refreshReadMetadataLocked()
-	if f.entry.Size < 0 {
+	rescanSize := f.entry.Size < 0
+	if f.sizeDiscovered && time.Since(f.sizeDiscoveredAt) >= rangeCacheUnknownEOFRevalidate {
+		// Revalidate a stat-discovered length periodically; backend metadata
+		// still reports unknown, so only a fresh scan sees in-place growth or
+		// truncation with unchanged identity.
+		rescanSize = true
+	}
+	if rescanSize {
+		oldSize := f.entry.Size
 		size, err := f.v.scanUnknownSize(f.rel, nil)
 		if err != nil {
 			return nil, err
@@ -2498,7 +2508,13 @@ func (f *vfsFile) statLocked() (os.FileInfo, error) {
 		f.discoveredName = f.entry.Name
 		f.discoveredModTime = f.entry.ModTime
 		f.entry.Size = size
+		f.sizeDiscoveredAt = time.Now()
 		f.info = f.v.infoFor(f.rel, f.entry)
+		if oldSize >= 0 && size < oldSize {
+			// A shrunk unknown-size object may still have full old blocks
+			// cached; drop them so stale bytes beyond the new EOF disappear.
+			f.v.invalidateRangeCachePath(f.rel)
+		}
 		if f.v.opts.AttrTimeout > 0 {
 			f.metaRefreshDeadline = time.Now().Add(f.v.opts.AttrTimeout)
 		}
@@ -2756,6 +2772,7 @@ func (v *VFS) Rename(source, target string) error {
 
 	// Preserve the target's requested spelling (the destination might not
 	// exist yet); only the source needs canonical case.
+	v.renameState.Store(&renameState{seq: renameGen, active: true, moving: true})
 	renameErr := v.backend.Rename(v.ctx, oldActual, newRel)
 	var cleanupErr *renameCleanupError
 	if renameErr != nil && !errors.As(renameErr, &cleanupErr) {

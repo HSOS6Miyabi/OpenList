@@ -2986,6 +2986,149 @@ func TestVFSNewOccupantCachedMetadataDuringActiveRenameStays(t *testing.T) {
 	}
 }
 
+func TestVFSNewOccupantCachedDirectoryDuringActiveRenameStays(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["a"] = []byte("OLD")
+	bb := &blockingRenameBackend{memBackend: mb, started: make(chan struct{}), release: make(chan struct{})}
+	eff := testEffective(CacheModeOff, t.TempDir())
+	eff.AttrTimeout = 0
+	eff.DirCacheTime = time.Hour
+	v, err := NewVFS(bb, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(bb.release) }) }
+	defer release()
+	renameDone := make(chan error, 1)
+	go func() { renameDone <- v.Rename("/a", "/b") }()
+	select {
+	case <-bb.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("rename did not reach backend")
+	}
+	mb.mu.Lock()
+	mb.files["a"] = []byte("NEW")
+	mb.mu.Unlock()
+	v.clearMeta()
+	entries, err := v.listDir(v.ctx, ".")
+	foundA := false
+	for _, entry := range entries {
+		if entry.Name == "a" {
+			foundA = true
+		}
+	}
+	if err != nil || !foundA {
+		t.Fatalf("listDir while rename active = %v, %v; want NEW occupant a", entries, err)
+	}
+	type openResult struct {
+		f   File
+		err error
+	}
+	opened := make(chan openResult, 1)
+	go func() {
+		f, err := v.OpenFile("/a", os.O_RDONLY, 0)
+		opened <- openResult{f: f, err: err}
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		v.readMu.Lock()
+		n := len(v.readHandles)
+		v.readMu.Unlock()
+		if n > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			release()
+			t.Fatal("open did not register handle")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	release()
+	if err := <-renameDone; err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	res := <-opened
+	if res.err != nil {
+		t.Fatalf("open: %v", res.err)
+	}
+	defer res.f.Close()
+	if res.f.(*vfsFile).rel != "a" {
+		t.Fatalf("cached new-occupant directory handle rel = %q, want a", res.f.(*vfsFile).rel)
+	}
+	buf := make([]byte, 3)
+	if _, err := res.f.ReadAt(buf, 0); err != nil || string(buf) != "NEW" {
+		t.Fatalf("cached new-occupant directory content = %q err=%v; want NEW", buf, err)
+	}
+}
+
+func TestVFSRenameOwnCachedOldMetadataFollowsAlias(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["a"] = []byte("OLD")
+	bb := &blockingRenameBackend{memBackend: mb, started: make(chan struct{}), release: make(chan struct{})}
+	eff := testEffective(CacheModeOff, t.TempDir())
+	eff.AttrTimeout = time.Hour
+	eff.DirCacheTime = time.Hour
+	v, err := NewVFS(bb, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(bb.release) }) }
+	defer release()
+	renameDone := make(chan error, 1)
+	go func() { renameDone <- v.Rename("/a", "/b") }()
+	select {
+	case <-bb.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("rename did not reach backend")
+	}
+	mb.mu.Lock()
+	mb.files["a"] = []byte("NEW")
+	mb.mu.Unlock()
+	type openResult struct {
+		f   File
+		err error
+	}
+	opened := make(chan openResult, 1)
+	go func() {
+		f, err := v.OpenFile("/a", os.O_RDONLY, 0)
+		opened <- openResult{f: f, err: err}
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		v.readMu.Lock()
+		n := len(v.readHandles)
+		v.readMu.Unlock()
+		if n > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			release()
+			t.Fatal("open did not register handle")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	release()
+	if err := <-renameDone; err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	res := <-opened
+	if res.err != nil {
+		t.Fatalf("open: %v", res.err)
+	}
+	defer res.f.Close()
+	if res.f.(*vfsFile).rel != "b" {
+		t.Fatalf("rename-cached old metadata handle rel = %q, want b", res.f.(*vfsFile).rel)
+	}
+	buf := make([]byte, 3)
+	if _, err := res.f.ReadAt(buf, 0); err != nil || string(buf) != "OLD" {
+		t.Fatalf("rename-cached old metadata content = %q err=%v; want OLD", buf, err)
+	}
+}
+
 func TestVFSFreshOldRenameStartedAfterPreSeqStillFollows(t *testing.T) {
 	v, b := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
 	defer v.Close()
@@ -3748,6 +3891,45 @@ func TestVFSUnknownSizeStatThenShrink(t *testing.T) {
 	}
 	if off, err := f.Seek(0, io.SeekEnd); err != nil || off != 8 {
 		t.Fatalf("SeekEnd after shrink = %d, %v; want 8", off, err)
+	}
+}
+
+func TestVFSUnknownSizeStatRevalidatesOnTTL(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["stat-ttl.bin"] = []byte("0123456789")
+	v, err := NewVFS(&stableUnknownSizeBackend{memBackend: mb}, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	opened, err := v.OpenFile("/stat-ttl.bin", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer opened.Close()
+	f := opened.(*vfsFile)
+	if st, err := f.Stat(); err != nil || st.Size() != 10 {
+		t.Fatalf("initial Stat = %v, %v; want 10", st, err)
+	}
+	mb.mu.Lock()
+	mb.files["stat-ttl.bin"] = []byte("0123456789ab")
+	mb.mu.Unlock()
+	f.sizeDiscoveredAt = time.Now().Add(-time.Second)
+	if st, err := f.Stat(); err != nil || st.Size() != 12 {
+		t.Fatalf("Stat after TTL growth = %v, %v; want 12", st, err)
+	}
+	if off, err := f.Seek(0, io.SeekEnd); err != nil || off != 12 {
+		t.Fatalf("SeekEnd after TTL growth = %d, %v; want 12", off, err)
+	}
+	mb.mu.Lock()
+	mb.files["stat-ttl.bin"] = []byte("01234567")
+	mb.mu.Unlock()
+	f.sizeDiscoveredAt = time.Now().Add(-time.Second)
+	if st, err := f.Stat(); err != nil || st.Size() != 8 {
+		t.Fatalf("Stat after TTL shrink = %v, %v; want 8", st, err)
+	}
+	if off, err := f.Seek(0, io.SeekEnd); err != nil || off != 8 {
+		t.Fatalf("SeekEnd after TTL shrink = %d, %v; want 8", off, err)
 	}
 }
 
