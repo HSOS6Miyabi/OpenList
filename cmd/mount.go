@@ -362,14 +362,20 @@ func runMount(cmd *cobra.Command, args []string) error {
 // non-directory existing ancestors) before a dry-run reports success. It does
 // not create directories; real startup creates missing ones as needed.
 func validateMountCacheDir(path string) error {
-	path = strings.TrimSpace(path)
-	if path == "" {
+	if strings.TrimSpace(path) == "" {
 		return nil
 	}
 	cur := filepath.Clean(path)
 	for {
-		info, err := os.Stat(cur)
+		info, err := os.Lstat(cur)
 		if err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				target, statErr := os.Stat(cur)
+				if statErr != nil {
+					return fmt.Errorf("--vfs-cache-dir %q: %q is an unusable symlink: %w", path, cur, statErr)
+				}
+				info = target
+			}
 			if !info.IsDir() {
 				return fmt.Errorf("--vfs-cache-dir %q: %q is not a directory", path, cur)
 			}

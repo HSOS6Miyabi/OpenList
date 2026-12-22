@@ -81,6 +81,39 @@ func TestValidateMountCacheDir(t *testing.T) {
 	}
 }
 
+func TestValidateMountCacheDirSymlinks(t *testing.T) {
+	dir := t.TempDir()
+	realDir := filepath.Join(dir, "real-cache")
+	if err := os.Mkdir(realDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dirLink := filepath.Join(dir, "cache-link")
+	if err := os.Symlink(realDir, dirLink); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := validateMountCacheDir(dirLink); err != nil {
+		t.Fatalf("symlink to directory rejected: %v", err)
+	}
+	dangling := filepath.Join(dir, "dangling-link")
+	if err := os.Symlink(filepath.Join(dir, "missing-target"), dangling); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := validateMountCacheDir(dangling); err == nil {
+		t.Fatal("dangling cache symlink was accepted")
+	}
+	realFile := filepath.Join(dir, "real-file")
+	if err := os.WriteFile(realFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fileLink := filepath.Join(dir, "file-link")
+	if err := os.Symlink(realFile, fileLink); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if err := validateMountCacheDir(fileLink); err == nil {
+		t.Fatal("symlink to a file was accepted as cache directory")
+	}
+}
+
 func TestMountOptionsValidatedBeforeRemoteAccess(t *testing.T) {
 	o := mount.DefaultOptions()
 	o.Explicit = map[string]bool{"vfs-read-chunk-size": true, "vfs-read-chunk-size-limit": true}
