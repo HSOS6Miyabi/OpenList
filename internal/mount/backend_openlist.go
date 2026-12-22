@@ -81,7 +81,7 @@ func (b *OpenListBackend) fullPath(rel string) (string, error) {
 	rel = strings.ReplaceAll(rel, "\\", "/")
 	for _, part := range strings.Split(rel, "/") {
 		if part == ".." {
-			return "", fmt.Errorf("%w: backend path %q escapes mounted root", os.ErrInvalid, raw)
+			return "", invalidOperation("backend path %q escapes mounted root", raw)
 		}
 	}
 	rel = strings.TrimLeft(rel, "/")
@@ -202,14 +202,14 @@ func (b *OpenListBackend) OpenRange(ctx context.Context, rel string, offset, len
 		return nil, err
 	}
 	if offset < 0 {
-		return nil, fmt.Errorf("%w: negative range offset %d", os.ErrInvalid, offset)
+		return nil, invalidOperation("negative range offset %d", offset)
 	}
 	obj, err := op.GetUnwrap(ctx, b.storage, full)
 	if err != nil {
 		return nil, mapBackendError(err)
 	}
 	if obj.IsDir() {
-		return nil, fmt.Errorf("%w: %s is a directory", os.ErrInvalid, rel)
+		return nil, invalidOperation("%s is a directory", rel)
 	}
 	if length == 0 {
 		return io.NopCloser(bytes.NewReader(nil)), nil
@@ -371,7 +371,7 @@ func (b *OpenListBackend) Create(ctx context.Context, rel string, r io.Reader, s
 		return err
 	}
 	if full == b.basePath {
-		return fmt.Errorf("%w: cannot replace the mounted root", os.ErrInvalid)
+		return invalidOperation("cannot replace the mounted root")
 	}
 	if !overwrite {
 		if _, err := op.Get(ctx, b.storage, full, true); err == nil {
@@ -735,6 +735,9 @@ func mapBackendError(err error) error {
 	}
 	if errorsIsPermission(err) {
 		return fmt.Errorf("%w: %v", os.ErrPermission, err)
+	}
+	if errors.Is(err, os.ErrInvalid) {
+		return invalidOperation("%v", err)
 	}
 	return err
 }

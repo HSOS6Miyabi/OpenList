@@ -16,12 +16,31 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	olnet "github.com/OpenListTeam/OpenList/v4/internal/net"
 	"github.com/OpenListTeam/OpenList/v4/pkg/singleflight"
 	log "github.com/sirupsen/logrus"
 )
+
+// invalidOperationError carries both os.ErrInvalid and syscall.EINVAL so
+// portable callers can use errors.Is while WinFsp converts it to
+// STATUS_INVALID_PARAMETER instead of STATUS_INTERNAL_ERROR.
+type invalidOperationError string
+
+func (e invalidOperationError) Error() string { return string(e) }
+func (e invalidOperationError) Unwrap() []error {
+	return []error{os.ErrInvalid, syscall.EINVAL}
+}
+
+func invalidOperation(format string, args ...any) error {
+	msg := fmt.Sprintf(format, args...)
+	if msg == "" {
+		msg = os.ErrInvalid.Error()
+	}
+	return invalidOperationError(msg)
+}
 
 // File mirrors gofs.File. Keeping the interface in the portable package
 // lets VFS and its tests run on every platform; winfs_windows.go adapts it to
@@ -230,7 +249,7 @@ func cleanRel(name string) (string, error) {
 	s := strings.ReplaceAll(name, "\\", "/")
 	for _, part := range strings.Split(s, "/") {
 		if part == ".." {
-			return "", fmt.Errorf("%w: path %q escapes the mount root", os.ErrInvalid, name)
+			return "", invalidOperation("path %q escapes the mount root", name)
 		}
 	}
 	clean := stdpath.Clean("/" + strings.TrimLeft(s, "/"))
@@ -260,7 +279,7 @@ func (v *VFS) canonicalNewRel(ctx context.Context, rel string) (string, error) {
 		return "", err
 	}
 	if !pe.IsDir {
-		return "", os.ErrInvalid
+		return "", invalidOperation("parent of %q is not a directory", rel)
 	}
 	return relFromParts(parentActual, base), nil
 }
@@ -1567,7 +1586,7 @@ func (v *VFS) seedUnknownRangeIdentity(rel string, e Entry) {
 
 func (v *VFS) readAt(ctx context.Context, rel string, e Entry, off int64, p []byte, direct *directReadBuf) (int, error) {
 	if off < 0 {
-		return 0, errors.New("mount: negative read offset")
+		return 0, invalidOperation("mount: negative read offset %d", off)
 	}
 	size := e.Size
 	unknownSize := size < 0
@@ -1640,7 +1659,7 @@ func (v *VFS) openFileRel(rel string, flag int, perm os.FileMode) (File, error) 
 	}
 	accessMode := flag & (os.O_WRONLY | os.O_RDWR)
 	if accessMode == (os.O_WRONLY | os.O_RDWR) {
-		return nil, os.ErrInvalid
+		return nil, invalidOperation("invalid access mode %#x", accessMode)
 	}
 	openNamespace := v.writeOpenNamespaceEpoch()
 	lookupEpoch := v.metaEpochValue()
@@ -2121,7 +2140,7 @@ func (f *vfsFile) Read(p []byte) (int, error) {
 		return 0, err
 	}
 	if f.dir {
-		return 0, fmt.Errorf("%w: mount: read on directory", os.ErrInvalid)
+		return 0, invalidOperation("mount: read on directory")
 	}
 	if !f.allowRead {
 		return 0, os.ErrPermission
@@ -2148,7 +2167,7 @@ func (f *vfsFile) ReadAt(p []byte, off int64) (int, error) {
 		return 0, err
 	}
 	if f.dir {
-		return 0, fmt.Errorf("%w: mount: read on directory", os.ErrInvalid)
+		return 0, invalidOperation("mount: read on directory")
 	}
 	if !f.allowRead {
 		return 0, os.ErrPermission
@@ -2322,7 +2341,7 @@ func (f *vfsFile) Write(p []byte) (int, error) {
 		return 0, err
 	}
 	if f.dir {
-		return 0, os.ErrInvalid
+		return 0, invalidOperation("mount: write on directory")
 	}
 	if !f.allowWrite || f.session == nil {
 		return 0, os.ErrPermission
@@ -2339,7 +2358,7 @@ func (f *vfsFile) Write(p []byte) (int, error) {
 // end-of-file offset. It returns the offset actually used.
 func (f *vfsFile) writeAtSession(p []byte, off int64, appendMode bool) (int, int64, error) {
 	if !appendMode && off < 0 {
-		return 0, off, os.ErrInvalid
+		return 0, off, invalidOperation("mount: negative write offset %d", off)
 	}
 	f.session.mu.Lock()
 	defer f.session.mu.Unlock()
@@ -2370,7 +2389,7 @@ func (f *vfsFile) WriteAt(p []byte, off int64) (int, error) {
 		return 0, err
 	}
 	if f.dir {
-		return 0, os.ErrInvalid
+		return 0, invalidOperation("mount: append on directory")
 	}
 	if !f.allowWrite || f.session == nil {
 		return 0, os.ErrPermission
@@ -2391,7 +2410,7 @@ func (f *vfsFile) Append(p []byte) (int, error) {
 		return 0, err
 	}
 	if f.dir {
-		return 0, os.ErrInvalid
+		return 0, invalidOperation("mount: constrained write on directory")
 	}
 	if !f.allowWrite || f.session == nil {
 		return 0, os.ErrPermission
@@ -2409,13 +2428,13 @@ func (f *vfsFile) ConstrainedWriteAt(p []byte, off int64) (int, error) {
 		return 0, err
 	}
 	if f.dir {
-		return 0, os.ErrInvalid
+		return 0, invalidOperation("mount: constrained write on directory")
 	}
 	if !f.allowWrite || f.session == nil {
 		return 0, os.ErrPermission
 	}
 	if off < 0 {
-		return 0, os.ErrInvalid
+		return 0, invalidOperation("mount: negative constrained write offset %d", off)
 	}
 	f.session.mu.Lock()
 	defer f.session.mu.Unlock()
@@ -2460,11 +2479,11 @@ func (f *vfsFile) Seek(offset int64, whence int) (int64, error) {
 		}
 		base = st.Size()
 	default:
-		return 0, os.ErrInvalid
+		return 0, invalidOperation("mount: invalid seek whence %d", whence)
 	}
 	next := base + offset
 	if next < 0 {
-		return 0, os.ErrInvalid
+		return 0, invalidOperation("mount: negative seek position %d", next)
 	}
 	f.off = next
 	return next, nil
@@ -2477,7 +2496,7 @@ func (f *vfsFile) Readdir(count int) ([]os.FileInfo, error) {
 		return nil, err
 	}
 	if !f.dir {
-		return nil, fmt.Errorf("%w: mount: readdir on regular file", os.ErrInvalid)
+		return nil, invalidOperation("mount: readdir on regular file")
 	}
 	if f.dirDone {
 		return nil, io.EOF
@@ -2672,11 +2691,14 @@ func (f *vfsFile) Truncate(size int64) error {
 	if err := f.failClosed(); err != nil {
 		return err
 	}
-	if f.dir || !f.allowWrite || f.session == nil {
+	if f.dir {
+		return invalidOperation("mount: truncate on directory")
+	}
+	if !f.allowWrite || f.session == nil {
 		return os.ErrPermission
 	}
 	if size < 0 {
-		return os.ErrInvalid
+		return invalidOperation("mount: negative truncate size %d", size)
 	}
 	f.session.mu.Lock()
 	defer f.session.mu.Unlock()

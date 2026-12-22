@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -548,22 +549,40 @@ func TestVFSInvalidOperationErrorsWrapErrInvalid(t *testing.T) {
 		t.Fatal(err)
 	}
 	buf := make([]byte, 1)
-	if _, rerr := dir.Read(buf); !errors.Is(rerr, os.ErrInvalid) {
-		t.Fatalf("Read on directory error = %v, want os.ErrInvalid", rerr)
+	checkInvalid := func(name string, err error) {
+		t.Helper()
+		if !errors.Is(err, os.ErrInvalid) || !errors.Is(err, syscall.EINVAL) {
+			t.Fatalf("%s error = %v, want both os.ErrInvalid and syscall.EINVAL", name, err)
+		}
 	}
-	if _, rerr := dir.ReadAt(buf, 0); !errors.Is(rerr, os.ErrInvalid) {
-		t.Fatalf("ReadAt on directory error = %v, want os.ErrInvalid", rerr)
-	}
+	_, rerr := dir.Read(buf)
+	checkInvalid("Read on directory", rerr)
+	_, rerr = dir.ReadAt(buf, 0)
+	checkInvalid("ReadAt on directory", rerr)
+	_, rerr = dir.Write(buf)
+	checkInvalid("Write on directory", rerr)
+	checkInvalid("Truncate on directory", dir.Truncate(0))
 	_ = dir.Close()
 	b.files["file"] = []byte("x")
 	file, err := v.OpenFile("/file", os.O_RDONLY, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, rerr := file.Readdir(-1); !errors.Is(rerr, os.ErrInvalid) {
-		t.Fatalf("Readdir on regular file error = %v, want os.ErrInvalid", rerr)
-	}
+	_, rerr = file.Readdir(-1)
+	checkInvalid("Readdir on regular file", rerr)
+	_, rerr = file.ReadAt(buf, -1)
+	checkInvalid("negative ReadAt offset", rerr)
+	_, rerr = file.Seek(-1, io.SeekStart)
+	checkInvalid("negative Seek", rerr)
+	_, rerr = file.Seek(0, 99)
+	checkInvalid("invalid Seek whence", rerr)
 	_ = file.Close()
+	rw, err := v.OpenFile("/file", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkInvalid("negative Truncate", rw.Truncate(-1))
+	_ = rw.Close()
 }
 
 func TestVFSReaddirAndStat(t *testing.T) {
