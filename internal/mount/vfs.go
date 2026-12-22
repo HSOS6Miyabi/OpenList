@@ -94,7 +94,7 @@ type VFS struct {
 	writeMu     sync.RWMutex
 	writes      map[string]*writeSession
 	opening     map[string]*pendingWriteOpen
-	writeView   atomic.Pointer[map[string]*writeSession]
+	writeView   atomic.Pointer[writeSessionView]
 	readMu      sync.Mutex
 	readHandles map[*vfsFile]struct{}
 	// lifeMu excludes VFS.Close from in-flight file mutations (Write/Truncate)
@@ -376,24 +376,38 @@ func (v *VFS) cachedDirCandidate(rel, base string) (Entry, bool) {
 }
 
 func (v *VFS) hasActiveWriteSessions() bool {
-	return len(v.writeSnapshot()) > 0
+	snap := v.writeSnapshot()
+	return snap != nil && len(snap.byRel) > 0
 }
 
-// publishWriteViewLocked replaces the immutable read-side view of writes.
-// The caller must hold writeMu (or be initializing the VFS before publication).
+type writeDirSession struct {
+	rel string
+	s   *writeSession
+}
+
+type writeSessionView struct {
+	byRel map[string]*writeSession
+	byDir map[string][]writeDirSession
+}
+
+// publishWriteViewLocked replaces the immutable read-side view of writes,
+// including a parent-directory index so directory overlay does not scan all
+// sessions. The caller must hold writeMu (or be initializing the VFS).
 func (v *VFS) publishWriteViewLocked() {
-	snapshot := make(map[string]*writeSession, len(v.writes))
-	for rel, s := range v.writes {
-		snapshot[rel] = s
+	snapshot := &writeSessionView{
+		byRel: make(map[string]*writeSession, len(v.writes)),
+		byDir: make(map[string][]writeDirSession, len(v.writes)),
 	}
-	v.writeView.Store(&snapshot)
+	for rel, s := range v.writes {
+		snapshot.byRel[rel] = s
+		parent := stdpath.Dir(rel)
+		snapshot.byDir[parent] = append(snapshot.byDir[parent], writeDirSession{rel: rel, s: s})
+	}
+	v.writeView.Store(snapshot)
 }
 
-func (v *VFS) writeSnapshot() map[string]*writeSession {
-	if p := v.writeView.Load(); p != nil {
-		return *p
-	}
-	return nil
+func (v *VFS) writeSnapshot() *writeSessionView {
+	return v.writeView.Load()
 }
 
 func (v *VFS) storeDir(rel string, entries []Entry, epoch uint64) {
@@ -457,7 +471,11 @@ func (v *VFS) listDir(ctx context.Context, rel string) ([]Entry, error) {
 // writes must be visible even before WinFsp dispatches the final Close callback
 // that uploads them to the backend.
 func (v *VFS) sessionEntry(rel string) (Entry, bool) {
-	s := v.writeSnapshot()[rel]
+	snap := v.writeSnapshot()
+	if snap == nil {
+		return Entry{}, false
+	}
+	s := snap.byRel[rel]
 	if s == nil {
 		return Entry{}, false
 	}
@@ -478,16 +496,18 @@ func (v *VFS) sessionEntry(rel string) (Entry, bool) {
 // backend listing may be shared from the metadata cache, so the overlay always
 // allocates a fresh slice.
 func (v *VFS) overlayActiveWrites(rel string, entries []Entry) []Entry {
-	writes := v.writeSnapshot()
-	if len(writes) == 0 {
+	snap := v.writeSnapshot()
+	if snap == nil {
+		return entries
+	}
+	children := snap.byDir[rel]
+	if len(children) == 0 {
 		return entries
 	}
 	out := append([]Entry(nil), entries...)
 	changed := false
-	for p, s := range writes {
-		if stdpath.Dir(p) != rel {
-			continue
-		}
+	for _, child := range children {
+		p, s := child.rel, child.s
 		s.mu.Lock()
 		var st os.FileInfo
 		var err error
@@ -1411,7 +1431,11 @@ func (v *VFS) lookupEntry(rel string) (Entry, error) {
 }
 
 func (v *VFS) retainWriteSession(rel string) *writeSession {
-	s := v.writeSnapshot()[rel]
+	snap := v.writeSnapshot()
+	if snap == nil {
+		return nil
+	}
+	s := snap.byRel[rel]
 	if s == nil {
 		return nil
 	}

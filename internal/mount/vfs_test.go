@@ -1514,6 +1514,62 @@ func TestVFSMetadataOperationsProceedDuringBlockedMutations(t *testing.T) {
 	})
 }
 
+func TestVFSOverlayUsesPerDirectorySessionIndex(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.dirs["dirA"] = true
+	mb.dirs["dirB"] = true
+	mb.files["dirB/keep.txt"] = []byte("keep")
+	eff := testEffective(CacheModeOff, t.TempDir())
+	eff.AttrTimeout = time.Hour
+	eff.DirCacheTime = time.Hour
+	v, err := NewVFS(mb, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	if _, err := v.listDir(v.ctx, "dirB"); err != nil {
+		t.Fatal(err)
+	}
+	warmB, err := v.listDir(v.ctx, "dirB")
+	if err != nil || len(warmB) == 0 {
+		t.Fatalf("warm dirB: %v, %v", warmB, err)
+	}
+	const sessions = 24
+	var handles []File
+	for i := 0; i < sessions; i++ {
+		f, err := v.OpenFile(fmt.Sprintf("/dirA/staged-%02d.txt", i), os.O_CREATE|os.O_RDWR, 0o666)
+		if err != nil {
+			t.Fatalf("open staged %d: %v", i, err)
+		}
+		handles = append(handles, f)
+	}
+	defer func() {
+		for _, f := range handles {
+			_ = f.Close()
+		}
+	}()
+	snap := v.writeSnapshot()
+	if snap == nil || len(snap.byDir["dirA"]) != sessions || len(snap.byDir["dirB"]) != 0 {
+		t.Fatalf("session index byDir: dirA=%d dirB=%d", len(snap.byDir["dirA"]), len(snap.byDir["dirB"]))
+	}
+	// Listing an unrelated directory with active sessions must not copy or
+	// scan the cached entry slice.
+	againB, err := v.listDir(v.ctx, "dirB")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(againB) != len(warmB) || &againB[0] != &warmB[0] {
+		t.Fatal("unrelated directory listing was copied/scanned despite no sessions in that directory")
+	}
+	entriesA, err := v.listDir(v.ctx, "dirA")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entriesA) != sessions {
+		t.Fatalf("overlay dirA entries = %d, want %d", len(entriesA), sessions)
+	}
+}
+
 func (b *blockingCreateBackend) Create(ctx context.Context, rel string, r io.Reader, size int64, modTime time.Time, overwrite bool) error {
 	if rel == b.blockRel {
 		b.once.Do(func() {
