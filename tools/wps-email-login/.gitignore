@@ -12,3 +12,8 @@
 cookie*.txt
 captures/
 artifacts/
+
+# npm-installed native runtime (onnxruntime-node); not committed, npm install restores.
+node_modules/*
+!node_modules/playwright-core/
+
