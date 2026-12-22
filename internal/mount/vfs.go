@@ -2746,10 +2746,6 @@ func (v *VFS) Mkdir(name string, perm os.FileMode) error {
 	if v.closed.Load() {
 		return os.ErrClosed
 	}
-	// Serialize with rename so cached parent metadata cannot be used after
-	// the backend move but before the old subtree is invalidated.
-	v.renameMu.Lock()
-	defer v.renameMu.Unlock()
 	rel, err := cleanRel(name)
 	if err != nil {
 		return err
@@ -2757,6 +2753,14 @@ func (v *VFS) Mkdir(name string, perm os.FileMode) error {
 	if rel == "." {
 		return os.ErrExist
 	}
+	// Serialize with rename so cached parent metadata cannot be used after
+	// the backend move but before the old subtree is invalidated.
+	v.renameMu.Lock()
+	defer v.renameMu.Unlock()
+	// Also serialize with write-session reservation/creation so a concurrent
+	// O_CREATE write cannot install a regular-file session for this path.
+	v.writeMu.Lock()
+	defer v.writeMu.Unlock()
 	if _, _, err := v.lookup(v.ctx, rel); err == nil {
 		return os.ErrExist
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -2793,6 +2797,8 @@ func (v *VFS) Remove(name string) error {
 	if rel == "." {
 		return os.ErrPermission
 	}
+	v.renameMu.Lock()
+	defer v.renameMu.Unlock()
 	actual, _, err := v.lookup(v.ctx, rel)
 	if err != nil {
 		return err

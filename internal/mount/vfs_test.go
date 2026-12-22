@@ -1672,7 +1672,10 @@ func TestVFSMkdirDuringBlockedRenameWaitsForInvalidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(bb.release) }) }
 	defer v.Close()
+	defer release()
 	renameDone := make(chan error, 1)
 	go func() { renameDone <- v.Rename("/a", "/b") }()
 	select {
@@ -1681,14 +1684,19 @@ func TestVFSMkdirDuringBlockedRenameWaitsForInvalidation(t *testing.T) {
 		t.Fatal("rename did not reach backend")
 	}
 	mkdirDone := make(chan error, 1)
-	go func() { mkdirDone <- v.Mkdir("/a/new", 0o777) }()
+	mkdirStarted := make(chan struct{})
+	go func() {
+		close(mkdirStarted)
+		mkdirDone <- v.Mkdir("/a/new", 0o777)
+	}()
+	<-mkdirStarted
 	select {
 	case err := <-mkdirDone:
-		close(bb.release)
+		release()
 		t.Fatalf("Mkdir completed while rename was blocked after backend move: %v", err)
 	case <-time.After(100 * time.Millisecond):
 	}
-	close(bb.release)
+	release()
 	if err := <-renameDone; err != nil {
 		t.Fatalf("rename: %v", err)
 	}
@@ -1702,6 +1710,138 @@ func TestVFSMkdirDuringBlockedRenameWaitsForInvalidation(t *testing.T) {
 	mb.mu.Unlock()
 	if oldParent || !newParent || orphan {
 		t.Fatalf("directory state after blocked rename + Mkdir: a=%v b=%v a/new=%v; want false/true/false", oldParent, newParent, orphan)
+	}
+}
+
+func TestVFSWriteCreateWaitsForBlockedMkdir(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	bb := &blockingMakeDirBackend{memBackend: mb, blockRel: "x", started: make(chan struct{}), release: make(chan struct{})}
+	v, err := NewVFS(bb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(bb.release) }) }
+	defer v.Close()
+	defer release()
+	mkdirDone := make(chan error, 1)
+	go func() { mkdirDone <- v.Mkdir("/x", 0o777) }()
+	select {
+	case <-bb.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Mkdir did not reach backend")
+	}
+	type openResult struct {
+		f   File
+		err error
+	}
+	openDone := make(chan openResult, 1)
+	openStarted := make(chan struct{})
+	go func() {
+		close(openStarted)
+		f, err := v.OpenFile("/x", os.O_CREATE|os.O_WRONLY, 0o666)
+		openDone <- openResult{f: f, err: err}
+	}()
+	<-openStarted
+	select {
+	case res := <-openDone:
+		release()
+		if res.f != nil {
+			_ = res.f.Close()
+		}
+		t.Fatalf("OpenFile(O_CREATE) completed while Mkdir was blocked: f=%v err=%v", res.f, res.err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	release()
+	if err := <-mkdirDone; err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	res := <-openDone
+	if res.err != nil {
+		t.Fatalf("OpenFile after Mkdir: %v", res.err)
+	}
+	vf, ok := res.f.(*vfsFile)
+	if !ok || !vf.dir {
+		_ = res.f.Close()
+		t.Fatalf("OpenFile(O_CREATE) did not resolve to the created directory: %T", res.f)
+	}
+	if err := res.f.Close(); err != nil {
+		t.Fatalf("close directory handle: %v", err)
+	}
+	v.writeMu.Lock()
+	sessions := len(v.writes)
+	v.writeMu.Unlock()
+	mb.mu.Lock()
+	dir := mb.dirs["x"]
+	_, file := mb.files["x"]
+	mb.mu.Unlock()
+	if dir != true || file || sessions != 0 {
+		t.Fatalf("after blocked Mkdir + O_CREATE: dir=%v file=%v sessions=%d; want true/false/0", dir, file, sessions)
+	}
+}
+
+func TestVFSNamespaceOpsWaitForBlockedRemove(t *testing.T) {
+	for _, kind := range []string{"mkdir", "rename"} {
+		t.Run(kind, func(t *testing.T) {
+			mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+			mb.dirs["a"] = true
+			mb.files["x"] = []byte("payload")
+			bb := &blockingRemoveBackend{memBackend: mb, blockRel: "a", started: make(chan struct{}), release: make(chan struct{})}
+			eff := testEffective(CacheModeOff, t.TempDir())
+			eff.AttrTimeout = time.Hour
+			eff.DirCacheTime = time.Hour
+			v, err := NewVFS(bb, eff)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var releaseOnce sync.Once
+			release := func() { releaseOnce.Do(func() { close(bb.release) }) }
+			defer v.Close()
+			defer release()
+			if _, err := v.Stat("/a"); err != nil {
+				t.Fatalf("warm Stat(/a): %v", err)
+			}
+			removeDone := make(chan error, 1)
+			go func() { removeDone <- v.Remove("/a") }()
+			select {
+			case <-bb.started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("Remove did not reach backend")
+			}
+			opDone := make(chan error, 1)
+			opStarted := make(chan struct{})
+			go func() {
+				close(opStarted)
+				if kind == "mkdir" {
+					opDone <- v.Mkdir("/a/new", 0o777)
+					return
+				}
+				opDone <- v.Rename("/x", "/a/y")
+			}()
+			<-opStarted
+			select {
+			case err := <-opDone:
+				release()
+				t.Fatalf("%s completed while Remove was blocked: %v", kind, err)
+			case <-time.After(100 * time.Millisecond):
+			}
+			release()
+			if err := <-removeDone; err != nil {
+				t.Fatalf("Remove: %v", err)
+			}
+			if err := <-opDone; !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("%s into removed parent = %v, want os.ErrNotExist", kind, err)
+			}
+			mb.mu.Lock()
+			oldParent := mb.dirs["a"]
+			orphanNew := mb.dirs["a/new"]
+			orphanY := mb.dirs["a/y"]
+			_, xStill := mb.files["x"]
+			mb.mu.Unlock()
+			if oldParent || orphanNew || orphanY || !xStill {
+				t.Fatalf("after blocked Remove + %s: a=%v a/new=%v a/y=%v x=%v; want false/false/false/true", kind, oldParent, orphanNew, orphanY, xStill)
+			}
+		})
 	}
 }
 
@@ -1719,6 +1859,24 @@ type blockingRemoveBackend struct {
 	blockRel string
 	started  chan struct{}
 	release  chan struct{}
+}
+
+type blockingMakeDirBackend struct {
+	*memBackend
+	once     sync.Once
+	blockRel string
+	started  chan struct{}
+	release  chan struct{}
+}
+
+func (b *blockingMakeDirBackend) MakeDir(ctx context.Context, rel string) error {
+	if rel == b.blockRel {
+		b.once.Do(func() {
+			close(b.started)
+			<-b.release
+		})
+	}
+	return b.memBackend.MakeDir(ctx, rel)
 }
 
 func (b *blockingRemoveBackend) Remove(ctx context.Context, rel string) error {
