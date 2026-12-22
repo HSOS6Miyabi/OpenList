@@ -116,24 +116,25 @@ type VFS struct {
 
 	rangeCache *rangeCache
 
-	writeMu                    sync.RWMutex
-	writes                     map[string]*writeSession
-	opening                    map[string]*pendingWriteOpen
-	aliasCleanup               map[string]struct{}
-	aliasCleanupWG             sync.WaitGroup
-	writeView                  atomic.Pointer[writeSessionView]
-	sessionEpoch               atomic.Uint64
-	readMu                     sync.Mutex
-	readHandles                map[*vfsFile]struct{}
-	renameMu                   sync.Mutex
-	testHookBeforeRenameLock   func()
-	testHookBeforeWriteSession func()
-	testHookBeforeOpeningWait  func()
-	renameSeq                  atomic.Uint64
-	renameActive               atomic.Bool
-	renameState                atomic.Pointer[renameState]
-	renameTarget               atomic.Pointer[renameTarget]
-	renameAliases              []renameAlias
+	writeMu                       sync.RWMutex
+	writes                        map[string]*writeSession
+	opening                       map[string]*pendingWriteOpen
+	aliasCleanup                  map[string]struct{}
+	aliasCleanupWG                sync.WaitGroup
+	writeView                     atomic.Pointer[writeSessionView]
+	sessionEpoch                  atomic.Uint64
+	readMu                        sync.Mutex
+	readHandles                   map[*vfsFile]struct{}
+	renameMu                      sync.Mutex
+	testHookBeforeRenameLock      func()
+	testHookBeforeWriteSession    func()
+	testHookBeforeOpeningWait     func()
+	testHookBeforeWriteRevalidate func()
+	renameSeq                     atomic.Uint64
+	renameActive                  atomic.Bool
+	renameState                   atomic.Pointer[renameState]
+	renameTarget                  atomic.Pointer[renameTarget]
+	renameAliases                 []renameAlias
 	// lifeMu excludes VFS.Close from in-flight file mutations (Write/Truncate)
 	// without making ordinary writes wait for rename/remove backend I/O.
 	lifeMu sync.RWMutex
@@ -196,6 +197,14 @@ func NewVFS(backend Backend, opts EffectiveOptions) (*VFS, error) {
 
 func (v *VFS) readOnly() bool {
 	return v.opts.ReadOnly || v.backend.Capabilities().ReadOnly
+}
+
+func (v *VFS) mapClosedError(err error) error {
+	if err != nil && v.closed.Load() &&
+		(errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrClosed)) {
+		return os.ErrClosed
+	}
+	return err
 }
 
 // Close cancels in-flight backend requests, releases the disk cache and
@@ -574,7 +583,7 @@ func (v *VFS) listDirSourced(ctx context.Context, rel string) ([]Entry, bool, ui
 			return dirListResult{entries: entries, cached: false, seq: v.renameSeq.Load()}, nil
 		})
 		if err != nil {
-			return nil, false, 0, err
+			return nil, false, 0, v.mapClosedError(err)
 		}
 		out := v.overlayActiveWrites(rel, res.entries)
 		if v.metaEpochValue() == epoch {
@@ -713,7 +722,7 @@ func (v *VFS) lookupSourced(ctx context.Context, rel string) (string, Entry, boo
 			return lookupResult{actual: ".", entry: e, seq: v.renameSeq.Load()}, nil
 		})
 		if err != nil {
-			return "", Entry{}, false, 0, err
+			return "", Entry{}, false, 0, v.mapClosedError(err)
 		}
 		return ".", res.entry, res.cached, res.seq, nil
 	}
@@ -833,7 +842,7 @@ func (v *VFS) lookupSourced(ctx context.Context, rel string) (string, Entry, boo
 		return lookupResult{}, os.ErrNotExist
 	})
 	if err != nil {
-		return "", Entry{}, false, 0, err
+		return "", Entry{}, false, 0, v.mapClosedError(err)
 	}
 	return res.actual, res.entry, res.cached, res.seq, nil
 }
@@ -1097,6 +1106,9 @@ func (v *VFS) acquireWrite(req writeOpenRequest) (*writeSession, error) {
 		if _, exists := v.sessionEntry(rel); exists {
 			abandon()
 			return nil, errWriteOpenStale
+		}
+		if hook := v.testHookBeforeWriteRevalidate; hook != nil {
+			hook()
 		}
 		actual, fresh, lookupErr := v.lookup(v.ctx, rel)
 		_, sessionExists := v.sessionEntry(rel)
@@ -1685,16 +1697,23 @@ func (v *VFS) OpenFile(name string, flag int, perm os.FileMode) (File, error) {
 	}
 	for attempt := 0; attempt < 6; attempt++ {
 		f, err := v.openFileRel(rel, flag, perm)
-		if errors.Is(err, errWriteOpenStale) {
-			continue
-		}
 		if v.closed.Load() {
 			if f != nil {
 				_ = f.Close()
 			}
-			return nil, os.ErrClosed
+			if err == nil || errors.Is(err, errWriteOpenStale) ||
+				errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrClosed) {
+				return nil, os.ErrClosed
+			}
+			return nil, err
+		}
+		if errors.Is(err, errWriteOpenStale) {
+			continue
 		}
 		return f, err
+	}
+	if v.closed.Load() {
+		return nil, os.ErrClosed
 	}
 	return nil, errors.New("mount: file kept changing while opening")
 }
@@ -2248,7 +2267,7 @@ func (f *vfsFile) readAtLocked(p []byte, off int64) (int, error) {
 		}
 		n, err := f.session.f.ReadAt(p, off)
 		if err != nil {
-			return n, err
+			return n, f.v.mapClosedError(err)
 		}
 		if n < len(p) {
 			return n, io.EOF
@@ -2263,6 +2282,7 @@ func (f *vfsFile) readAtLocked(p []byte, off int64) (int, error) {
 		readEntry.Size = -1
 	}
 	n, err := f.v.readAt(f.v.ctx, f.rel, readEntry, off, p, &f.direct)
+	err = f.v.mapClosedError(err)
 	if f.sizeDiscovered && ((n > 0 && off+int64(n) > f.entry.Size) || errors.Is(err, io.EOF)) {
 		// A read crossed the previously discovered end or observed EOF before
 		// it: the object grew/shrank or was replaced in place. Drop the stale

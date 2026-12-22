@@ -2353,6 +2353,119 @@ func TestVFSWriteOpenLookupAfterCloseMapsContextCanceledToErrClosed(t *testing.T
 	}
 }
 
+func TestVFSWriteRevalidateAfterCloseMapsContextCanceledToErrClosed(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["victim"] = []byte("data")
+	v, err := NewVFS(mb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	v.testHookBeforeWriteRevalidate = func() {
+		close(entered)
+		<-release
+	}
+	type openResult struct {
+		f   File
+		err error
+	}
+	openDone := make(chan openResult, 1)
+	go func() {
+		f, err := v.OpenFile("/victim", os.O_RDWR, 0)
+		openDone <- openResult{f: f, err: err}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("write open did not reach revalidation hook")
+	}
+	if err := v.Close(); err != nil {
+		close(release)
+		t.Fatalf("Close: %v", err)
+	}
+	close(release)
+	res := <-openDone
+	if res.err == nil || !errors.Is(res.err, os.ErrClosed) || res.f != nil {
+		if res.f != nil {
+			_ = res.f.Close()
+		}
+		t.Fatalf("OpenFile after revalidation Close = (%v, %v), want (nil, os.ErrClosed)", res.f, res.err)
+	}
+	v.writeMu.Lock()
+	opening := len(v.opening)
+	writes := len(v.writes)
+	v.writeMu.Unlock()
+	if opening != 0 || writes != 0 {
+		t.Fatalf("post-Close revalidation leftovers: opening=%d writes=%d", opening, writes)
+	}
+}
+
+func TestVFSMetadataLookupAfterCloseMapsContextCanceledToErrClosed(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["victim"] = []byte("data")
+	cb := &contextCancelListBackend{memBackend: mb, started: make(chan struct{})}
+	v, err := NewVFS(cb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := v.Stat("/victim")
+		done <- err
+	}()
+	select {
+	case <-cb.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Stat did not reach blocked backend List")
+	}
+	if err := v.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := <-done; !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("Stat after Close lookup cancellation = %v, want os.ErrClosed", err)
+	}
+}
+
+func TestVFSReadAfterCloseMapsContextCanceledToErrClosed(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["victim"] = []byte("data")
+	cb := &contextCancelRangeBackend{memBackend: mb, started: make(chan struct{})}
+	v, err := NewVFS(cb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := v.OpenFile("/victim", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type readResult struct {
+		n   int
+		err error
+	}
+	done := make(chan readResult, 1)
+	go func() {
+		buf := make([]byte, 4)
+		n, err := f.Read(buf)
+		done <- readResult{n: n, err: err}
+	}()
+	select {
+	case <-cb.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Read did not reach blocked backend OpenRange")
+	}
+	if err := v.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	res := <-done
+	if !errors.Is(res.err, os.ErrClosed) {
+		t.Fatalf("Read after Close cancellation = (%d, %v), want os.ErrClosed", res.n, res.err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("handle Close: %v", err)
+	}
+}
+
 func TestWriteSessionSyncCleanRetiredIsNoop(t *testing.T) {
 	clean := &writeSession{}
 	if err := clean.sync(); err != nil {
@@ -2515,6 +2628,28 @@ func (b *contextCancelListBackend) List(ctx context.Context, rel string) ([]Entr
 		return nil, ctx.Err()
 	}
 	return b.memBackend.List(ctx, rel)
+}
+
+func (b *contextCancelListBackend) Stat(ctx context.Context, rel string) (Entry, error) {
+	if err := ctx.Err(); err != nil {
+		return Entry{}, err
+	}
+	return b.memBackend.Stat(ctx, rel)
+}
+
+type contextCancelRangeBackend struct {
+	*memBackend
+	once    sync.Once
+	started chan struct{}
+}
+
+func (b *contextCancelRangeBackend) OpenRange(ctx context.Context, rel string, offset, length int64) (io.ReadCloser, error) {
+	if rel == "victim" {
+		b.once.Do(func() { close(b.started) })
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return b.memBackend.OpenRange(ctx, rel, offset, length)
 }
 
 type hugeSparseBackend struct {

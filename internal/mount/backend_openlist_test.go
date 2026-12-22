@@ -725,3 +725,30 @@ func TestOpenListBackendRenameFallbackAndRollback(t *testing.T) {
 	}
 	_ = os.Remove(retained[0])
 }
+
+func TestMapBackendErrorClassifiesHTTPAuthFailures(t *testing.T) {
+	for _, msg := range []string{
+		"request failed, status: 403 Forbidden",
+		"request failed, status: 401 Unauthorized",
+		"request failed,code: 403, message: denied",
+		"request failed,code: 401, message: token invalid",
+		"403 Forbidden",
+		"access denied",
+		"upload not supported",
+	} {
+		mapped := mapBackendError(errors.New(msg))
+		if !errors.Is(mapped, os.ErrPermission) {
+			t.Fatalf("mapBackendError(%q) = %v, want os.ErrPermission", msg, mapped)
+		}
+	}
+	for _, msg := range []string{
+		"request failed, status: 500 Internal Server Error",
+		"request failed, status: 404 Not Found",
+		"connection reset",
+	} {
+		mapped := mapBackendError(errors.New(msg))
+		if errors.Is(mapped, os.ErrPermission) {
+			t.Fatalf("mapBackendError(%q) = %v, unexpectedly permission", msg, mapped)
+		}
+	}
+}

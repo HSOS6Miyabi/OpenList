@@ -746,8 +746,19 @@ func errorsIsPermission(err error) bool {
 	if err == nil {
 		return false
 	}
-	return errors.Is(err, os.ErrPermission) || errors.Is(err, errs.PermissionDenied) ||
-		strings.Contains(strings.ToLower(err.Error()), "permission denied") ||
-		strings.Contains(strings.ToLower(err.Error()), "not support upload") ||
-		strings.Contains(strings.ToLower(err.Error()), "upload not supported")
+	if errors.Is(err, os.ErrPermission) || errors.Is(err, errs.PermissionDenied) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"permission denied", "not support upload", "upload not supported",
+		"forbidden", "unauthorized", "access denied",
+		"status: 401", "status: 403", "status code 401", "status code 403",
+		"statuscode: 401", "statuscode: 403", "code: 401", "code: 403",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
 }
