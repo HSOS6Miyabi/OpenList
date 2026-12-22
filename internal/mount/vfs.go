@@ -79,11 +79,12 @@ type VFS struct {
 	// cacheKeys tracks paths seen by the disk range cache so directory
 	// removal/rename can invalidate every cached child, not just the
 	// directory's own (unused) key.
-	cacheKeyMu        sync.Mutex
-	cacheKeys         map[string]struct{}
-	cacheKeyPruneAt   int
-	cacheKeyActive    map[string]int
-	unknownRangeIdent map[string]unknownRangeIdentity
+	cacheKeyMu          sync.Mutex
+	cacheKeys           map[string]struct{}
+	cacheKeyPruneAt     int
+	unknownIdentPruneAt int
+	cacheKeyActive      map[string]int
+	unknownRangeIdent   map[string]unknownRangeIdentity
 	// namespaceEpoch changes on namespace mutations (mkdir/remove/rename);
 	// fileEpoch changes per path when an upload replaces file content. They
 	// let a write-open that materializes outside the session lock detect
@@ -1472,7 +1473,6 @@ func (v *VFS) pruneRangeCacheKeysLocked(keep string) {
 	if v.cacheKeyPruneAt < 64 {
 		v.cacheKeyPruneAt = 64
 	}
-	pruned := false
 	if len(v.cacheKeys) >= v.cacheKeyPruneAt {
 		for key := range v.cacheKeys {
 			if key == keep || v.cacheKeyActive[key] > 0 {
@@ -1482,9 +1482,15 @@ func (v *VFS) pruneRangeCacheKeysLocked(keep string) {
 				delete(v.cacheKeys, key)
 			}
 		}
-		pruned = true
+		v.cacheKeyPruneAt = len(v.cacheKeys) * 2
+		if v.cacheKeyPruneAt < 64 {
+			v.cacheKeyPruneAt = 64
+		}
 	}
-	if v.rangeCache != nil && len(v.unknownRangeIdent) >= v.cacheKeyPruneAt {
+	if v.unknownIdentPruneAt < 64 {
+		v.unknownIdentPruneAt = 64
+	}
+	if v.rangeCache != nil && len(v.unknownRangeIdent) >= v.unknownIdentPruneAt {
 		for key := range v.unknownRangeIdent {
 			if key == keep || v.cacheKeyActive[key] > 0 {
 				continue
@@ -1493,12 +1499,9 @@ func (v *VFS) pruneRangeCacheKeysLocked(keep string) {
 				delete(v.unknownRangeIdent, key)
 			}
 		}
-		pruned = true
-	}
-	if pruned {
-		v.cacheKeyPruneAt = len(v.cacheKeys) * 2
-		if v.cacheKeyPruneAt < 64 {
-			v.cacheKeyPruneAt = 64
+		v.unknownIdentPruneAt = len(v.unknownRangeIdent) * 2
+		if v.unknownIdentPruneAt < 64 {
+			v.unknownIdentPruneAt = 64
 		}
 	}
 }

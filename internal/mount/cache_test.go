@@ -2928,5 +2928,52 @@ func TestRangeCacheTrimPreservesExpiryOrder(t *testing.T) {
 		first = false
 		prev = e.cachedAt
 	}
+	if c.expOrder.Len() != 2 {
+		c.mu.Unlock()
+		t.Fatalf("expOrder length after trim = %d, want 2", c.expOrder.Len())
+	}
+	clock.Advance(9*time.Minute + 30*time.Second)
+	paths, _ := c.expireLocked(c.now())
+	if len(paths) != 1 || c.expOrder.Len() != 1 {
+		c.mu.Unlock()
+		t.Fatalf("expiry after trim removed %d paths, expOrder=%d; want 1/1", len(paths), c.expOrder.Len())
+	}
+	if c.keys[rangeCacheKeyHash("a")].blocks[0] == nil || c.keys[rangeCacheKeyHash("b")].blocks[0] != nil {
+		c.mu.Unlock()
+		t.Fatal("expiry boundary removed the wrong block after trim")
+	}
 	c.mu.Unlock()
+	c.removePaths(paths)
+}
+
+func TestRangeCacheConcurrentTrimAndReads(t *testing.T) {
+	const size = int64(64)
+	c, _ := newRCTestCache(t, 4, 0, 0)
+	content := rcTestContent(int(size))
+	src := newRCTestSource(content)
+	rcTestMustRead(t, c, "trim-race", size, 0, int(size), src.fetch, 0)
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			buf := make([]byte, 4)
+			for i := 0; i < 50; i++ {
+				off := int64((i * 4) % int(size))
+				n, err := c.ReadAt(context.Background(), "trim-race", size, off, buf, src.fetch, 0)
+				if n != 4 || err != nil || !bytes.Equal(buf, content[off:off+4]) {
+					t.Errorf("concurrent read off=%d = %q n=%d err=%v", off, buf[:n], n, err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			c.TrimBlocksToSize("trim-race", size-int64((i%4)*4))
+		}
+	}()
+	wg.Wait()
 }

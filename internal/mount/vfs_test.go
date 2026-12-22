@@ -3906,6 +3906,9 @@ func TestVFSUnknownRangeIdentityPrunedWhenNoCacheKey(t *testing.T) {
 		v.noteUnknownRangeIdentity(rel, Entry{Name: rel, ID: rel, Size: -1, ModTime: time.Unix(1700000000, 0)})
 	}
 	v.cacheKeyMu.Lock()
+	// Simulate a cache-key prune threshold that has grown large: unknown
+	// identity cleanup must not starve behind the other map's threshold.
+	v.cacheKeyPruneAt = 1 << 20
 	v.pruneRangeCacheKeysLocked("")
 	remaining := len(v.unknownRangeIdent)
 	v.cacheKeyMu.Unlock()
