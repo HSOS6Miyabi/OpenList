@@ -2277,6 +2277,8 @@ func TestVFSLateReadHandleFollowsConsecutiveRenames(t *testing.T) {
 	}
 	defer v.Close()
 	lookupEpoch := v.metaEpochValue()
+	lookupGen := v.renameSeq.Load()
+	lookupActive := v.renameActive.Load()
 	actual, e, err := v.lookup(v.ctx, "old.txt")
 	if err != nil {
 		t.Fatal(err)
@@ -2291,7 +2293,7 @@ func TestVFSLateReadHandleFollowsConsecutiveRenames(t *testing.T) {
 	if err := v.Rename("/mid.txt", "/new.txt"); err != nil {
 		t.Fatal(err)
 	}
-	v.trackFileHandle(f, lookupEpoch)
+	v.trackFileHandle(f, lookupEpoch, lookupGen, lookupActive)
 	defer f.Close()
 	if f.rel != "new.txt" {
 		t.Fatalf("late handle rel = %q, want new.txt", f.rel)
@@ -2332,6 +2334,140 @@ func TestVFSDirectoryHandleFollowsRename(t *testing.T) {
 	}
 	if len(entries) != 1 || entries[0].Name() != "child.txt" {
 		t.Fatalf("renamed directory handle entries = %v", entries)
+	}
+}
+
+func TestVFSRenameAliasGenerationHandlesRecreatedPath(t *testing.T) {
+	v, b := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
+	defer v.Close()
+	b.files["a"] = []byte("OLD")
+	lookupEpoch := v.metaEpochValue()
+	lookupGen := v.renameSeq.Load()
+	lookupActive := v.renameActive.Load()
+	actual, e, err := v.lookup(v.ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &vfsFile{v: v, rel: actual, entry: e, info: v.infoFor(actual, e), allowRead: true,
+		metaEpoch: v.metaEpochValue(), metaRefreshDeadline: v.attrExpiry(actual)}
+	if err := v.Rename("/a", "/c"); err != nil {
+		t.Fatal(err)
+	}
+	// A new object occupies the old path before the delayed handle registers.
+	nw, err := v.OpenFile("/a", os.O_CREATE|os.O_RDWR, 0o666)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nw.Write([]byte("NEW")); err != nil {
+		t.Fatal(err)
+	}
+	if err := nw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	v.trackFileHandle(f, lookupEpoch, lookupGen, lookupActive)
+	defer f.Close()
+	if f.rel != "c" {
+		t.Fatalf("handle for pre-rename object rel = %q, want c (old path was recreated)", f.rel)
+	}
+	buf := make([]byte, 3)
+	if _, err := f.ReadAt(buf, 0); err != nil || string(buf) != "OLD" {
+		t.Fatalf("handle content after recreate = %q, err=%v; want OLD", buf, err)
+	}
+}
+
+func TestVFSRenameAliasDoesNotRedirectNewRemovedOccupant(t *testing.T) {
+	v, b := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
+	defer v.Close()
+	b.files["a"] = []byte("OLD")
+	if err := v.Rename("/a", "/c"); err != nil {
+		t.Fatal(err)
+	}
+	nw, err := v.OpenFile("/a", os.O_CREATE|os.O_RDWR, 0o666)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nw.Write([]byte("NEW")); err != nil {
+		t.Fatal(err)
+	}
+	if err := nw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// This lookup observes the new occupant, not the old alias target.
+	lookupEpoch := v.metaEpochValue()
+	lookupGen := v.renameSeq.Load()
+	lookupActive := v.renameActive.Load()
+	actual, e, err := v.lookup(v.ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &vfsFile{v: v, rel: actual, entry: e, info: v.infoFor(actual, e), allowRead: true,
+		metaEpoch: v.metaEpochValue(), metaRefreshDeadline: v.attrExpiry(actual)}
+	if err := v.Remove("/a"); err != nil {
+		t.Fatal(err)
+	}
+	v.trackFileHandle(f, lookupEpoch, lookupGen, lookupActive)
+	if f.rel != "a" {
+		t.Fatalf("new occupant handle rel = %q, want a (must not redirect to historical alias)", f.rel)
+	}
+	_ = f.Close()
+}
+
+func TestVFSReadHandleOpenedDuringRenameKeepsNewOccupant(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["a"] = []byte("OLD")
+	bb := &blockingRenameBackend{memBackend: mb, started: make(chan struct{}), release: make(chan struct{})}
+	v, err := NewVFS(bb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	renameDone := make(chan error, 1)
+	go func() { renameDone <- v.Rename("/a", "/b") }()
+	select {
+	case <-bb.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("rename did not reach backend")
+	}
+	mb.mu.Lock()
+	mb.files["a"] = []byte("NEW")
+	mb.mu.Unlock()
+	type openResult struct {
+		f   File
+		err error
+	}
+	opened := make(chan openResult, 1)
+	go func() {
+		f, err := v.OpenFile("/a", os.O_RDONLY, 0)
+		opened <- openResult{f: f, err: err}
+	}()
+	// Wait until the concurrent open has looked up the new occupant and
+	// registered its handle before allowing Rename to finish.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		v.readMu.Lock()
+		n := len(v.readHandles)
+		v.readMu.Unlock()
+		if n > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(bb.release)
+			t.Fatal("concurrent open did not register a handle")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	close(bb.release)
+	if err := <-renameDone; err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	res := <-opened
+	if res.err != nil {
+		t.Fatalf("open during rename: %v", res.err)
+	}
+	defer res.f.Close()
+	buf := make([]byte, 3)
+	if _, err := res.f.ReadAt(buf, 0); err != nil || string(buf) != "NEW" {
+		t.Fatalf("handle opened during rename content = %q, err=%v; want NEW", buf, err)
 	}
 }
 
