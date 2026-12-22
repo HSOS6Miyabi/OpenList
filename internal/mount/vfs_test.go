@@ -2200,6 +2200,49 @@ func TestVFSCloseAggregatesBaseErrors(t *testing.T) {
 	check(v.Close())
 }
 
+func TestVFSStagingCleanupFailureDeferredToClose(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	v, err := NewVFS(mb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	attempts := 0
+	v.testRemoveStagingFile = func(path string) error {
+		attempts++
+		if attempts == 1 {
+			return errors.New("injected busy staging file")
+		}
+		return os.Remove(path)
+	}
+	w, err := v.OpenFile("/f.txt", os.O_CREATE|os.O_RDWR, 0o666)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wf := w.(*vfsFile)
+	stagingPath := wf.session.path
+	if _, err := w.Write([]byte("payload")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("writer Close: %v", err)
+	}
+	if _, err := os.Stat(stagingPath); err != nil {
+		t.Fatalf("staging path after deferred cleanup failure: %v", err)
+	}
+	v.closeRetryMu.Lock()
+	pending := len(v.closePendingStaging)
+	v.closeRetryMu.Unlock()
+	if pending != 1 {
+		t.Fatalf("pending staging paths = %d, want 1", pending)
+	}
+	if err := v.Close(); err != nil {
+		t.Fatalf("VFS.Close retry: %v", err)
+	}
+	if _, err := os.Stat(stagingPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("staging path after VFS.Close retry: %v; want not exist", err)
+	}
+}
+
 func TestVFSReadOpenAfterCloseReturnsErrClosed(t *testing.T) {
 	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
 	mb.dirs["dir"] = true

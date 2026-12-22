@@ -311,6 +311,27 @@ func (v *VFS) removeStagingFile(path string) error {
 	return os.Remove(path)
 }
 
+func (v *VFS) cleanupStagingPath(path string) {
+	if path == "" {
+		return
+	}
+	if err := v.removeStagingFile(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Warnf("mount: remove staging file %s: %v", path, err)
+		v.closeRetryMu.Lock()
+		found := false
+		for _, pending := range v.closePendingStaging {
+			if pending == path {
+				found = true
+				break
+			}
+		}
+		if !found {
+			v.closePendingStaging = append(v.closePendingStaging, path)
+		}
+		v.closeRetryMu.Unlock()
+	}
+}
+
 func cleanRel(name string) (string, error) {
 	s := strings.ReplaceAll(name, "\\", "/")
 	for _, part := range strings.Split(s, "/") {
@@ -1311,7 +1332,7 @@ func (v *VFS) createWriteSession(rel string, e Entry, materialize, dirty bool) (
 	tmpPath := f.Name()
 	cleanup := func(err error) (*writeSession, error) {
 		_ = f.Close()
-		_ = os.Remove(tmpPath)
+		v.cleanupStagingPath(tmpPath)
 		return nil, err
 	}
 	if materialize {
@@ -2190,7 +2211,7 @@ func (v *VFS) discardSessionLocked(s *writeSession) {
 		s.f = nil
 	}
 	if s.path != "" {
-		_ = os.Remove(s.path)
+		v.cleanupStagingPath(s.path)
 	}
 	s.dirty = false
 	s.discarded = true
@@ -2257,7 +2278,7 @@ func (v *VFS) releaseWrite(s *writeSession, upload bool) error {
 			_ = s.f.Close()
 			s.f = nil
 		}
-		_ = os.Remove(s.path)
+		v.cleanupStagingPath(s.path)
 		if v.writes[s.rel] == s {
 			delete(v.writes, s.rel)
 			v.publishWriteViewLocked()
@@ -2816,9 +2837,7 @@ func (v *VFS) retireClosedSession(s *writeSession) {
 	s.mu.Unlock()
 	_ = staging.Close()
 	if stagingPath != "" {
-		if err := os.Remove(stagingPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			log.Warnf("mount: remove retired staging file %s: %v", stagingPath, err)
-		}
+		v.cleanupStagingPath(stagingPath)
 	}
 	// Keep writeMu until the staging pathname is gone so cleanup is fully
 	// serialized with any concurrent reopen or session retirement.
