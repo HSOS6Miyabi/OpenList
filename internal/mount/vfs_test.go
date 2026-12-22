@@ -494,6 +494,9 @@ func TestVFSReadOnlyOptionBlocksMutationsWithWritableBackend(t *testing.T) {
 	if err := v.Rename("../escape", "/b"); !errors.Is(err, os.ErrInvalid) {
 		t.Fatalf("invalid Rename path on read-only option = %v, want os.ErrInvalid", err)
 	}
+	if err := v.Rename("/a", "../escape"); !errors.Is(err, os.ErrInvalid) {
+		t.Fatalf("invalid Rename target on read-only option = %v, want os.ErrInvalid", err)
+	}
 	mb.mu.Lock()
 	content := string(mb.files["a"])
 	_, bCreated := mb.files["b"]
@@ -512,7 +515,15 @@ func TestVFSDirectoryOpenFlags(t *testing.T) {
 		v, b := newTestVFS(t, CacheModeOff, caps)
 		b.files["d/a.txt"] = []byte("a")
 		b.dirs["d"] = true
-		for _, flag := range []int{os.O_WRONLY, os.O_RDWR, os.O_RDONLY | os.O_TRUNC} {
+		for _, flag := range []int{
+			os.O_WRONLY,
+			os.O_RDWR,
+			os.O_RDONLY | os.O_TRUNC,
+			os.O_WRONLY | os.O_TRUNC,
+			os.O_RDONLY | os.O_CREATE,
+			os.O_WRONLY | os.O_APPEND,
+			os.O_RDWR | os.O_CREATE,
+		} {
 			f, err := v.OpenFile("/d", flag, 0)
 			if err != nil {
 				t.Fatalf("readOnly=%v OpenFile(dir, %#x): %v", readOnly, flag, err)
@@ -527,6 +538,32 @@ func TestVFSDirectoryOpenFlags(t *testing.T) {
 		}
 		_ = v.Close()
 	}
+}
+
+func TestVFSInvalidOperationErrorsWrapErrInvalid(t *testing.T) {
+	v, b := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
+	b.dirs["d"] = true
+	dir, err := v.OpenFile("/d", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 1)
+	if _, rerr := dir.Read(buf); !errors.Is(rerr, os.ErrInvalid) {
+		t.Fatalf("Read on directory error = %v, want os.ErrInvalid", rerr)
+	}
+	if _, rerr := dir.ReadAt(buf, 0); !errors.Is(rerr, os.ErrInvalid) {
+		t.Fatalf("ReadAt on directory error = %v, want os.ErrInvalid", rerr)
+	}
+	_ = dir.Close()
+	b.files["file"] = []byte("x")
+	file, err := v.OpenFile("/file", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, rerr := file.Readdir(-1); !errors.Is(rerr, os.ErrInvalid) {
+		t.Fatalf("Readdir on regular file error = %v, want os.ErrInvalid", rerr)
+	}
+	_ = file.Close()
 }
 
 func TestVFSReaddirAndStat(t *testing.T) {

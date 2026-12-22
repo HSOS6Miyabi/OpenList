@@ -2121,7 +2121,7 @@ func (f *vfsFile) Read(p []byte) (int, error) {
 		return 0, err
 	}
 	if f.dir {
-		return 0, errors.New("mount: read on directory")
+		return 0, fmt.Errorf("%w: mount: read on directory", os.ErrInvalid)
 	}
 	if !f.allowRead {
 		return 0, os.ErrPermission
@@ -2148,7 +2148,7 @@ func (f *vfsFile) ReadAt(p []byte, off int64) (int, error) {
 		return 0, err
 	}
 	if f.dir {
-		return 0, errors.New("mount: read on directory")
+		return 0, fmt.Errorf("%w: mount: read on directory", os.ErrInvalid)
 	}
 	if !f.allowRead {
 		return 0, os.ErrPermission
@@ -2477,7 +2477,7 @@ func (f *vfsFile) Readdir(count int) ([]os.FileInfo, error) {
 		return nil, err
 	}
 	if !f.dir {
-		return nil, errors.New("mount: readdir on regular file")
+		return nil, fmt.Errorf("%w: mount: readdir on regular file", os.ErrInvalid)
 	}
 	if f.dirDone {
 		return nil, io.EOF
