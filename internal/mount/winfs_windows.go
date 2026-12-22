@@ -158,9 +158,10 @@ func mountWinFSP(fs *VFS, settings MountSettings) (*winFSPHandle, error) {
 		return nil, err
 	}
 
+	volumeLabel := WinFSPVolumeLabel(settings.VolumeName)
 	prefix := ""
 	if settings.NetworkMode {
-		prefix = winFSPNetworkPrefix(settings.VolumeName, mountPoint)
+		prefix = winFSPNetworkPrefix(volumeLabel, mountPoint)
 	}
 
 	// Load the WinFsp DLL explicitly so a missing installation produces an
@@ -207,7 +208,7 @@ func mountWinFSP(fs *VFS, settings MountSettings) (*winFSPHandle, error) {
 	// BehaviourSetVolumeLabel implementation only writes the in-memory label,
 	// so call it once with the freshly created FileSystemRef. This is what
 	// Windows reports as VolumeName / DriveInfo.VolumeLabel.
-	if label := WinFSPVolumeLabel(settings.VolumeName); label != "" {
+	if label := volumeLabel; label != "" {
 		if setter, ok := behaviour.(winfsp.BehaviourSetVolumeLabel); ok {
 			if err := setter.SetVolumeLabel(&fspFS.FileSystemRef, label, &winfsp.FSP_FSCTL_VOLUME_INFO{}); err != nil {
 				labelErr := fmt.Errorf("mount: set WinFsp volume label %q: %w", label, err)
