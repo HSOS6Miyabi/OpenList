@@ -29,7 +29,7 @@ func TestParseMountSize(t *testing.T) {
 			t.Errorf("parseMountSize(%q) = %d, %v; want %d", input, got, err, want)
 		}
 	}
-	for _, input := range []string{"", "-1", "abc", "1XB", "10QQ", "NaNM", "Mi", "1.2.3Gi", "1..5M", "NaNMi", "InfG", "8E", "8.0E", "8Ei", "8192P"} {
+	for _, input := range []string{"", "-1", "abc", "1XB", "10QQ", "NaNM", "Mi", "1.2.3Gi", "1..5M", "NaNMi", "InfG", "8E", "8.0E", "8Ei", "8192P", "0.4B", "0.01B", "0.0001K"} {
 		if got, err := parseMountSize(input); err == nil {
 			t.Errorf("parseMountSize(%q) = %d, want error", input, got)
 		}

@@ -454,7 +454,11 @@ func parseMountSize(s string) (int64, error) {
 	if val >= float64(math.MaxInt64) || val < 0 {
 		return 0, fmt.Errorf("size %q out of range", s)
 	}
-	return int64(val + 0.5), nil
+	bytes := int64(val + 0.5)
+	if val > 0 && bytes == 0 {
+		return 0, fmt.Errorf("size %q is positive but smaller than 1 byte; use 0 or off to disable", s)
+	}
+	return bytes, nil
 }
 
 // parseMountDuration accepts Go durations plus day/week units commonly used
