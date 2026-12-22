@@ -969,6 +969,9 @@ func TestVFSRemoveAndRenameCoordinateWithActiveWrites(t *testing.T) {
 	if err := v.Rename("/move.txt", "/moved.txt"); err != nil {
 		t.Fatalf("rename with active writer: %v", err)
 	}
+	if st, err := mv.Stat(); err != nil || st.Name() != "moved.txt" {
+		t.Fatalf("stat renamed writer = %v, %v; want name moved.txt", st, err)
+	}
 	if _, err := mv.WriteAt([]byte("FINAL!"), 0); err != nil {
 		t.Fatalf("write after rename: %v", err)
 	}
@@ -1167,5 +1170,171 @@ func TestVFSStreamingBackendMinimalWritesUseReadCache(t *testing.T) {
 				t.Fatalf("streaming read = %q", got)
 			}
 		})
+	}
+}
+
+func TestVFSReadHandleSeesSameMetadataOverwriteAndRecreate(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["same.bin"] = []byte("abcd")
+	eff := testEffective(CacheModeMinimal, t.TempDir())
+	// Disable metadata caches so the test exercises the direct-read buffer,
+	// not attribute TTL refresh.
+	eff.AttrTimeout = 0
+	eff.DirCacheTime = 0
+	v, err := NewVFS(mb, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	reader, err := v.OpenFile("/same.bin", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	buf := make([]byte, 4)
+	if _, err := reader.ReadAt(buf, 0); err != nil || string(buf) != "abcd" {
+		t.Fatalf("warm direct read = %q, %v", buf, err)
+	}
+	// Same-size overwrite with identical metadata tuple.
+	writer, err := v.OpenFile("/same.bin", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.WriteAt([]byte("ABCD"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reader.ReadAt(buf, 0); err != nil || string(buf) != "ABCD" {
+		t.Fatalf("reader after same-size overwrite = %q, %v; stale direct buffer?", buf, err)
+	}
+
+	// Remove and recreate with the same size/metadata behind the VFS.
+	mb.mu.Lock()
+	mb.files["recreate.bin"] = []byte("AAAA")
+	mb.mu.Unlock()
+	reader2, err := v.OpenFile("/recreate.bin", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader2.Close()
+	if _, err := reader2.ReadAt(buf, 0); err != nil || string(buf) != "AAAA" {
+		t.Fatalf("warm recreate read = %q, %v", buf, err)
+	}
+	if err := v.Remove("/recreate.bin"); err != nil {
+		t.Fatal(err)
+	}
+	mb.mu.Lock()
+	mb.files["recreate.bin"] = []byte("BBBB")
+	mb.mu.Unlock()
+	if _, err := reader2.ReadAt(buf, 0); err != nil || string(buf) != "BBBB" {
+		t.Fatalf("reader after remove+recreate = %q, %v; stale direct buffer?", buf, err)
+	}
+}
+
+func TestVFSExistingReaderAttachesToActiveWriter(t *testing.T) {
+	v, b := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
+	b.files["live.bin"] = []byte("abcd")
+	reader, err := v.OpenFile("/live.bin", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 4)
+	if _, err := reader.ReadAt(buf, 0); err != nil || string(buf) != "abcd" {
+		t.Fatalf("warm read = %q, %v", buf, err)
+	}
+	writer, err := v.OpenFile("/live.bin", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.WriteAt([]byte("WXYZ"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reader.ReadAt(buf, 0); err != nil || string(buf) != "WXYZ" {
+		t.Fatalf("reader during active write = %q, %v; want WXYZ", buf, err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reader.ReadAt(buf, 0); err != nil || string(buf) != "WXYZ" {
+		t.Fatalf("reader after writer close = %q, %v", buf, err)
+	}
+	if err := reader.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b.mu.Lock()
+	final := string(b.files["live.bin"])
+	b.mu.Unlock()
+	if final != "WXYZ" {
+		t.Fatalf("backend final = %q", final)
+	}
+}
+
+type blockingRenameBackend struct {
+	*memBackend
+	once    sync.Once
+	started chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingRenameBackend) Rename(ctx context.Context, oldRel, newRel string) error {
+	if err := b.memBackend.Rename(ctx, oldRel, newRel); err != nil {
+		return err
+	}
+	b.once.Do(func() {
+		close(b.started)
+		<-b.release
+	})
+	return nil
+}
+
+func TestVFSSyncDuringRenameUploadsToNewPath(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["old.txt"] = []byte("stale")
+	bb := &blockingRenameBackend{memBackend: mb, started: make(chan struct{}), release: make(chan struct{})}
+	v, err := NewVFS(bb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	w, err := v.OpenFile("/old.txt", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.WriteAt([]byte("NEW1"), 0); err != nil {
+		t.Fatal(err)
+	}
+	renameDone := make(chan error, 1)
+	go func() { renameDone <- v.Rename("/old.txt", "/new.txt") }()
+	select {
+	case <-bb.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("rename did not reach backend")
+	}
+	// The backend has moved old.txt -> new.txt, but Rename is still holding
+	// writeMu before it rebinds the staging session.
+	if _, err := w.WriteAt([]byte("NEW2"), 0); err != nil {
+		t.Fatal(err)
+	}
+	syncDone := make(chan error, 1)
+	go func() { syncDone <- w.Sync() }()
+	time.Sleep(20 * time.Millisecond)
+	close(bb.release)
+	if err := <-renameDone; err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	if err := <-syncDone; err != nil {
+		t.Fatalf("sync during rename: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	mb.mu.Lock()
+	newContent := string(mb.files["new.txt"])
+	_, oldExists := mb.files["old.txt"]
+	mb.mu.Unlock()
+	if newContent != "NEW2e" || oldExists {
+		t.Fatalf("post-rename backend: new.txt=%q oldExists=%v", newContent, oldExists)
 	}
 }

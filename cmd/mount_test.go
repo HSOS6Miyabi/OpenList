@@ -25,7 +25,7 @@ func TestParseMountSize(t *testing.T) {
 			t.Errorf("parseMountSize(%q) = %d, %v; want %d", input, got, err, want)
 		}
 	}
-	for _, input := range []string{"", "-1", "abc", "1XB", "10QQ", "NaNM", "Mi", "1.2.3Gi", "1..5M", "NaNMi", "InfG"} {
+	for _, input := range []string{"", "-1", "abc", "1XB", "10QQ", "NaNM", "Mi", "1.2.3Gi", "1..5M", "NaNMi", "InfG", "8E", "8.0E", "8Ei", "8192P"} {
 		if got, err := parseMountSize(input); err == nil {
 			t.Errorf("parseMountSize(%q) = %d, want error", input, got)
 		}
@@ -50,7 +50,7 @@ func TestParseMountDuration(t *testing.T) {
 			t.Errorf("parseMountDuration(%q) = %s, %v; want %s", input, got, err, want)
 		}
 	}
-	for _, input := range []string{"", "1", "day", "1x", "1d2", "m"} {
+	for _, input := range []string{"", "1", "day", "1x", "1d2", "m", "106751d23h47m16.854775808s"} {
 		if got, err := parseMountDuration(input); err == nil {
 			t.Errorf("parseMountDuration(%q) = %s, want error", input, got)
 		}

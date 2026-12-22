@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -198,6 +199,22 @@ func TestOpenListBackendLocalRoundTrip(t *testing.T) {
 	if len(leftovers)+len(leftovers2) != 0 {
 		t.Fatalf("temporary rename backups left behind: %v %v", leftovers, leftovers2)
 	}
+	if runtime.GOOS == "windows" {
+		// On a case-insensitive filesystem a differing-case destination
+		// directory is the same directory as the source's parent.
+		if err := os.MkdirAll(filepath.Join(root, "CaseAliasDir"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "CaseAliasDir", "alias-src.txt"), []byte("ALIAS"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := backend.Rename(ctx, "CaseAliasDir/alias-src.txt", "casealiasdir/alias-dst.txt"); err != nil {
+			t.Fatalf("case-insensitive directory alias rename: %v", err)
+		}
+		if data, err := os.ReadFile(filepath.Join(root, "CaseAliasDir", "alias-dst.txt")); err != nil || string(data) != "ALIAS" {
+			t.Fatalf("case-alias renamed content = %q, %v", data, err)
+		}
+	}
 }
 
 func TestOpenListBackendSubPath(t *testing.T) {
@@ -336,16 +353,35 @@ func TestOpenListBackendVFSLocalWritesAndRenameReplacement(t *testing.T) {
 
 type renameFaultDriver struct {
 	*local.Local
-	failSuffix string
-	failCount  int
+	failSuffix     string
+	failMoveSuffix string
+	failCount      int
+	failMoveCount  int
+	failMoveAfter  int
+	moveCalls      int
+	failAfter      int
+	renameMatches  int
 }
 
 func (d *renameFaultDriver) Rename(ctx context.Context, srcObj model.Obj, newName string) error {
 	if d.failCount > 0 && strings.HasSuffix(strings.ReplaceAll(srcObj.GetPath(), "\\", "/"), d.failSuffix) {
-		d.failCount--
-		return errors.New("injected rename failure")
+		d.renameMatches++
+		if d.renameMatches > d.failAfter {
+			d.failCount--
+			return errors.New("injected rename failure")
+		}
 	}
 	return d.Local.Rename(ctx, srcObj, newName)
+}
+
+func (d *renameFaultDriver) Move(ctx context.Context, srcObj, dstDir model.Obj) error {
+	matches := strings.HasSuffix(strings.ReplaceAll(srcObj.GetPath(), "\\", "/"), d.failMoveSuffix)
+	d.moveCalls++
+	if d.failMoveCount > 0 && matches && d.moveCalls > d.failMoveAfter {
+		d.failMoveCount--
+		return errors.New("injected move failure")
+	}
+	return d.Local.Move(ctx, srcObj, dstDir)
 }
 
 func TestOpenListBackendRenameFallbackAndRollback(t *testing.T) {
@@ -429,4 +465,45 @@ func TestOpenListBackendRenameFallbackAndRollback(t *testing.T) {
 	if len(leftovers)+len(moreLeftovers) != 0 {
 		t.Fatalf("temporary backups left after rollback: %v %v", leftovers, moreLeftovers)
 	}
+
+	// If both the final rename AND moving the source back fail, the collision
+	// backup must not be restored over the source. Source bytes, target bytes
+	// and the retained unrelated backup must all survive.
+	if err := os.MkdirAll(filepath.Join(root, "rollback-both"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	write("both-src.txt", "SOURCE3")
+	write(filepath.Join("rollback-both", "both-src.txt"), "UNRELATED3")
+	write(filepath.Join("rollback-both", "both-target.txt"), "TARGET3")
+	fault = &renameFaultDriver{
+		Local:          localDriver,
+		failSuffix:     "/rollback-both/both-src.txt",
+		failCount:      100,
+		failMoveSuffix: "/rollback-both/both-src.txt",
+		failMoveCount:  100,
+		failMoveAfter:  1,
+		failAfter:      1,
+	}
+	faultBackend = NewOpenListBackend(fault, "/")
+	err := faultBackend.Rename(ctx, "both-src.txt", "rollback-both/both-target.txt")
+	if err == nil {
+		t.Fatal("rename unexpectedly succeeded despite final rename and move-back failures")
+	}
+	if got := read(filepath.Join("rollback-both", "both-src.txt")); got != "SOURCE3" {
+		t.Fatalf("source was overwritten when move-back failed: got %q", got)
+	}
+	if got := read(filepath.Join("rollback-both", "both-target.txt")); got != "TARGET3" {
+		t.Fatalf("target was not restored: got %q", got)
+	}
+	retained, _ := filepath.Glob(filepath.Join(root, "rollback-both", ".openlist-mount-tmp-*"))
+	if len(retained) != 1 {
+		t.Fatalf("expected one retained collision backup, got %v", retained)
+	}
+	if data, err := os.ReadFile(retained[0]); err != nil || string(data) != "UNRELATED3" {
+		t.Fatalf("retained collision backup = %q, %v; want UNRELATED3", data, err)
+	}
+	if !strings.Contains(err.Error(), filepath.Base(retained[0])) {
+		t.Fatalf("error does not name retained backup %s: %v", filepath.Base(retained[0]), err)
+	}
+	_ = os.Remove(retained[0])
 }

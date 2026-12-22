@@ -288,7 +288,9 @@ func parseMountSize(s string) (int64, error) {
 		return 0, fmt.Errorf("unknown size suffix %q", suffix)
 	}
 	val := num * mult
-	if val > float64(math.MaxInt64) || val < 0 {
+	// float64(math.MaxInt64) rounds up to 2^63; conversion of exactly 2^63
+	// to int64 is out of range and produces MinInt64 on amd64.
+	if val >= float64(math.MaxInt64) || val < 0 {
 		return 0, fmt.Errorf("size %q out of range", s)
 	}
 	return int64(val + 0.5), nil
@@ -359,7 +361,7 @@ func parseMountDuration(s string) (time.Duration, error) {
 		}
 		total += v * float64(mult)
 	}
-	if total > float64(math.MaxInt64) {
+	if total >= float64(math.MaxInt64) {
 		return 0, fmt.Errorf("duration %q out of range", s)
 	}
 	d := time.Duration(total)

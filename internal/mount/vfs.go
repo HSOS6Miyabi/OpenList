@@ -851,6 +851,7 @@ type vfsFile struct {
 	appendMode bool
 	session    *writeSession
 	direct     directReadBuf
+	metaEpoch  uint64
 }
 
 func (f *vfsFile) failClosed() error {
@@ -954,7 +955,7 @@ func (v *VFS) OpenFile(name string, flag int, perm os.FileMode) (File, error) {
 		}
 		_ = v.releaseWrite(s, false)
 	}
-	return &vfsFile{v: v, rel: actual, entry: e, info: info, allowRead: allowRead, allowWrite: false}, nil
+	return &vfsFile{v: v, rel: actual, entry: e, info: info, allowRead: allowRead, allowWrite: false, metaEpoch: v.metaEpochValue()}, nil
 }
 
 func (v *VFS) lookupEntry(rel string) (Entry, error) {
@@ -1090,6 +1091,12 @@ func (f *vfsFile) ReadAt(p []byte, off int64) (int, error) {
 }
 
 func (f *vfsFile) readAtLocked(p []byte, off int64) (int, error) {
+	if f.session == nil {
+		if !f.allowRead {
+			return 0, os.ErrPermission
+		}
+		f.refreshReadMetadataLocked()
+	}
 	if f.session != nil {
 		f.session.mu.Lock()
 		defer f.session.mu.Unlock()
@@ -1105,10 +1112,6 @@ func (f *vfsFile) readAtLocked(p []byte, off int64) (int, error) {
 		}
 		return n, nil
 	}
-	if !f.allowRead {
-		return 0, os.ErrPermission
-	}
-	f.refreshReadMetadataLocked()
 	return f.v.readAt(f.v.ctx, f.rel, f.entry, off, p, &f.direct)
 }
 
@@ -1120,14 +1123,43 @@ func (f *vfsFile) refreshReadMetadataLocked() {
 	if f.session != nil || f.dir {
 		return
 	}
+	epochBefore := f.v.metaEpochValue()
 	actual, e, err := f.v.lookup(f.v.ctx, f.rel)
 	if err != nil || e.IsDir {
 		return
 	}
-	changed := actual != f.rel || e.Size != f.entry.Size || e.ID != f.entry.ID || !e.ModTime.Equal(f.entry.ModTime)
+	// If another handle is staging writes for this path, read through its
+	// session so the reader sees in-progress data instead of pairing a live
+	// size with stale backend bytes.
+	if s := f.v.retainWriteSession(actual); s != nil {
+		s.mu.Lock()
+		var st os.FileInfo
+		var serr error
+		if s.f != nil {
+			st, serr = s.f.Stat()
+		} else {
+			serr = os.ErrClosed
+		}
+		s.mu.Unlock()
+		if serr == nil {
+			live := Entry{Name: stdpath.Base(s.rel), Size: st.Size(), ModTime: st.ModTime()}
+			f.rel = actual
+			f.entry = live
+			f.info = f.v.infoFor(actual, live)
+			f.session = s
+			f.direct = directReadBuf{}
+			f.metaEpoch = f.v.metaEpochValue()
+			return
+		}
+		_ = f.v.releaseWrite(s, false)
+	}
+	epochAfter := f.v.metaEpochValue()
+	changed := actual != f.rel || e.Size != f.entry.Size || e.ID != f.entry.ID ||
+		!e.ModTime.Equal(f.entry.ModTime) || epochBefore != epochAfter || epochAfter != f.metaEpoch
 	f.rel = actual
 	f.entry = e
 	f.info = f.v.infoFor(actual, e)
+	f.metaEpoch = epochAfter
 	if changed {
 		f.direct = directReadBuf{}
 	}
@@ -1340,10 +1372,10 @@ func (f *vfsFile) statLocked() (os.FileInfo, error) {
 		e.Size = st.Size()
 		e.ModTime = st.ModTime()
 		e.IsDir = false
-		if e.Name == "" {
-			e.Name = stdpath.Base(f.rel)
-		}
-		return &fileInfo{entry: e, readOnly: f.v.readOnly(), path: f.rel}, nil
+		// A rename may have rebound the session to a new name/path while this
+		// handle is still open; report the live session identity.
+		e.Name = stdpath.Base(f.session.rel)
+		return &fileInfo{entry: e, readOnly: f.v.readOnly(), path: f.session.rel}, nil
 	}
 	f.refreshReadMetadataLocked()
 	return f.info, nil
@@ -1358,9 +1390,15 @@ func (f *vfsFile) Sync() error {
 	if f.session == nil {
 		return nil
 	}
-	f.session.mu.Lock()
-	defer f.session.mu.Unlock()
-	return f.session.syncLocked()
+	// Serialize flushes with rename/remove, which hold writeMu while they
+	// upload and then rebind session paths. Otherwise Sync could upload to
+	// the old path between the backend move and the session rebind.
+	f.v.writeMu.Lock()
+	defer f.v.writeMu.Unlock()
+	s := f.session
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.syncLocked()
 }
 
 func (f *vfsFile) Truncate(size int64) error {
@@ -1536,8 +1574,10 @@ func (v *VFS) Rename(source, target string) error {
 
 	// Preserve the target's requested spelling (the destination might not
 	// exist yet); only the source needs canonical case.
-	if err := v.backend.Rename(v.ctx, oldActual, newRel); err != nil {
-		return mapBackendError(err)
+	renameErr := v.backend.Rename(v.ctx, oldActual, newRel)
+	var cleanupErr *renameCleanupError
+	if renameErr != nil && !errors.As(renameErr, &cleanupErr) {
+		return mapBackendError(renameErr)
 	}
 
 	sourceSet := make(map[*writeSession]bool, len(sourceSessions))
@@ -1548,7 +1588,9 @@ func (v *VFS) Rename(source, target string) error {
 		if v.writes[session.key] == session.s {
 			delete(v.writes, session.key)
 		}
+		session.s.mu.Lock()
 		session.s.rel = newKey
+		session.s.mu.Unlock()
 		v.writes[newKey] = session.s
 	}
 	discarded := make(map[*writeSession]bool)
@@ -1565,6 +1607,12 @@ func (v *VFS) Rename(source, target string) error {
 		v.invalidateSubtree(targetActual)
 	}
 	v.clearMeta()
+	if cleanupErr != nil {
+		// The namespace change happened. Keep VFS session/metadata state in
+		// sync with it and surface the leftover-backup problem via logs; a
+		// WinFsp error here would make gofs reopen the handle at the old path.
+		log.Errorf("mount: rename completed with a cleanup error: %v", cleanupErr)
+	}
 	return nil
 }
 

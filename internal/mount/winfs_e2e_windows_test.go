@@ -92,6 +92,30 @@ func TestWinFSPEndToEnd(t *testing.T) {
 	if data, err := os.ReadFile(filepath.Join(driveRoot, "folder", "nested.txt")); err != nil || string(data) != "nested value" {
 		t.Fatalf("read nested: %q, %v", data, err)
 	}
+	// FILE_OPEN_IF with read access is exposed by gofs as O_RDONLY|O_CREATE:
+	// creating through that flag must still create an empty backend file.
+	lockFile, err := os.OpenFile(filepath.Join(driveRoot, "created-readonly.txt"), os.O_RDONLY|os.O_CREATE, 0o666)
+	if err != nil {
+		t.Fatalf("O_RDONLY|O_CREATE through WinFsp: %v", err)
+	}
+	if st, err := lockFile.Stat(); err != nil || st.Size() != 0 {
+		t.Fatalf("O_RDONLY|O_CREATE stat = %v, %v", st, err)
+	}
+	_ = lockFile.Close()
+	createdReadOnly := false
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		backend.mu.Lock()
+		_, createdReadOnly = backend.files["created-readonly.txt"]
+		backend.mu.Unlock()
+		if createdReadOnly {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !createdReadOnly {
+		t.Fatal("O_RDONLY|O_CREATE through WinFsp did not create backend file")
+	}
 	// Random access at unaligned offsets exercises the disk cache and its
 	// read-ahead far more aggressively than a single sequential read.
 	f, err := os.Open(filepath.Join(driveRoot, "big.bin"))

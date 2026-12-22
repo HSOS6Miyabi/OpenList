@@ -22,7 +22,6 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/stream"
 	"github.com/OpenListTeam/OpenList/v4/pkg/http_range"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
-	log "github.com/sirupsen/logrus"
 )
 
 // OpenListBackend exposes one initialized OpenList storage driver and an
@@ -337,7 +336,12 @@ func (b *OpenListBackend) Rename(ctx context.Context, oldRel, newRel string) err
 		return mapBackendError(err)
 	}
 	caseOnly := oldFull != newFull && strings.EqualFold(oldFull, newFull)
-	if oldDir == newDir {
+	// Paths differing only by case refer to the same directory on
+	// case-insensitive backends (notably Local on Windows). Treat them as a
+	// same-directory rename instead of going through the cross-directory
+	// backup flow, which would mistake the source for a basename collision.
+	sameDir := oldDir == newDir || strings.EqualFold(oldDir, newDir)
+	if sameDir {
 		// Try the driver's rename directly first. Most drivers replace an
 		// existing target atomically; for those that refuse a collision we
 		// temporarily move the target aside and restore it on failure.
@@ -365,7 +369,7 @@ func (b *OpenListBackend) Rename(ctx context.Context, oldRel, newRel string) err
 			return mapBackendError(err)
 		}
 		if err := op.Remove(ctx, b.storage, backupFull); err != nil {
-			log.Warnf("mount: rename succeeded but removing backup %s failed: %v", backupFull, err)
+			return &renameCleanupError{Err: fmt.Errorf("rename succeeded but removing backup %s failed: %w", backupFull, err)}
 		}
 		return nil
 	}
@@ -379,10 +383,21 @@ func (b *OpenListBackend) Rename(ctx context.Context, oldRel, newRel string) err
 		keepOnSuccess    bool
 	}
 	var backups []backupFile
-	restoreBackups := func() error {
+	restoreBackups := func(protectCollision bool) error {
 		var restoreErrs []error
 		for i := len(backups) - 1; i >= 0; i-- {
 			bk := backups[i]
+			if protectCollision && bk.keepOnSuccess {
+				occupied, existsErr := b.pathExists(ctx, bk.original)
+				if existsErr != nil || occupied {
+					// Moving the source back failed, so collisionFull still
+					// contains the moved source. Restoring the unrelated
+					// collision file to the same name would overwrite and
+					// lose the source. Keep the backup and report its path.
+					restoreErrs = append(restoreErrs, fmt.Errorf("collision backup retained at %s; original name %s is still occupied", bk.backup, bk.original))
+					continue
+				}
+			}
 			if err := op.Rename(ctx, b.storage, bk.backup, stdpath.Base(bk.original)); err != nil {
 				restoreErrs = append(restoreErrs, fmt.Errorf("restore backup %s: %w", bk.original, mapBackendError(err)))
 			}
@@ -409,14 +424,14 @@ func (b *OpenListBackend) Rename(ctx context.Context, oldRel, newRel string) err
 	if oldBase != newBase && collisionFull != newFull {
 		collisionExists, err := b.pathExists(ctx, collisionFull)
 		if err != nil {
-			if restoreErr := restoreBackups(); restoreErr != nil {
+			if restoreErr := restoreBackups(false); restoreErr != nil {
 				return errors.Join(mapBackendError(err), restoreErr)
 			}
 			return mapBackendError(err)
 		}
 		if collisionExists {
 			if err := backupPath(collisionFull, true); err != nil {
-				restoreErr := restoreBackups()
+				restoreErr := restoreBackups(false)
 				if restoreErr != nil {
 					return fmt.Errorf("rename %s -> %s: backup basename collision: %w (restore failed: %v)", oldFull, newFull, err, restoreErr)
 				}
@@ -425,7 +440,7 @@ func (b *OpenListBackend) Rename(ctx context.Context, oldRel, newRel string) err
 		}
 	}
 	if err := op.Move(ctx, b.storage, oldFull, newDir); err != nil {
-		restoreErr := restoreBackups()
+		restoreErr := restoreBackups(false)
 		if restoreErr != nil {
 			return fmt.Errorf("move %s -> %s: %w (restore failed: %v)", oldFull, newDir, mapBackendError(err), restoreErr)
 		}
@@ -436,29 +451,48 @@ func (b *OpenListBackend) Rename(ctx context.Context, oldRel, newRel string) err
 			finalErr := mapBackendError(err)
 			var errsList []error
 			errsList = append(errsList, fmt.Errorf("rename %s -> %s: %w", collisionFull, newFull, finalErr))
-			if backErr := op.Move(ctx, b.storage, collisionFull, oldDir); backErr != nil {
+			backErr := op.Move(ctx, b.storage, collisionFull, oldDir)
+			if backErr != nil {
 				errsList = append(errsList, fmt.Errorf("restore source: %w", mapBackendError(backErr)))
 			}
-			if restoreErr := restoreBackups(); restoreErr != nil {
+			if restoreErr := restoreBackups(backErr != nil); restoreErr != nil {
 				errsList = append(errsList, restoreErr)
 			}
 			return errors.Join(errsList...)
 		}
 	}
+	var cleanupErrs []error
 	for _, bk := range backups {
 		if bk.keepOnSuccess {
 			// The backup was an unrelated file occupying the moved source's
 			// old basename; put it back now that the moved source has been
 			// renamed to its requested final name.
 			if err := op.Rename(ctx, b.storage, bk.backup, stdpath.Base(bk.original)); err != nil {
-				log.Errorf("mount: rename succeeded but restoring unrelated file %s from %s failed: %v", bk.original, bk.backup, err)
+				// One immediate retry; a transient backend error should not
+				// leave the unrelated file stranded under the backup name.
+				if retryErr := op.Rename(ctx, b.storage, bk.backup, stdpath.Base(bk.original)); retryErr != nil {
+					cleanupErrs = append(cleanupErrs, fmt.Errorf("rename succeeded but restoring unrelated file %s from %s failed: %w", bk.original, bk.backup, err))
+				}
 			}
 		} else if err := op.Remove(ctx, b.storage, bk.backup); err != nil {
-			log.Warnf("mount: rename succeeded but removing replaced target backup %s failed: %v", bk.backup, err)
+			cleanupErrs = append(cleanupErrs, fmt.Errorf("rename succeeded but removing replaced target backup %s failed: %w", bk.backup, err))
 		}
+	}
+	if len(cleanupErrs) > 0 {
+		return &renameCleanupError{Err: errors.Join(cleanupErrs...)}
 	}
 	return nil
 }
+
+// renameCleanupError reports that the namespace change succeeded but a
+// temporary backup could not be removed or restored. The VFS treats the rename
+// as completed (so its sessions and metadata match the backend) and logs this
+// error instead of making WinFsp roll back its handle tree for a failure that
+// already happened.
+type renameCleanupError struct{ Err error }
+
+func (e *renameCleanupError) Error() string { return e.Err.Error() }
+func (e *renameCleanupError) Unwrap() error { return e.Err }
 
 func (b *OpenListBackend) pathExists(ctx context.Context, full string) (bool, error) {
 	if _, err := op.Get(ctx, b.storage, full, true); err == nil {
