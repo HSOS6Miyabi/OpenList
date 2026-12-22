@@ -76,6 +76,7 @@ type VFS struct {
 	// cacheKeys tracks paths seen by the disk range cache so directory
 	// removal/rename can invalidate every cached child, not just the
 	// directory's own (unused) key.
+	cacheKeyMu      sync.Mutex
 	cacheKeys       map[string]struct{}
 	cacheKeyPruneAt int
 	cacheKeyActive  map[string]int
@@ -843,10 +844,12 @@ func (v *VFS) afterMutationWrite(rel string, size int64) {
 	delete(v.dirs, parent)
 	delete(v.attrs, parent)
 	delete(v.attrs, ".")
+	v.metaMu.Unlock()
+	v.cacheKeyMu.Lock()
 	if v.cacheKeyActive[rel] == 0 {
 		delete(v.cacheKeys, rel)
 	}
-	v.metaMu.Unlock()
+	v.cacheKeyMu.Unlock()
 	if v.rangeCache != nil {
 		v.rangeCache.Invalidate(rel)
 	}
@@ -1214,11 +1217,11 @@ func (v *VFS) beginRangeCacheRead(rel string) {
 	if v.rangeCache == nil {
 		return
 	}
-	v.metaMu.Lock()
+	v.cacheKeyMu.Lock()
 	v.cacheKeys[rel] = struct{}{}
 	v.cacheKeyActive[rel]++
 	v.pruneRangeCacheKeysLocked(rel)
-	v.metaMu.Unlock()
+	v.cacheKeyMu.Unlock()
 }
 
 // endRangeCacheRead releases the active-read pin. If the key state survived
@@ -1232,7 +1235,7 @@ func (v *VFS) endRangeCacheReadHash(rel, hash string) {
 	if v.rangeCache == nil {
 		return
 	}
-	v.metaMu.Lock()
+	v.cacheKeyMu.Lock()
 	if n := v.cacheKeyActive[rel]; n <= 1 {
 		delete(v.cacheKeyActive, rel)
 		if v.rangeCache.HasKeyHash(hash) {
@@ -1244,7 +1247,7 @@ func (v *VFS) endRangeCacheReadHash(rel, hash string) {
 		v.cacheKeyActive[rel] = n - 1
 	}
 	v.pruneRangeCacheKeysLocked(rel)
-	v.metaMu.Unlock()
+	v.cacheKeyMu.Unlock()
 }
 
 func (v *VFS) pruneRangeCacheKeysLocked(keep string) {
@@ -2295,14 +2298,6 @@ func (v *VFS) invalidateSubtree(rel string) {
 			delete(v.dirs, key)
 		}
 	}
-	for key := range v.cacheKeys {
-		if key == rel || strings.HasPrefix(key, prefix) {
-			cacheKeys = append(cacheKeys, key)
-			if v.cacheKeyActive[key] == 0 {
-				delete(v.cacheKeys, key)
-			}
-		}
-	}
 	if rel != "." {
 		if parent := stdpath.Dir(rel); parent != "/" && parent != "." {
 			delete(v.dirs, parent)
@@ -2312,6 +2307,16 @@ func (v *VFS) invalidateSubtree(rel string) {
 		}
 	}
 	v.metaMu.Unlock()
+	v.cacheKeyMu.Lock()
+	for key := range v.cacheKeys {
+		if key == rel || strings.HasPrefix(key, prefix) {
+			cacheKeys = append(cacheKeys, key)
+			if v.cacheKeyActive[key] == 0 {
+				delete(v.cacheKeys, key)
+			}
+		}
+	}
+	v.cacheKeyMu.Unlock()
 	if v.rangeCache != nil {
 		v.rangeCache.Invalidate(rel)
 		for _, key := range cacheKeys {

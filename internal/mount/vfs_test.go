@@ -1978,14 +1978,14 @@ func TestVFSCachePathBookkeepingPrunesEvictedKeys(t *testing.T) {
 			entries += len(ks.blocks)
 		}
 		v.rangeCache.mu.Unlock()
-		v.metaMu.RLock()
+		v.cacheKeyMu.Lock()
 		vfsKeys := len(v.cacheKeys)
-		v.metaMu.RUnlock()
+		v.cacheKeyMu.Unlock()
 		t.Fatalf("last read block is not cached under the tiny budget (cache keys=%d entries=%d total=%d vfsKeys=%d)", keyStateCount, entries, total, vfsKeys)
 	}
-	v.metaMu.RLock()
+	v.cacheKeyMu.Lock()
 	keyCount := len(v.cacheKeys)
-	v.metaMu.RUnlock()
+	v.cacheKeyMu.Unlock()
 	if keyCount >= 64 {
 		t.Fatalf("VFS.cacheKeys retained %d paths for %d one-block files; pruning did not run", keyCount, 100)
 	}
@@ -1998,50 +1998,50 @@ func TestVFSActiveRangeReadIsNotPrunedFromCacheKeys(t *testing.T) {
 		t.Fatal("full cache mode did not create a range cache")
 	}
 	v.beginRangeCacheRead("active.bin")
-	v.metaMu.RLock()
+	v.cacheKeyMu.Lock()
 	_, tracked := v.cacheKeys["active.bin"]
-	v.metaMu.RUnlock()
+	v.cacheKeyMu.Unlock()
 	if !tracked {
 		t.Fatal("active read was not tracked in cacheKeys")
 	}
 	// A concurrent upload updates metadata and invalidates the old range key;
 	// the active path must remain tracked until its read ends.
 	v.afterMutationWrite("active.bin", 5)
-	v.metaMu.RLock()
+	v.cacheKeyMu.Lock()
 	_, trackedAfterMutation := v.cacheKeys["active.bin"]
-	v.metaMu.RUnlock()
+	v.cacheKeyMu.Unlock()
 	if !trackedAfterMutation {
 		t.Fatal("afterMutationWrite dropped active cache path tracking")
 	}
 	// Force a prune while active.bin has no range-cache key yet. Stale paths
 	// with no cache key and no active read should be removed.
-	v.metaMu.Lock()
+	v.cacheKeyMu.Lock()
 	for i := 0; i < 70; i++ {
 		v.cacheKeys[fmt.Sprintf("stale-%02d.bin", i)] = struct{}{}
 	}
-	v.metaMu.Unlock()
+	v.cacheKeyMu.Unlock()
 	v.beginRangeCacheRead("trigger.bin")
 	v.endRangeCacheRead("trigger.bin")
-	v.metaMu.RLock()
+	v.cacheKeyMu.Lock()
 	_, stillTracked := v.cacheKeys["active.bin"]
 	active := v.cacheKeyActive["active.bin"]
-	v.metaMu.RUnlock()
+	v.cacheKeyMu.Unlock()
 	if !stillTracked || active != 1 {
 		t.Fatalf("active read path lost during prune: tracked=%v active=%d", stillTracked, active)
 	}
 	// Invalidation during the active read must still cover the path.
 	v.invalidateSubtree("active.bin")
-	v.metaMu.RLock()
+	v.cacheKeyMu.Lock()
 	_, trackedAfterInvalidate := v.cacheKeys["active.bin"]
-	v.metaMu.RUnlock()
+	v.cacheKeyMu.Unlock()
 	if !trackedAfterInvalidate {
 		t.Fatal("active read path was dropped from cacheKeys by invalidation")
 	}
 	v.endRangeCacheRead("active.bin")
-	v.metaMu.RLock()
+	v.cacheKeyMu.Lock()
 	_, trackedAfterEnd := v.cacheKeys["active.bin"]
 	_, activeAfterEnd := v.cacheKeyActive["active.bin"]
-	v.metaMu.RUnlock()
+	v.cacheKeyMu.Unlock()
 	if trackedAfterEnd || activeAfterEnd {
 		t.Fatalf("active read path not released after end: tracked=%v active=%v", trackedAfterEnd, activeAfterEnd)
 	}
