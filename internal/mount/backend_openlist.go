@@ -200,12 +200,12 @@ func (b *OpenListBackend) OpenRange(ctx context.Context, rel string, offset, len
 	if offset < 0 {
 		return nil, fmt.Errorf("negative range offset %d", offset)
 	}
-	if length == 0 {
-		return io.NopCloser(bytes.NewReader(nil)), nil
-	}
 	full, err := b.fullPath(rel)
 	if err != nil {
 		return nil, err
+	}
+	if length == 0 {
+		return io.NopCloser(bytes.NewReader(nil)), nil
 	}
 	obj, err := op.GetUnwrap(ctx, b.storage, full)
 	if err != nil {

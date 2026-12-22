@@ -429,6 +429,8 @@ func TestOpenListBackendRejectsParentTraversal(t *testing.T) {
 	checkInvalid("List", err)
 	_, err = b.OpenRange(ctx, "../outside.txt", 0, 1)
 	checkInvalid("OpenRange", err)
+	_, err = b.OpenRange(ctx, "../outside.txt", 0, 0)
+	checkInvalid("OpenRange zero-length", err)
 	err = b.Create(ctx, "../escape.txt", strings.NewReader("x"), 1, time.Now(), true)
 	checkInvalid("Create", err)
 	err = b.MakeDir(ctx, "../newdir")
