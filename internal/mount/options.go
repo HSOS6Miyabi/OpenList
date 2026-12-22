@@ -373,7 +373,8 @@ func profileForCaps(caps Capabilities) (string, profileTuning) {
 // the meanings documented on EffectiveOptions: ReadAhead 0 disables prefetch,
 // CacheMaxSize 0 is unlimited, CacheMaxAge 0 never expires, DirCacheTime 0
 // disables the directory cache, AttrTimeout 0 disables the attribute cache,
-// BufferSize 0 disables the buffer and ReadChunkSizeLimit 0 means unlimited.
+// BufferSize 0 falls back to ReadChunkSize for the direct-read window and
+// ReadChunkSizeLimit 0 means unlimited.
 // An explicit ReadChunkSize must be greater than zero. Fields absent from
 // Explicit always take their profile value, even if the Options field holds a
 // nonzero value. CacheMode is the exception: a concrete non-auto mode selects
@@ -458,6 +459,13 @@ func (o Options) Resolve(caps Capabilities) (EffectiveOptions, error) {
 	if eff.ReadChunkSizeLimit > 0 && eff.ReadChunkSizeLimit < eff.ReadChunkSize {
 		return EffectiveOptions{}, optErrorf("vfs-read-chunk-size-limit (%d bytes) must be 0 (unlimited) or at least vfs-read-chunk-size (%d bytes)",
 			eff.ReadChunkSizeLimit, eff.ReadChunkSize)
+	}
+	usesRangeCache := eff.CacheMode == CacheModeFull ||
+		((eff.CacheMode == CacheModeMinimal || eff.CacheMode == CacheModeWrites) &&
+			(caps.StreamingOnly || !caps.RangeReads))
+	if usesRangeCache && eff.ReadChunkSize > rangeCacheMaxBlockSize {
+		return EffectiveOptions{}, optErrorf("vfs-read-chunk-size (%d bytes) exceeds the range cache block limit (%d bytes)",
+			eff.ReadChunkSize, rangeCacheMaxBlockSize)
 	}
 	return eff, nil
 }

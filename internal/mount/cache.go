@@ -837,6 +837,16 @@ func (c *rangeCache) commitBlock(fl *rangeBlockFlight, data []byte) {
 	e.lruElem = c.lru.PushBack(e)
 	if c.maxAge > 0 {
 		e.expElem = c.expOrder.PushBack(e)
+		// cachedAt comes from c.now() sampled before c.mu was acquired, so
+		// concurrent admissions can arrive slightly out of timestamp order.
+		// Keep expOrder sorted by cachedAt so expireLocked may safely stop at
+		// the first still-valid entry.
+		for prev := e.expElem.Prev(); prev != nil; prev = e.expElem.Prev() {
+			if !prev.Value.(*rangeBlockEntry).cachedAt.After(e.cachedAt) {
+				break
+			}
+			c.expOrder.MoveBefore(e.expElem, prev)
+		}
 	}
 	ks.blocks[fl.block] = e
 	c.totalSize += e.length

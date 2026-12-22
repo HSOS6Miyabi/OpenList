@@ -1773,3 +1773,43 @@ func TestVFSOpenExclusiveConcurrentCreates(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestVFSWriteOpenRevalidatesEntryAfterConcurrentUpload(t *testing.T) {
+	v, b := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
+	b.files["stale-open.bin"] = []byte("abcd")
+	openNamespace := v.writeOpenNamespaceEpoch()
+	actual, staleEntry, err := v.lookup(v.ctx, "stale-open.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Another writer appends data and uploads before this stale OpenFile
+	// reaches acquireWrite. Its fileEpoch changes while namespaceEpoch does not.
+	w, err := v.OpenFile("/stale-open.bin", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.WriteAt([]byte("abcdefgh"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err := v.acquireWrite(writeOpenRequest{
+		rel:         actual,
+		entry:       staleEntry,
+		materialize: true,
+		namespace:   openNamespace,
+	})
+	if err != nil {
+		t.Fatalf("acquireWrite after concurrent upload: %v", err)
+	}
+	s.mu.Lock()
+	tempPath := s.path
+	s.mu.Unlock()
+	if data, err := os.ReadFile(tempPath); err != nil || string(data) != "abcdefgh" {
+		t.Fatalf("new session materialized stale bytes %q, %v; want abcdefgh", data, err)
+	}
+	if err := v.releaseWrite(s, true); err != nil {
+		t.Fatalf("release session: %v", err)
+	}
+}

@@ -1543,6 +1543,30 @@ func TestResolveOffWithNonRangeBackends(t *testing.T) {
 	}
 }
 
+func TestResolveRejectsReadChunkAboveRangeCacheBlockLimit(t *testing.T) {
+	opts := DefaultOptions()
+	opts.ReadChunkSize = rangeCacheMaxBlockSize + 1
+	opts.ReadChunkSizeLimit = 0
+	opts.Explicit = map[string]bool{"vfs-read-chunk-size": true, "vfs-read-chunk-size-limit": true}
+	if _, err := opts.Resolve(optionsTestCloudCaps); err == nil {
+		t.Fatal("Resolve accepted a read chunk above the range cache block limit")
+	} else {
+		optionsRequireError(t, err, "range cache block limit", "vfs-read-chunk-size")
+	}
+	// Streaming minimal/writes use the range cache too.
+	opts.CacheMode = CacheModeWrites
+	opts.Explicit["vfs-cache-mode"] = true
+	if _, err := opts.Resolve(optionsTestStreamingCaps); err == nil {
+		t.Fatal("Resolve accepted oversized read chunk for streaming writes mode")
+	}
+	// Direct-read off mode has no range-cache block limit.
+	opts.CacheMode = CacheModeOff
+	opts.Explicit["vfs-cache-mode"] = true
+	if _, err := opts.Resolve(optionsTestLocalCaps); err != nil {
+		t.Fatalf("off mode with large direct read chunk rejected: %v", err)
+	}
+}
+
 func TestResolveAllowsSmallCacheBound(t *testing.T) {
 	// Only non-negative cache bounds are validated: a small positive bound is
 	// reported even when it is below one read chunk.

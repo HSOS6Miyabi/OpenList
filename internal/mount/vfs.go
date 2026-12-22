@@ -710,6 +710,7 @@ type writeOpenRequest struct {
 	materialize bool
 	namespace   uint64
 	exclusive   bool
+	create      bool
 }
 
 // acquireWrite returns the staging session for rel, creating and (when
@@ -757,7 +758,61 @@ func (v *VFS) acquireWrite(req writeOpenRequest) (*writeSession, error) {
 		}
 		v.writeMu.Unlock()
 
-		s, err := v.createWriteSession(rel, req.entry, req.materialize)
+		abandon := func() {
+			v.writeMu.Lock()
+			if v.opening[rel] == p {
+				delete(v.opening, rel)
+			}
+			close(p.done)
+			v.writeMu.Unlock()
+		}
+		// Revalidate the leaf after reserving the opener. OpenFile's lookup
+		// happened before the reservation, and another writer may have
+		// uploaded a different size in between.
+		if _, exists := v.sessionEntry(rel); exists {
+			abandon()
+			return nil, errWriteOpenStale
+		}
+		actual, fresh, lookupErr := v.lookup(v.ctx, rel)
+		_, sessionExists := v.sessionEntry(rel)
+		var entry Entry
+		switch {
+		case sessionExists:
+			abandon()
+			return nil, errWriteOpenStale
+		case lookupErr != nil && errors.Is(lookupErr, os.ErrNotExist):
+			if !req.create {
+				// The file existed at OpenFile's lookup but was removed while
+				// we waited for the opener reservation. Retry the whole open
+				// so O_CREATE/O_EXCL flags are evaluated against fresh state.
+				abandon()
+				return nil, errWriteOpenStale
+			}
+			entry = req.entry
+		case lookupErr != nil:
+			abandon()
+			return nil, lookupErr
+		case fresh.IsDir:
+			abandon()
+			return nil, os.ErrInvalid
+		case actual != rel:
+			abandon()
+			return nil, errWriteOpenStale
+		case req.create && req.exclusive:
+			// The file appeared after OpenFile saw it missing.
+			abandon()
+			return nil, os.ErrExist
+		default:
+			entry = fresh
+		}
+		if nowToken := v.writeOpenToken(rel); nowToken != token {
+			abandon()
+			return nil, errWriteOpenStale
+		} else {
+			token = nowToken
+		}
+
+		s, err := v.createWriteSession(rel, entry, req.materialize)
 
 		v.writeMu.Lock()
 		if v.opening[rel] == p {
@@ -1110,6 +1165,7 @@ func (v *VFS) openFileRel(rel string, flag int, perm os.FileMode) (File, error) 
 			materialize: !(exists && flag&os.O_TRUNC != 0),
 			namespace:   openNamespace,
 			exclusive:   creating && flag&os.O_EXCL != 0,
+			create:      creating,
 		})
 		if aerr != nil {
 			return nil, aerr

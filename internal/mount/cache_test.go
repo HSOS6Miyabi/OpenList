@@ -1730,6 +1730,35 @@ func TestRangeCacheMaxAgeExpiry(t *testing.T) {
 	}
 }
 
+func TestRangeCacheExpiryOrderToleratesOutOfOrderClock(t *testing.T) {
+	const block = int64(16)
+	content := rcTestContent(3 * int(block))
+	size := int64(len(content))
+	src := newRCTestSource(content)
+	c, _ := newRCTestCache(t, block, 0, time.Minute)
+	clock := newRCTestClock()
+	c.now = clock.Now
+
+	// Admit block 0 at t=60s, then block 1 at t=30s (a concurrently sampled
+	// clock can produce this out-of-order admission sequence).
+	clock.Advance(60 * time.Second)
+	rcTestMustRead(t, c, "k", size, 0, int(block), src.fetch, 0)
+	clock.Advance(-30 * time.Second)
+	rcTestMustRead(t, c, "k", size, block, int(block), src.fetch, 0)
+	if files := rcTestBlockFiles(t, c.dir); len(files) != 2 {
+		t.Fatalf("block files before expiry = %d, want 2", len(files))
+	}
+	// At t=95s block 1 (cached at t=30s) is expired, but block 0 (cached at
+	// t=60s) is still valid. Admitting block 2 must remove block 1 without
+	// stopping the expiry scan at the newer block 0.
+	clock.Advance(65 * time.Second)
+	rcTestMustRead(t, c, "k", size, 2*block, int(block), src.fetch, 0)
+	files := rcTestBlockFiles(t, c.dir)
+	if len(files) != 2 {
+		t.Fatalf("block files after out-of-order expiry = %d, want 2 (expired block retained?)", len(files))
+	}
+}
+
 func TestRangeCacheMaxAgeZeroNeverExpires(t *testing.T) {
 	const block = int64(16)
 	content := rcTestContent(2 * int(block))

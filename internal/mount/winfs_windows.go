@@ -92,6 +92,7 @@ func (a *gofsAdapter) OpenFile(name string, flag int, perm os.FileMode) (gofs.Fi
 type winFSPHandle struct {
 	fs         *winfsp.FileSystem
 	mountPoint string
+	isDrive    bool
 
 	unmountOnce sync.Once
 	unmountErr  error
@@ -115,7 +116,7 @@ func (h *winFSPHandle) Unmount() error {
 		}
 		h.fs.Unmount()
 		h.fs = nil
-		h.unmountErr = waitForWinFSPGone(h.mountPoint, winFSPUnmountTimeout)
+		h.unmountErr = waitForWinFSPGone(h.mountPoint, h.isDrive, winFSPUnmountTimeout)
 	})
 	return h.unmountErr
 }
@@ -223,7 +224,7 @@ func mountWinFSP(fs *VFS, settings MountSettings) (*winFSPHandle, error) {
 		}
 	}
 
-	h := &winFSPHandle{fs: fspFS, mountPoint: mountPoint}
+	h := &winFSPHandle{fs: fspFS, mountPoint: mountPoint, isDrive: isDrive}
 	if err := waitForWinFSPReady(mountPoint, winFSPReadyTimeout); err != nil {
 		_ = h.Unmount()
 		return nil, fmt.Errorf("mount: WinFsp mounted %q but it did not become accessible: %w", mountPoint, err)
@@ -380,14 +381,28 @@ func waitForWinFSPReady(mountPoint string, timeout time.Duration) error {
 }
 
 // waitForWinFSPGone waits until the mount point no longer exists. A drive
-// letter or temporary junction disappears as soon as WinFsp removes it.
-func waitForWinFSPGone(mountPoint string, timeout time.Duration) error {
+// letter is checked with QueryDosDevice instead of os.Stat, and directory
+// junctions with Lstat (which does not follow the junction target); otherwise
+// a leftover junction whose target vanished would look like success.
+func waitForWinFSPGone(mountPoint string, isDrive bool, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
+	var lastErr error
 	for {
-		if _, err := os.Stat(mountPoint); err != nil {
-			return nil
+		if isDrive {
+			if !winFSPDriveInUse(mountPoint) {
+				return nil
+			}
+		} else {
+			_, err := os.Lstat(mountPoint)
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			lastErr = err
 		}
 		if !time.Now().Before(deadline) {
+			if lastErr != nil {
+				return fmt.Errorf("mount: WinFsp unmount of %q did not release the mount point within %s (last error: %v)", mountPoint, timeout, lastErr)
+			}
 			return fmt.Errorf("mount: WinFsp unmount of %q did not release the mount point within %s", mountPoint, timeout)
 		}
 		time.Sleep(25 * time.Millisecond)
