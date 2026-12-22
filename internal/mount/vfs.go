@@ -387,19 +387,18 @@ func (v *VFS) hasActiveWriteSessions() bool {
 	return snap != nil && len(snap.byRel) > 0
 }
 
-func (v *VFS) hasCachedEntry(rel string) bool {
-	if _, ok := v.cachedAttr(rel); ok {
-		return true
+func (v *VFS) cachedEntrySnapshot(rel string) (Entry, bool) {
+	if e, ok := v.cachedAttr(rel); ok {
+		return e, true
 	}
 	if rel == "." {
-		return false
+		return Entry{}, false
 	}
 	parent := stdpath.Dir(rel)
 	if parent == "/" {
 		parent = "."
 	}
-	_, ok := v.cachedDirCandidate(parent, stdpath.Base(rel))
-	return ok
+	return v.cachedDirCandidate(parent, stdpath.Base(rel))
 }
 
 type writeDirSession struct {
@@ -1415,11 +1414,13 @@ func (v *VFS) openFileRel(rel string, flag int, perm os.FileMode) (File, error) 
 	}
 	openNamespace := v.writeOpenNamespaceEpoch()
 	lookupEpoch := v.metaEpochValue()
-	observedCached := v.hasCachedEntry(rel)
+	preSeq := v.renameSeq.Load()
+	preCachedEntry, preCached := v.cachedEntrySnapshot(rel)
 	wasRenameActive := v.renameActive.Load()
 	actual, e, err := v.lookup(v.ctx, rel)
 	observedSeq := v.renameSeq.Load()
-	observedInFlight := wasRenameActive || v.renameActive.Load()
+	observedInFlight := wasRenameActive || v.renameActive.Load() || observedSeq != preSeq
+	observedCached := err == nil && preCached && sameObservedEntry(e, preCachedEntry)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
