@@ -37,4 +37,14 @@ func TestResolveVolumeNameUsesMountLabel(t *testing.T) {
 	if got.VolumeName != strings.Repeat("v", 31) {
 		t.Fatalf("effective VolumeName = %q, want 31-unit WinFsp label", got.VolumeName)
 	}
+	opts = DefaultOptions()
+	opts.VolumeName = strings.Repeat("a", 31) + "\x00ignored tail"
+	opts.Explicit = map[string]bool{"volname": true}
+	got, err = opts.Resolve(optionsTestCloudCaps)
+	if err != nil {
+		t.Fatalf("NUL beyond effective label length rejected: %v", err)
+	}
+	if got.VolumeName != strings.Repeat("a", 31) {
+		t.Fatalf("NUL-tail effective VolumeName = %q", got.VolumeName)
+	}
 }

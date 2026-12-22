@@ -41,7 +41,7 @@ OpenList 可执行文件所在机器上运行：
 `DisplayRoot = \\OpenList\OpenList-Z`，同时也可以通过该 UNC 路径访问。共享名
 包含盘符后缀，因此不同盘符可以同时挂载同一个存储而不会发生 WinFsp 前缀冲突。
 卷标会去除首尾空白并限制为 31 个 UTF-16 code unit（与 WinFsp 卷标缓冲区一致），
-网络模式的 UNC 共享名派生自该 effective 卷标；超长名称及其共享名都会按此截断。
+网络模式的 UNC 共享名取自已截断的 effective 卷标，再经字符清理并追加 `-<盘符>` 后缀。
 
 ### 运行要求
 

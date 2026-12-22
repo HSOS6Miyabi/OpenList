@@ -262,7 +262,7 @@ func (o Options) validateScalarValues(mode CacheMode) error {
 	if o.isExplicit("vfs-read-chunk-size") && o.ReadChunkSize == 0 {
 		return optErrorf("vfs-read-chunk-size must be greater than 0 (got 0); omit the flag to use the automatic profile value")
 	}
-	if strings.ContainsRune(o.VolumeName, '\x00') {
+	if strings.ContainsRune(WinFSPVolumeLabel(o.VolumeName), '\x00') {
 		return optErrorf("volname must not contain NUL characters")
 	}
 	// Full mode always needs a cache directory. Auto, minimal/writes depend
