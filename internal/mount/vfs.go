@@ -75,6 +75,12 @@ type VFS struct {
 	// removal/rename can invalidate every cached child, not just the
 	// directory's own (unused) key.
 	cacheKeys map[string]struct{}
+	// namespaceEpoch changes on namespace mutations (mkdir/remove/rename);
+	// fileEpoch changes per path when an upload replaces file content. They
+	// let a write-open that materializes outside the session lock detect
+	// concurrent changes without retrying for unrelated uploads.
+	namespaceEpoch uint64
+	fileEpoch      map[string]uint64
 
 	statGroup singleflight.Group[lookupResult]
 	dirGroup  singleflight.Group[[]Entry]
@@ -83,9 +89,14 @@ type VFS struct {
 
 	writeMu sync.RWMutex
 	writes  map[string]*writeSession
+	opening map[string]*pendingWriteOpen
+	// lifeMu excludes VFS.Close from in-flight file mutations (Write/Truncate)
+	// without making ordinary writes wait for rename/remove backend I/O.
+	lifeMu sync.RWMutex
 
 	closeOnce sync.Once
 	closed    atomic.Bool
+	closeErr  error
 }
 
 // NewVFS builds a portable filesystem over backend. opts must be the result
@@ -103,7 +114,9 @@ func NewVFS(backend Backend, opts EffectiveOptions) (*VFS, error) {
 		attrs:     make(map[string]attrCacheEntry),
 		dirs:      make(map[string]dirCacheEntry),
 		cacheKeys: make(map[string]struct{}),
+		fileEpoch: make(map[string]uint64),
 		writes:    make(map[string]*writeSession),
+		opening:   make(map[string]*pendingWriteOpen),
 	}
 	useReadCache := opts.CacheMode == CacheModeFull
 	if !useReadCache && (opts.CacheMode == CacheModeMinimal || opts.CacheMode == CacheModeWrites) {
@@ -142,6 +155,8 @@ func (v *VFS) Close() error {
 	var first error
 	v.closeOnce.Do(func() {
 		v.closed.Store(true)
+		v.lifeMu.Lock()
+		defer v.lifeMu.Unlock()
 		// Forced unmount should not discard a dirty staging file. Try to commit
 		// active write sessions before canceling the backend context.
 		v.writeMu.Lock()
@@ -180,8 +195,9 @@ func (v *VFS) Close() error {
 		if err := v.backend.Close(); first == nil {
 			first = err
 		}
+		v.closeErr = first
 	})
-	return first
+	return v.closeErr
 }
 
 func cleanRel(name string) (string, error) {
@@ -226,6 +242,7 @@ func (v *VFS) canonicalNewRel(ctx context.Context, rel string) (string, error) {
 func (v *VFS) clearMeta() {
 	v.metaMu.Lock()
 	v.metaEpoch++
+	v.namespaceEpoch++
 	clear(v.attrs)
 	clear(v.dirs)
 	v.metaMu.Unlock()
@@ -243,6 +260,33 @@ func (v *VFS) metaEpochValue() uint64 {
 	v.metaMu.RLock()
 	defer v.metaMu.RUnlock()
 	return v.metaEpoch
+}
+
+type writeOpenToken struct {
+	namespace uint64
+	file      uint64
+}
+
+type pendingWriteOpen struct {
+	done chan struct{}
+}
+
+func (v *VFS) writeOpenNamespaceEpoch() uint64 {
+	v.metaMu.RLock()
+	defer v.metaMu.RUnlock()
+	return v.namespaceEpoch
+}
+
+func (v *VFS) writeOpenToken(rel string) writeOpenToken {
+	v.metaMu.RLock()
+	defer v.metaMu.RUnlock()
+	return writeOpenToken{namespace: v.namespaceEpoch, file: v.fileEpoch[rel]}
+}
+
+func (v *VFS) writeOpenTokenCurrent(rel string, token writeOpenToken) bool {
+	v.metaMu.RLock()
+	defer v.metaMu.RUnlock()
+	return v.namespaceEpoch == token.namespace && v.fileEpoch[rel] == token.file
 }
 
 func (v *VFS) rememberEntryAt(rel string, e Entry, epoch uint64) {
@@ -636,6 +680,7 @@ func (s *writeSession) sync() error {
 func (v *VFS) afterMutationWrite(rel string, size int64) {
 	v.metaMu.Lock()
 	v.metaEpoch++
+	v.fileEpoch[rel]++
 	// Update the cached entry in place with a temporary-style object: it is
 	// enough for the next Stat to see the new size and Open to get a fresh
 	// handle. Directory caches are invalidated so listings reload.
@@ -657,13 +702,113 @@ func (v *VFS) afterMutationWrite(rel string, size int64) {
 	}
 }
 
-func (v *VFS) acquireWrite(rel string, e Entry, materialize bool) (*writeSession, error) {
-	v.writeMu.Lock()
-	defer v.writeMu.Unlock()
-	if s := v.writes[rel]; s != nil {
-		s.refs.Add(1)
-		return s, nil
+var errWriteOpenStale = errors.New("mount: file changed while opening for write")
+
+type writeOpenRequest struct {
+	rel         string
+	entry       Entry
+	materialize bool
+	namespace   uint64
+	exclusive   bool
+}
+
+// acquireWrite returns the staging session for rel, creating and (when
+// materialize is true) filling a new one when none exists. Materialization can
+// perform a large backend read, so it runs outside writeMu: unrelated metadata
+// queries/reads and even writes to other paths proceed concurrently. A per-path
+// opening marker coalesces concurrent writers, and namespace/file version
+// tokens detect a Remove/Rename/upload of this path while it is being filled.
+func (v *VFS) acquireWrite(req writeOpenRequest) (*writeSession, error) {
+	rel := req.rel
+	const maxAttempts = 6
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		v.writeMu.Lock()
+		if s := v.writes[rel]; s != nil {
+			if v.writeOpenToken(rel).namespace != req.namespace {
+				v.writeMu.Unlock()
+				return nil, errWriteOpenStale
+			}
+			if req.exclusive {
+				v.writeMu.Unlock()
+				return nil, os.ErrExist
+			}
+			s.refs.Add(1)
+			v.writeMu.Unlock()
+			return s, nil
+		}
+		if p := v.opening[rel]; p != nil {
+			done := p.done
+			v.writeMu.Unlock()
+			select {
+			case <-done:
+				continue
+			case <-v.ctx.Done():
+				return nil, v.ctx.Err()
+			}
+		}
+		p := &pendingWriteOpen{done: make(chan struct{})}
+		v.opening[rel] = p
+		token := v.writeOpenToken(rel)
+		if token.namespace != req.namespace {
+			delete(v.opening, rel)
+			close(p.done)
+			v.writeMu.Unlock()
+			return nil, errWriteOpenStale
+		}
+		v.writeMu.Unlock()
+
+		s, err := v.createWriteSession(rel, req.entry, req.materialize)
+
+		v.writeMu.Lock()
+		if v.opening[rel] == p {
+			delete(v.opening, rel)
+		}
+		if err == nil {
+			switch {
+			case v.closed.Load():
+				v.discardSessionLocked(s)
+				s = nil
+				err = os.ErrClosed
+			case !v.writeOpenTokenCurrent(rel, token):
+				v.discardSessionLocked(s)
+				s = nil
+				err = errWriteOpenStale
+			default:
+				if existing := v.writes[rel]; existing != nil {
+					v.discardSessionLocked(s)
+					s = nil
+					if req.exclusive {
+						err = os.ErrExist
+					} else {
+						existing.refs.Add(1)
+					}
+					close(p.done)
+					v.writeMu.Unlock()
+					if err == nil {
+						return existing, nil
+					}
+					return nil, err
+				}
+				v.writes[rel] = s
+			}
+		}
+		close(p.done)
+		v.writeMu.Unlock()
+		if err == nil {
+			return s, nil
+		}
+		if errors.Is(err, errWriteOpenStale) {
+			// Let OpenFile redo its existence/flag checks against the new
+			// namespace state; this may now find a session installed by a
+			// concurrent rename or another writer.
+			return nil, err
+		}
+		return nil, err
 	}
+	return nil, errors.New("mount: file kept changing while opening for write")
+}
+
+func (v *VFS) createWriteSession(rel string, e Entry, materialize bool) (*writeSession, error) {
 	base := v.opts.CacheDir
 	if base == "" {
 		base = os.TempDir()
@@ -690,7 +835,6 @@ func (v *VFS) acquireWrite(rel string, e Entry, materialize bool) (*writeSession
 	}
 	s := &writeSession{v: v, rel: rel, f: f, path: tmpPath, dirty: true, writeSeq: 1}
 	s.refs.Store(1)
-	v.writes[rel] = s
 	return s, nil
 }
 
@@ -795,8 +939,14 @@ func (v *VFS) rangeRead(ctx context.Context, rel string, size, off int64, p []by
 	if limit := v.opts.ReadChunkSizeLimit; limit > 0 && window > limit {
 		window = limit
 	}
-	if buffer := v.opts.BufferSize; buffer > 0 && window > buffer {
-		window = buffer
+	if buffer := v.opts.BufferSize; buffer > 0 {
+		if window > buffer {
+			window = buffer
+		}
+	} else if chunk := v.opts.ReadChunkSize; chunk > 0 && window > chunk {
+		// --buffer-size=0 means "use the read chunk size" for the direct
+		// window (rather than leaving the read-ahead added below unbounded).
+		window = chunk
 	}
 	if int64(len(p)) > window {
 		window = int64(len(p))
@@ -894,6 +1044,21 @@ func (v *VFS) OpenFile(name string, flag int, perm os.FileMode) (File, error) {
 	if err != nil {
 		return nil, err
 	}
+	for attempt := 0; attempt < 6; attempt++ {
+		f, err := v.openFileRel(rel, flag, perm)
+		if errors.Is(err, errWriteOpenStale) {
+			continue
+		}
+		return f, err
+	}
+	return nil, errors.New("mount: file kept changing while opening")
+}
+
+func (v *VFS) openFileRel(rel string, flag int, perm os.FileMode) (File, error) {
+	if v.closed.Load() {
+		return nil, os.ErrClosed
+	}
+	openNamespace := v.writeOpenNamespaceEpoch()
 	actual, e, err := v.lookup(v.ctx, rel)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
@@ -939,11 +1104,18 @@ func (v *VFS) OpenFile(name string, flag int, perm os.FileMode) (File, error) {
 		e = Entry{Name: stdpath.Base(actual), ModTime: time.Now()}
 	}
 	if allowWrite || creating {
-		s, aerr := v.acquireWrite(actual, e, !(exists && flag&os.O_TRUNC != 0))
+		s, aerr := v.acquireWrite(writeOpenRequest{
+			rel:         actual,
+			entry:       e,
+			materialize: !(exists && flag&os.O_TRUNC != 0),
+			namespace:   openNamespace,
+			exclusive:   creating && flag&os.O_EXCL != 0,
+		})
 		if aerr != nil {
 			return nil, aerr
 		}
 		if exists && flag&os.O_TRUNC != 0 {
+			v.lifeMu.RLock()
 			s.mu.Lock()
 			var err error
 			if s.f == nil {
@@ -953,12 +1125,14 @@ func (v *VFS) OpenFile(name string, flag int, perm os.FileMode) (File, error) {
 			}
 			if err != nil {
 				s.mu.Unlock()
+				v.lifeMu.RUnlock()
 				v.releaseWrite(s, false)
 				return nil, err
 			}
 			s.dirty = true
 			s.writeSeq++
 			s.mu.Unlock()
+			v.lifeMu.RUnlock()
 		}
 		info := v.infoFor(actual, e)
 		if !exists {
@@ -1072,17 +1246,22 @@ func (v *VFS) releaseWrite(s *writeSession, upload bool) error {
 		return upErr
 	}
 	if remaining <= 0 {
-		if upload && s.dirty {
+		if s.dirty {
 			// Keep the staging file and session (with zero active handles) so
 			// that a later open/Sync can retry the upload. Windows' gofs Close
 			// ignores the error returned here, so dropping the only copy would
-			// silently lose writes.
-			flushErr := upErr
-			if flushErr == nil {
-				flushErr = errors.New("staging data changed during flush; upload incomplete")
+			// silently lose writes. This also applies when upload is false
+			// (a failed O_TRUNC or late reader attach): dirty data must never
+			// be removed just because that path did not attempt an upload.
+			if upload {
+				flushErr := upErr
+				if flushErr == nil {
+					flushErr = errors.New("staging data changed during flush; upload incomplete")
+				}
+				log.Errorf("mount: upload of %s failed; staged data retained at %s for retry: %v", s.rel, s.path, flushErr)
+				return flushErr
 			}
-			log.Errorf("mount: upload of %s failed; staged data retained at %s for retry: %v", s.rel, s.path, flushErr)
-			return flushErr
+			return nil
 		}
 		if s.f != nil {
 			_ = s.f.Close()
@@ -1221,6 +1400,8 @@ func (f *vfsFile) refreshReadMetadataLocked() {
 func (f *vfsFile) Write(p []byte) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.v.lifeMu.RLock()
+	defer f.v.lifeMu.RUnlock()
 	if err := f.failClosed(); err != nil {
 		return 0, err
 	}
@@ -1267,6 +1448,8 @@ func (f *vfsFile) writeAtSession(p []byte, off int64, appendMode bool) (int, int
 func (f *vfsFile) WriteAt(p []byte, off int64) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.v.lifeMu.RLock()
+	defer f.v.lifeMu.RUnlock()
 	if err := f.failClosed(); err != nil {
 		return 0, err
 	}
@@ -1286,6 +1469,8 @@ func (f *vfsFile) WriteAt(p []byte, off int64) (int, error) {
 func (f *vfsFile) Append(p []byte) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.v.lifeMu.RLock()
+	defer f.v.lifeMu.RUnlock()
 	if err := f.failClosed(); err != nil {
 		return 0, err
 	}
@@ -1302,6 +1487,8 @@ func (f *vfsFile) Append(p []byte) (int, error) {
 func (f *vfsFile) ConstrainedWriteAt(p []byte, off int64) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.v.lifeMu.RLock()
+	defer f.v.lifeMu.RUnlock()
 	if err := f.failClosed(); err != nil {
 		return 0, err
 	}
@@ -1456,6 +1643,8 @@ func (f *vfsFile) Sync() error {
 func (f *vfsFile) Truncate(size int64) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.v.lifeMu.RLock()
+	defer f.v.lifeMu.RUnlock()
 	if err := f.failClosed(); err != nil {
 		return err
 	}
@@ -1669,6 +1858,7 @@ func (v *VFS) invalidateSubtree(rel string) {
 	var cacheKeys []string
 	v.metaMu.Lock()
 	v.metaEpoch++
+	v.namespaceEpoch++
 	for key := range v.attrs {
 		if key == rel || strings.HasPrefix(key, prefix) {
 			delete(v.attrs, key)

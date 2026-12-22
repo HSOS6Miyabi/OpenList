@@ -93,7 +93,8 @@ type Options struct {
 	// ReadChunkSizeLimit bounds the grown read chunk size. 0 means unlimited;
 	// when nonzero it must be at least ReadChunkSize.
 	ReadChunkSizeLimit int64
-	// BufferSize is the per-stream in-memory buffer in bytes. 0 disables it.
+	// BufferSize is the per-stream in-memory direct-read window in bytes.
+	// 0 falls back to ReadChunkSize for that window.
 	BufferSize int64
 	// DirCacheTime is how long directory listings are cached. 0 disables the
 	// directory cache.
@@ -131,7 +132,8 @@ type EffectiveOptions struct {
 	ReadChunkSize int64
 	// ReadChunkSizeLimit bounds chunk growth; 0 means unlimited.
 	ReadChunkSizeLimit int64
-	// BufferSize is the per-stream in-memory buffer; 0 disables it.
+	// BufferSize is the per-stream in-memory direct-read window; 0 falls back
+	// to ReadChunkSize.
 	BufferSize int64
 	// DirCacheTime is the directory listing TTL; 0 disables the cache.
 	DirCacheTime time.Duration

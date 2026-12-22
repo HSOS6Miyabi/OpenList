@@ -736,8 +736,19 @@ func TestVFSClosePreservesStagingWhenUploadStillFails(t *testing.T) {
 	if err := v.Close(); err == nil {
 		t.Fatal("VFS.Close succeeded despite failing flush")
 	}
+	if err2 := v.Close(); err2 == nil {
+		t.Fatal("second VFS.Close forgot the earlier flush error")
+	}
 	if data, err := os.ReadFile(tempPath); err != nil || string(data) != "preserve me" {
 		t.Fatalf("staged copy after failed VFS.Close = %q, %v", data, err)
+	}
+	// A late non-uploading release (for example a reader detach after it saw
+	// s.f == nil) must not delete the only copy of the dirty staging file.
+	if err := v.releaseWrite(s, false); err != nil {
+		t.Fatalf("late non-upload release: %v", err)
+	}
+	if data, err := os.ReadFile(tempPath); err != nil || string(data) != "preserve me" {
+		t.Fatalf("staged copy after late non-upload release = %q, %v", data, err)
 	}
 	_ = os.Remove(tempPath)
 }
@@ -1487,5 +1498,278 @@ func TestVFSWritesDuringBlockedUploadRemainDirtyForNextFlush(t *testing.T) {
 	mb.mu.Unlock()
 	if final != "second" {
 		t.Fatalf("backend final after write-during-upload = %q, want second", final)
+	}
+}
+
+type blockingRangeBackend struct {
+	*memBackend
+	blockRel string
+	once     sync.Once
+	started  chan struct{}
+	release  chan struct{}
+}
+
+func (b *blockingRangeBackend) OpenRange(ctx context.Context, rel string, offset, length int64) (io.ReadCloser, error) {
+	if rel == b.blockRel {
+		b.once.Do(func() {
+			close(b.started)
+			<-b.release
+		})
+	}
+	return b.memBackend.OpenRange(ctx, rel, offset, length)
+}
+
+func TestVFSOpeningExistingWriterDoesNotBlockOtherPaths(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["edit-open.bin"] = []byte("hello")
+	mb.files["other-open.txt"] = []byte("read me")
+	bb := &blockingRangeBackend{memBackend: mb, blockRel: "edit-open.bin", started: make(chan struct{}), release: make(chan struct{})}
+	eff := testEffective(CacheModeOff, t.TempDir())
+	eff.AttrTimeout = 0
+	eff.DirCacheTime = 0
+	v, err := NewVFS(bb, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	type openResult struct {
+		f   File
+		err error
+	}
+	openDone := make(chan openResult, 1)
+	go func() {
+		f, err := v.OpenFile("/edit-open.bin", os.O_RDWR, 0)
+		openDone <- openResult{f: f, err: err}
+	}()
+	select {
+	case <-bb.started:
+	case <-time.After(5 * time.Second):
+		close(bb.release)
+		t.Fatal("write materialization did not reach backend")
+	}
+	opDone := make(chan error, 1)
+	go func() {
+		if st, err := v.Stat("/other-open.txt"); err != nil || st.Size() != int64(len("read me")) {
+			opDone <- fmt.Errorf("stat: %v, %v", st, err)
+			return
+		}
+		f, err := v.OpenFile("/other-open.txt", os.O_RDONLY, 0)
+		if err != nil {
+			opDone <- err
+			return
+		}
+		data, readErr := io.ReadAll(f)
+		_ = f.Close()
+		if readErr != nil || string(data) != "read me" {
+			opDone <- fmt.Errorf("read = %q, %v", data, readErr)
+			return
+		}
+		opDone <- nil
+	}()
+	blocked := false
+	var opErr error
+	select {
+	case opErr = <-opDone:
+	case <-time.After(500 * time.Millisecond):
+		blocked = true
+	}
+	close(bb.release)
+	res := <-openDone
+	if res.err != nil {
+		t.Fatalf("open writer: %v", res.err)
+	}
+	if blocked {
+		t.Fatal("metadata/read of another path blocked while opening existing writer for materialization")
+	}
+	if opErr != nil {
+		t.Fatal(opErr)
+	}
+	if _, err := res.f.WriteAt([]byte("HELLO"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := res.f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	mb.mu.Lock()
+	final := string(mb.files["edit-open.bin"])
+	mb.mu.Unlock()
+	if final != "HELLO" {
+		t.Fatalf("edited content = %q, want HELLO", final)
+	}
+}
+
+func TestVFSCloseWaitsForWriterAndRejectsLateWrite(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	bb := &blockingCreateBackend{memBackend: mb, blockRel: "closing.bin", started: make(chan struct{}), release: make(chan struct{})}
+	v, err := NewVFS(bb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := v.OpenFile("/closing.bin", os.O_CREATE|os.O_RDWR, 0o666)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("first")); err != nil {
+		t.Fatal(err)
+	}
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- v.Close() }()
+	select {
+	case <-bb.started:
+	case <-time.After(5 * time.Second):
+		close(bb.release)
+		t.Fatal("close flush did not reach backend")
+	}
+	type writeResult struct {
+		n   int
+		err error
+	}
+	writeDone := make(chan writeResult, 1)
+	go func() {
+		n, err := w.Write([]byte("MORE"))
+		writeDone <- writeResult{n: n, err: err}
+	}()
+	select {
+	case res := <-writeDone:
+		close(bb.release)
+		t.Fatalf("write returned during VFS.Close before flush finished: n=%d err=%v", res.n, res.err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(bb.release)
+	if err := <-closeDone; err != nil {
+		t.Fatalf("VFS.Close: %v", err)
+	}
+	res := <-writeDone
+	if res.n != 0 || !errors.Is(res.err, os.ErrClosed) {
+		t.Fatalf("late write after VFS.Close = n=%d err=%v; want ErrClosed", res.n, res.err)
+	}
+	mb.mu.Lock()
+	final := string(mb.files["closing.bin"])
+	mb.mu.Unlock()
+	if final != "first" {
+		t.Fatalf("backend after close = %q, want first", final)
+	}
+}
+
+func TestVFSOpenRemoveRaceDoesNotResurrectOldPath(t *testing.T) {
+	for _, size := range []int{0, 5} {
+		t.Run(fmt.Sprintf("size-%d", size), func(t *testing.T) {
+			v, b := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
+			b.files["race-remove.txt"] = []byte("hello"[:size])
+			openNamespace := v.writeOpenNamespaceEpoch()
+			actual, e, err := v.lookup(v.ctx, "race-remove.txt")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := v.Remove("/race-remove.txt"); err != nil {
+				t.Fatal(err)
+			}
+			_, err = v.acquireWrite(writeOpenRequest{
+				rel:         actual,
+				entry:       e,
+				materialize: size > 0,
+				namespace:   openNamespace,
+			})
+			if !errors.Is(err, errWriteOpenStale) {
+				t.Fatalf("acquireWrite after concurrent remove = %v, want errWriteOpenStale", err)
+			}
+			v.writeMu.RLock()
+			_, published := v.writes[actual]
+			v.writeMu.RUnlock()
+			if published {
+				t.Fatal("stale open published a session for the removed path")
+			}
+			b.mu.Lock()
+			_, exists := b.files["race-remove.txt"]
+			b.mu.Unlock()
+			if exists {
+				t.Fatal("removed file still exists in backend")
+			}
+			// The OpenFile retry path can recreate the removed path cleanly.
+			f, err := v.OpenFile("/race-remove.txt", os.O_CREATE|os.O_RDWR, 0o666)
+			if err != nil {
+				t.Fatalf("reopen with O_CREATE: %v", err)
+			}
+			if err := f.Close(); err != nil {
+				t.Fatal(err)
+			}
+			b.mu.Lock()
+			_, recreated := b.files["race-remove.txt"]
+			b.mu.Unlock()
+			if !recreated {
+				t.Fatal("O_CREATE retry did not recreate file")
+			}
+		})
+	}
+}
+
+func TestVFSBufferSizeZeroUsesReadChunkSize(t *testing.T) {
+	b := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	b.files["buffer.bin"] = bytes.Repeat([]byte("x"), 64<<10)
+	eff := testEffective(CacheModeOff, t.TempDir())
+	eff.ReadChunkSize = 4 << 10
+	eff.ReadAhead = 8 << 10
+	eff.ReadChunkSizeLimit = 0
+	eff.BufferSize = 0
+	eff.AttrTimeout = 0
+	v, err := NewVFS(b, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	f, err := v.OpenFile("/buffer.bin", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 100)
+	if _, err := f.ReadAt(buf, 0); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.reads) == 0 {
+		t.Fatal("no backend range read recorded")
+	}
+	last := b.reads[len(b.reads)-1]
+	if last.Length != 4<<10 {
+		t.Fatalf("buffer-size=0 read window = %d, want ReadChunkSize %d (not chunk+read-ahead)", last.Length, 4<<10)
+	}
+}
+
+func TestVFSOpenExclusiveConcurrentCreates(t *testing.T) {
+	v, _ := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
+	const n = 8
+	type result struct {
+		f   File
+		err error
+	}
+	start := make(chan struct{})
+	results := make(chan result, n)
+	for i := 0; i < n; i++ {
+		go func() {
+			<-start
+			f, err := v.OpenFile("/exclusive-race.txt", os.O_CREATE|os.O_RDWR|os.O_EXCL, 0o666)
+			results <- result{f: f, err: err}
+		}()
+	}
+	close(start)
+	var winners []File
+	for i := 0; i < n; i++ {
+		res := <-results
+		if res.err == nil {
+			winners = append(winners, res.f)
+		} else if !errors.Is(res.err, os.ErrExist) {
+			t.Fatalf("unexpected O_EXCL error: %v", res.err)
+		}
+	}
+	if len(winners) != 1 {
+		for _, f := range winners {
+			_ = f.Close()
+		}
+		t.Fatalf("concurrent O_CREATE|O_EXCL winners = %d, want 1", len(winners))
+	}
+	if err := winners[0].Close(); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -3,10 +3,12 @@ package cmd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
 	"os/signal"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -88,7 +90,7 @@ func addMountFlags(fs *pflag.FlagSet, c *mountCLI) {
 		"how long file attributes are cached, e.g. 1s (0 = disabled; default auto)")
 	fs.BoolVar(&c.opts.NetworkMode, "network-mode", true,
 		"expose the mount as a Windows network drive (default true); use --network-mode=false for a local drive")
-	fs.StringVar(&c.opts.VolumeName, "volname", c.opts.VolumeName, "volume label / filesystem name shown for the mount")
+	fs.StringVar(&c.opts.VolumeName, "volname", c.opts.VolumeName, "volume label / UNC share suffix; the WinFsp filesystem name stays OpenList")
 	fs.BoolVar(&c.opts.ReadOnly, "read-only", false, "force the mount to be read-only")
 	fs.BoolVar(&c.dryRun, "dry-run", false, "resolve the storage and print effective tuning without mounting")
 }
@@ -153,6 +155,9 @@ func runMount(cmd *cobra.Command, args []string) error {
 		}
 	}
 
+	if !c.dryRun && runtime.GOOS != "windows" {
+		return errors.New("WinFsp mounts are only supported on Windows")
+	}
 	bootstrap.Init()
 	defer bootstrap.Release()
 	storages, err := db.GetEnabledStorages()
@@ -172,6 +177,7 @@ func runMount(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return fmt.Errorf("get initialized storage: %w", err)
 	}
+	defer storageDriver.Drop(context.Background())
 	backend := mount.NewOpenListBackend(storageDriver, resolved.SubPath)
 	defer backend.Close()
 	if _, err := backend.Stat(ctx, "."); err != nil {
@@ -193,7 +199,7 @@ func runMount(cmd *cobra.Command, args []string) error {
 		fmt.Fprintf(out, "vfs-read-chunk-size: %s\n", formatMountBytes(effective.ReadChunkSize, "unlimited"))
 		fmt.Fprintf(out, "vfs-read-chunk-size-limit: %s\n", formatMountBytes(effective.ReadChunkSizeLimit, "unlimited"))
 		fmt.Fprintf(out, "vfs-read-ahead: %s\n", formatMountBytes(effective.ReadAhead, "disabled"))
-		fmt.Fprintf(out, "buffer-size: %s\n", formatMountBytes(effective.BufferSize, "disabled"))
+		fmt.Fprintf(out, "buffer-size: %s\n", formatMountBytes(effective.BufferSize, "uses vfs-read-chunk-size"))
 		fmt.Fprintf(out, "dir-cache-time: %s\n", formatMountDuration(effective.DirCacheTime, "disabled"))
 		fmt.Fprintf(out, "attr-timeout: %s\n", formatMountDuration(effective.AttrTimeout, "disabled"))
 		fmt.Fprintf(out, "read-only: %t\n", effective.ReadOnly)
@@ -214,7 +220,6 @@ func runMount(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	defer vfs.Close()
 	settings := mount.MountSettings{
 		MountPoint:  opts.MountPoint,
 		NetworkMode: effective.NetworkMode,
@@ -224,6 +229,9 @@ func runMount(cmd *cobra.Command, args []string) error {
 	}
 	handle, err := mount.MountFS(vfs, settings)
 	if err != nil {
+		if closeErr := vfs.Close(); closeErr != nil {
+			return errors.Join(err, fmt.Errorf("flush staged writes: %w", closeErr))
+		}
 		return err
 	}
 	printEffective()
@@ -233,8 +241,17 @@ func runMount(cmd *cobra.Command, args []string) error {
 	}
 	fmt.Fprintf(out, "mounted %s at %s as %s drive; press Ctrl+C to unmount\n", opts.Remote, opts.MountPoint, mode)
 	<-ctx.Done()
+	// Restore default signal handling so a second Ctrl+C can force-exit if a
+	// backend flush/unmount hangs on a dead connection.
+	stop()
 	if err := handle.Unmount(); err != nil {
+		if closeErr := vfs.Close(); closeErr != nil {
+			return errors.Join(fmt.Errorf("unmount %s: %w", opts.MountPoint, err), fmt.Errorf("flush staged writes: %w", closeErr))
+		}
 		return fmt.Errorf("unmount %s: %w", opts.MountPoint, err)
+	}
+	if err := vfs.Close(); err != nil {
+		return fmt.Errorf("unmounted %s but flushing staged writes failed: %w", opts.MountPoint, err)
 	}
 	fmt.Fprintf(out, "unmounted %s\n", opts.MountPoint)
 	return nil
