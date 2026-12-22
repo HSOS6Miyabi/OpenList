@@ -224,19 +224,28 @@ func (v *VFS) mapClosedError(err error) error {
 // closes the backend. Shutdown is once-only; transient cache/staging cleanup
 // failures are retried by later calls, so the returned error can become nil.
 func (v *VFS) Close() error {
+	ranOnce := false
 	v.closeOnce.Do(func() {
+		ranOnce = true
 		var baseErrs []error
 		v.closed.Store(true)
+		// Cancel in-flight handle-triggered uploads before waiting for
+		// lifeMu/writeMu; Close's own flushes deliberately use a fresh
+		// non-canceled bounded context below.
+		v.cancel()
 		v.lifeMu.Lock()
 		defer v.lifeMu.Unlock()
 		// Forced unmount should not discard a dirty staging file. Try to commit
 		// active write sessions before canceling the backend context.
 		v.writeMu.Lock()
+		flushCtx, cancelFlush := context.WithTimeout(context.WithoutCancel(v.ctx), 30*time.Second)
+		defer cancelFlush()
 		for _, s := range v.writes {
-			flushCtx, cancelFlush := context.WithTimeout(context.WithoutCancel(v.ctx), 30*time.Second)
 			err := s.syncContext(flushCtx)
-			cancelFlush()
 			if err != nil {
+				if flushCtx.Err() != nil {
+					err = errors.Join(err, flushCtx.Err())
+				}
 				log.Errorf("mount: flushing %s during close failed: %v", s.rel, err)
 				s.mu.Lock()
 				if s.f != nil {
@@ -288,7 +297,7 @@ func (v *VFS) Close() error {
 		v.closeFlushMu.Unlock()
 		v.closeBaseErr = errors.Join(baseErrs...)
 	})
-	flushErr := v.retryClosePendingFlush()
+	flushErr := v.retryClosePendingFlush(ranOnce)
 	v.closeRetryMu.Lock()
 	retryErr := v.retryCloseCleanupLocked()
 	baseErr := v.closeBaseErr
@@ -299,7 +308,7 @@ func (v *VFS) Close() error {
 	return retryErr
 }
 
-func (v *VFS) retryClosePendingFlush() error {
+func (v *VFS) retryClosePendingFlush(skipTimedOut bool) error {
 	v.lifeMu.Lock()
 	defer v.lifeMu.Unlock()
 	v.closeFlushMu.Lock()
@@ -315,6 +324,10 @@ func (v *VFS) retryClosePendingFlush() error {
 	defer v.writeMu.Unlock()
 	var errs []error
 	for s := range v.closePendingFlush {
+		if skipTimedOut && errors.Is(v.closePendingFlush[s], context.DeadlineExceeded) {
+			errs = append(errs, fmt.Errorf("flush staged %s: %w", s.rel, v.closePendingFlush[s]))
+			continue
+		}
 		s.mu.Lock()
 		if s.f == nil && s.dirty && s.path != "" {
 			f, openErr := os.OpenFile(s.path, os.O_RDWR, 0o600)
@@ -2387,6 +2400,34 @@ func (v *VFS) discardSessionLocked(s *writeSession) {
 	}
 }
 
+// discardRenameTargetSessionLocked detaches a destination session whose file
+// was overwritten by Rename. Open handles keep reading/writing the old staging
+// file until their last reference closes, but the session is removed from the
+// write map and will never upload or resurrect the old destination.
+func (v *VFS) discardRenameTargetSessionLocked(s *writeSession) {
+	s.mu.Lock()
+	s.discarded = true
+	s.dirty = false
+	if s.refs.Load() <= 0 {
+		if s.f != nil {
+			_ = s.f.Close()
+			s.f = nil
+		}
+		path := s.path
+		s.mu.Unlock()
+		if path != "" {
+			v.cleanupStagingPath(path)
+		}
+	} else {
+		s.mu.Unlock()
+	}
+	for key, current := range v.writes {
+		if current == s {
+			delete(v.writes, key)
+		}
+	}
+}
+
 func (v *VFS) releaseWrite(s *writeSession, upload bool) error {
 	var upErr error
 	var attemptSeq uint64
@@ -2418,6 +2459,15 @@ func (v *VFS) releaseWrite(s *writeSession, upload bool) error {
 	}
 	remaining := s.refs.Add(-1)
 	if s.discarded {
+		if remaining <= 0 {
+			if s.f != nil {
+				_ = s.f.Close()
+				s.f = nil
+			}
+			if s.path != "" {
+				v.cleanupStagingPath(s.path)
+			}
+		}
 		return upErr
 	}
 	if remaining <= 0 {
@@ -3289,7 +3339,7 @@ func (v *VFS) Rename(source, target string) error {
 						continue
 					}
 					discarded[session.s] = true
-					v.discardSessionLocked(session.s)
+					v.discardRenameTargetSessionLocked(session.s)
 				}
 				v.publishWriteViewLocked()
 				v.invalidateSubtree(oldActual)
@@ -3339,7 +3389,7 @@ func (v *VFS) Rename(source, target string) error {
 			continue
 		}
 		discarded[session.s] = true
-		v.discardSessionLocked(session.s)
+		v.discardRenameTargetSessionLocked(session.s)
 	}
 	v.invalidateSubtree(oldActual)
 	v.invalidateSubtree(newRel)

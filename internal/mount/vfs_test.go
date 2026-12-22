@@ -2392,6 +2392,43 @@ func TestVFSCloseRetryReportsMissingStaging(t *testing.T) {
 	}
 }
 
+func TestVFSRenameOverwriteKeepsOpenTargetHandlesUsable(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["src.txt"] = []byte("SOURCE")
+	mb.files["dst.txt"] = []byte("TARGET")
+	v, err := NewVFS(mb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	dst, err := v.OpenFile("/dst.txt", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 6)
+	if _, err := dst.ReadAt(buf, 0); err != nil || string(buf) != "TARGET" {
+		t.Fatalf("pre-rename destination read = %q, %v", buf, err)
+	}
+	if err := v.Rename("/src.txt", "/dst.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dst.ReadAt(buf, 0); err != nil || string(buf) != "TARGET" {
+		t.Fatalf("open destination handle after overwrite = %q, %v", buf, err)
+	}
+	if st, err := dst.Stat(); err != nil || st.Size() != int64(len("TARGET")) {
+		t.Fatalf("open destination Stat after overwrite = %+v, %v", st, err)
+	}
+	if _, err := dst.WriteAt([]byte("OLD!"), 0); err != nil {
+		t.Fatalf("open destination write after overwrite: %v", err)
+	}
+	if err := dst.Close(); err != nil {
+		t.Fatalf("close old destination handle: %v", err)
+	}
+	if got := readVFSFile(t, v, "/dst.txt"); got != "SOURCE" {
+		t.Fatalf("fresh read after overwrite = %q, want SOURCE", got)
+	}
+}
+
 func TestVFSStagingCleanupFailureDeferredToClose(t *testing.T) {
 	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
 	v, err := NewVFS(mb, testEffective(CacheModeOff, t.TempDir()))
