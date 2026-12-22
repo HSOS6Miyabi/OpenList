@@ -1395,6 +1395,8 @@ func TestResolveCacheDirValidation(t *testing.T) {
 	customDir := filepath.Join(t.TempDir(), "cache dir with spaces")
 	readOnlyCaps := optionsTestCloudCaps
 	readOnlyCaps.ReadOnly = true
+	streamingReadOnlyCaps := optionsTestStreamingCaps
+	streamingReadOnlyCaps.ReadOnly = true
 	cases := []struct {
 		name     string
 		caps     Capabilities
@@ -1431,6 +1433,18 @@ func TestResolveCacheDirValidation(t *testing.T) {
 		{
 			name: "explicit empty dir with read-only off stays empty", caps: readOnlyCaps,
 			mode: CacheModeOff, dir: "", wantMode: CacheModeOff, wantDir: "",
+		},
+		{
+			name: "explicit empty dir with read-only minimal range backend is allowed", caps: readOnlyCaps,
+			mode: CacheModeMinimal, dir: "", wantMode: CacheModeMinimal, wantDir: "",
+		},
+		{
+			name: "explicit empty dir with read-only writes range backend is allowed", caps: readOnlyCaps,
+			mode: CacheModeWrites, dir: "", wantMode: CacheModeWrites, wantDir: "",
+		},
+		{
+			name: "explicit empty dir with read-only minimal streaming backend is rejected", caps: streamingReadOnlyCaps,
+			mode: CacheModeMinimal, dir: "", wantErr: true,
 		},
 		{
 			name: "explicit empty dir with local full is rejected", caps: optionsTestLocalCaps,

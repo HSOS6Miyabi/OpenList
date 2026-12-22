@@ -235,6 +235,10 @@ func normalizeVolumeName(name string) string {
 // validateScalarValues checks value-level constraints that do not depend on
 // the backend capabilities or on the automatic profile.
 func (o Options) validateScalarValues(mode CacheMode) error {
+	return o.validateScalarValuesWithEmptyCacheDir(mode, false)
+}
+
+func (o Options) validateScalarValuesWithEmptyCacheDir(mode CacheMode, allowEmptyCacheDir bool) error {
 	if o.CacheMaxSize < 0 {
 		return optErrorf("vfs-cache-max-size must not be negative (got %d bytes)", o.CacheMaxSize)
 	}
@@ -268,7 +272,7 @@ func (o Options) validateScalarValues(mode CacheMode) error {
 	// An empty cache directory is unusable when disk caching is definitely
 	// enabled. Auto mode is resolved later, and off mode never needs a
 	// directory.
-	if o.isExplicit("vfs-cache-dir") && strings.TrimSpace(o.CacheDir) == "" &&
+	if !allowEmptyCacheDir && o.isExplicit("vfs-cache-dir") && strings.TrimSpace(o.CacheDir) == "" &&
 		mode != CacheModeAuto && mode != CacheModeOff {
 		return optErrorf("vfs-cache-dir must not be empty with vfs-cache-mode=%s", mode)
 	}
@@ -393,11 +397,21 @@ func (o Options) Resolve(caps Capabilities) (EffectiveOptions, error) {
 	if err != nil {
 		return EffectiveOptions{}, err
 	}
-	if err := o.validateScalarValues(mode); err != nil {
+	profile, tuning := profileForCaps(caps)
+	effectiveMode := tuning.cacheMode
+	if mode != CacheModeAuto {
+		effectiveMode = mode
+	}
+	readOnly := o.ReadOnly || caps.ReadOnly
+	usesRangeCache := effectiveMode == CacheModeFull ||
+		((effectiveMode == CacheModeMinimal || effectiveMode == CacheModeWrites) &&
+			(caps.StreamingOnly || !caps.RangeReads))
+	allowEmptyCacheDir := readOnly && !usesRangeCache &&
+		(effectiveMode == CacheModeMinimal || effectiveMode == CacheModeWrites)
+	if err := o.validateScalarValuesWithEmptyCacheDir(mode, allowEmptyCacheDir); err != nil {
 		return EffectiveOptions{}, err
 	}
 
-	profile, tuning := profileForCaps(caps)
 	eff := EffectiveOptions{
 		CacheMode:          tuning.cacheMode,
 		CacheDir:           vfsDefaultCacheDir(),
@@ -409,7 +423,7 @@ func (o Options) Resolve(caps Capabilities) (EffectiveOptions, error) {
 		BufferSize:         tuning.bufferSize,
 		DirCacheTime:       tuning.dirCacheTime,
 		AttrTimeout:        tuning.attrTimeout,
-		ReadOnly:           o.ReadOnly || caps.ReadOnly,
+		ReadOnly:           readOnly,
 		NetworkMode:        o.NetworkMode,
 		VolumeName:         normalizeVolumeName(o.VolumeName),
 		Debug:              o.Debug,
@@ -456,7 +470,8 @@ func (o Options) Resolve(caps Capabilities) (EffectiveOptions, error) {
 			"vfs-cache-mode=off cannot be used with backend %q: it does not support range reads (StreamingOnly=%t, RangeReads=%t); use auto, minimal, writes or full",
 			caps.Driver, caps.StreamingOnly, caps.RangeReads)
 	}
-	if eff.CacheMode != CacheModeOff && strings.TrimSpace(eff.CacheDir) == "" {
+	if eff.CacheMode != CacheModeOff && strings.TrimSpace(eff.CacheDir) == "" &&
+		(usesRangeCache || !eff.ReadOnly) {
 		return EffectiveOptions{}, optErrorf("vfs-cache-dir must not be empty when vfs-cache-mode=%s", eff.CacheMode)
 	}
 	if eff.CacheMode == CacheModeOff && !eff.ReadOnly && strings.TrimSpace(eff.CacheDir) == "" {
@@ -469,9 +484,6 @@ func (o Options) Resolve(caps Capabilities) (EffectiveOptions, error) {
 		return EffectiveOptions{}, optErrorf("vfs-read-chunk-size-limit (%d bytes) must be 0 (unlimited) or at least vfs-read-chunk-size (%d bytes)",
 			eff.ReadChunkSizeLimit, eff.ReadChunkSize)
 	}
-	usesRangeCache := eff.CacheMode == CacheModeFull ||
-		((eff.CacheMode == CacheModeMinimal || eff.CacheMode == CacheModeWrites) &&
-			(caps.StreamingOnly || !caps.RangeReads))
 	if usesRangeCache && eff.ReadChunkSize > rangeCacheMaxBlockSize {
 		return EffectiveOptions{}, optErrorf("vfs-read-chunk-size (%d bytes) exceeds the range cache block limit (%d bytes)",
 			eff.ReadChunkSize, rangeCacheMaxBlockSize)
