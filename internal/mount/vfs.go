@@ -2971,8 +2971,12 @@ func (v *VFS) Rename(source, target string) error {
 					v.invalidateSubtree(targetActual)
 					v.invalidateSubtree(aliasBackup)
 					v.invalidateSubtree(newRel)
+					errs := []error{mapBackendError(renameErr), restoreCleanup.Err}
+					if cleanupErr != nil {
+						errs = append(errs, cleanupErr.Err)
+					}
 					v.writeMu.Unlock()
-					return fmt.Errorf("rename %s -> %s: %w (restore case-alias target completed with cleanup error: %w)", oldActual, newRel, mapBackendError(renameErr), restoreCleanup.Err)
+					return fmt.Errorf("rename %s -> %s: %w (restore case-alias target completed with cleanup error)", oldActual, newRel, errors.Join(errs...))
 				}
 				discarded := make(map[*writeSession]bool)
 				for _, session := range targetSessions {
@@ -2987,13 +2991,21 @@ func (v *VFS) Rename(source, target string) error {
 				v.invalidateSubtree(newRel)
 				v.invalidateSubtree(targetActual)
 				v.invalidateSubtree(aliasBackup)
+				errs := []error{mapBackendError(renameErr), mapBackendError(restoreErr)}
+				if cleanupErr != nil {
+					errs = append(errs, cleanupErr.Err)
+				}
 				v.writeMu.Unlock()
-				return fmt.Errorf("rename %s -> %s: %w (restore case-alias target failed; backup retained at %s: %w)", oldActual, newRel, mapBackendError(renameErr), aliasBackup, mapBackendError(restoreErr))
+				return fmt.Errorf("rename %s -> %s: restore case-alias target failed; backup retained at %s: %w", oldActual, newRel, aliasBackup, errors.Join(errs...))
 			}
 			v.invalidateSubtree(oldActual)
 			v.invalidateSubtree(newRel)
 			v.invalidateSubtree(targetActual)
 			v.invalidateSubtree(aliasBackup)
+			if cleanupErr != nil {
+				v.writeMu.Unlock()
+				return fmt.Errorf("rename %s -> %s: %w (case-alias backup cleanup error: %w)", oldActual, newRel, mapBackendError(renameErr), cleanupErr.Err)
+			}
 		}
 		v.writeMu.Unlock()
 		return mapBackendError(renameErr)
@@ -3005,20 +3017,6 @@ func (v *VFS) Rename(source, target string) error {
 			cleanupErr = renameCleanup
 		}
 	}
-	if aliasBackup != "" {
-		removeCtx, cancelRemove := context.WithTimeout(context.WithoutCancel(v.ctx), 30*time.Second)
-		removeErr := v.removeBackupTree(removeCtx, aliasBackup)
-		cancelRemove()
-		if removeErr != nil {
-			aliasErr := fmt.Errorf("rename succeeded but removing case-alias target backup %s failed: %w", aliasBackup, removeErr)
-			if cleanupErr != nil {
-				cleanupErr = &renameCleanupError{Err: errors.Join(cleanupErr.Err, aliasErr)}
-			} else {
-				cleanupErr = &renameCleanupError{Err: aliasErr}
-			}
-		}
-	}
-
 	for _, session := range sourceSessions {
 		suffix := strings.TrimPrefix(session.key, oldActual)
 		newKey := newRel + suffix
@@ -3052,6 +3050,23 @@ func (v *VFS) Rename(source, target string) error {
 	v.writeMu.Unlock()
 	v.rebindReadHandles(oldActual, newRel, renameGen)
 	v.recordRenameAliasLocked(oldActual, newRel, renameGen)
+	if aliasBackup != "" {
+		// The namespace and session state are already consistent; clean the
+		// hidden backup without holding writeMu so unrelated writes/uploads
+		// are not stalled by a recursive remote cleanup. renameMu remains
+		// held, excluding competing namespace mutations.
+		removeCtx, cancelRemove := context.WithTimeout(context.WithoutCancel(v.ctx), 30*time.Second)
+		removeErr := v.removeBackupTree(removeCtx, aliasBackup)
+		cancelRemove()
+		if removeErr != nil {
+			aliasErr := fmt.Errorf("rename succeeded but removing case-alias target backup %s failed: %w", aliasBackup, removeErr)
+			if cleanupErr != nil {
+				cleanupErr = &renameCleanupError{Err: errors.Join(cleanupErr.Err, aliasErr)}
+			} else {
+				cleanupErr = &renameCleanupError{Err: aliasErr}
+			}
+		}
+	}
 	if cleanupErr != nil {
 		// The namespace change happened. Keep VFS session/metadata state in
 		// sync with it and surface the leftover-backup problem via logs; a
