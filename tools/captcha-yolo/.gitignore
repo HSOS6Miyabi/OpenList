@@ -1,0 +1,6 @@
+# The repository root ignores *.exe / *.dll / *.json as build outputs. This
+# directory is a prebuilt runtime distribution, so keep the native helper,
+# its optional provider DLLs and the model metadata tracked.
+!bin/nwafu-captcha-yolo.exe
+!bin/*.dll
+!models/metadata.json

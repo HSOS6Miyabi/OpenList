@@ -1,6 +1,7 @@
 package wps
 
 import (
+	"bytes"
 	"context"
 	"crypto/aes"
 	"crypto/cipher"
@@ -97,6 +98,18 @@ type nwafuMock struct {
 	captchaAcceptedSalt      string
 	captchaAcceptedTokens    []string
 	passwordRejectWithForm   bool
+
+	// Legacy image-captcha (captchaSwitch=1) protocol state. imageCaptcha is
+	// the switch selecting this flow; getCaptcha.htl serves a fresh JPEG whose
+	// embedded marker maps to imageCaptchaAnswers[fetch-1].
+	imageCaptcha               bool
+	imageCaptchaAnswers        []string
+	imageCaptchaFetches        int
+	imageCaptchaValues         []string
+	imageCaptchaLastAnswer     string
+	imageCaptchaAcceptedAnswer string
+	imageCaptchaAcceptedExec   string
+	imageCaptchaAcceptedSalt   string
 }
 
 func newNWAFUMock(t *testing.T) *nwafuMock {
@@ -143,7 +156,7 @@ func (m *nwafuMock) validSession(r *http.Request) bool {
 }
 
 func (m *nwafuMock) captchaFlowActiveLocked() bool {
-	return m.captchaNeed || m.captchaPasswordRequired || m.captchaAfterFailure || m.captchaCheckFailStatus != 0
+	return m.captchaNeed || m.captchaPasswordRequired || m.captchaAfterFailure || m.captchaCheckFailStatus != 0 || m.imageCaptcha
 }
 
 func (m *nwafuMock) rotateCaptchaTokensLocked() {
@@ -269,12 +282,48 @@ func (m *nwafuMock) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if m.captchaAfterFailure {
 				m.captchaNeed = false
 			}
-			pageHTML = nwafuMockCASLoginHTMLWithTokens(m.captchaExec, m.captchaSalt, "")
+			if m.imageCaptcha {
+				pageHTML = nwafuMockCASLoginHTMLWithSwitch(m.captchaExec, m.captchaSalt, "", "1")
+			} else {
+				pageHTML = nwafuMockCASLoginHTMLWithTokens(m.captchaExec, m.captchaSalt, "")
+			}
 		}
 		m.mu.Unlock()
 		mockAddCookies(w, "CASTGC="+sid+"; Path=/; HttpOnly; Secure", "route=mock-cas-route; Path=/; Secure")
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = io.WriteString(w, pageHTML)
+
+	case host == "authserver.nwafu.edu.cn" && path == "/authserver/getCaptcha.htl" && r.Method == http.MethodGet:
+		m.mu.Lock()
+		imageActive := m.imageCaptcha
+		m.mu.Unlock()
+		if !imageActive {
+			mockWriteJSON(w, http.StatusNotFound, map[string]string{"result": "notFound"})
+			return
+		}
+		if r.Header.Get("X-Requested-With") != "XMLHttpRequest" ||
+			!strings.Contains(r.Header.Get("Referer"), "/authserver/login") ||
+			!strings.Contains(strings.ToLower(r.Header.Get("Accept")), "image/") {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if _, err := r.Cookie("CASTGC"); err != nil {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		m.mu.Lock()
+		m.imageCaptchaFetches++
+		fetch := m.imageCaptchaFetches
+		answers := m.imageCaptchaAnswers
+		if len(answers) == 0 {
+			answers = []string{"aB3x", "C9d2", "E5f7"}
+		}
+		answer := answers[(fetch-1)%len(answers)]
+		m.imageCaptchaLastAnswer = answer
+		m.mu.Unlock()
+		w.Header().Set("Content-Type", "image/jpeg")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(nwafuMockImageJPEG(fetch))
 
 	case host == "authserver.nwafu.edu.cn" && path == "/authserver/common/toSliderCaptcha.htl" && r.Method == http.MethodGet:
 		m.mu.Lock()
@@ -371,6 +420,7 @@ func (m *nwafuMock) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reject := m.passwordReject
 		rejectWithForm := m.passwordRejectWithForm
 		captchaActive := m.captchaFlowActiveLocked()
+		imageCaptchaActive := m.imageCaptcha
 		form := r.PostForm
 		if captchaActive {
 			m.captchaPasswordTokens = append(m.captchaPasswordTokens, form.Get("execution"))
@@ -387,7 +437,11 @@ func (m *nwafuMock) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					exec, salt = m.captchaExec, m.captchaSalt
 					m.mu.Unlock()
 				}
-				_, _ = io.WriteString(w, nwafuMockCASLoginHTMLWithTokens(exec, salt, "用户名或密码错误"))
+				page := nwafuMockCASLoginHTMLWithTokens(exec, salt, "用户名或密码错误")
+				if imageCaptchaActive {
+					page = nwafuMockCASLoginHTMLWithSwitch(exec, salt, "用户名或密码错误", "1")
+				}
+				_, _ = io.WriteString(w, page)
 			} else {
 				_, _ = io.WriteString(w, `<html><body><span id="showErrorTip"><span>用户名或密码错误</span></span></body></html>`)
 			}
@@ -397,22 +451,43 @@ func (m *nwafuMock) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		wantSalt := nwafuMockSalt
 		if captchaActive {
 			m.mu.Lock()
-			requireCaptcha := (m.captchaPasswordRequired || m.captchaAfterFailure) && !m.captchaPassed
-			if requireCaptcha {
-				message := m.captchaFailMessage
-				if message == "" {
-					message = "验证码错误"
-				}
-				if m.captchaAfterFailure {
+			if m.imageCaptcha {
+				// The legacy flow requires the current image's 4-character
+				// answer. Any missing/wrong answer returns a captcha-worded 401
+				// with rotated execution/salt and captchaSwitch=1; the retry
+				// must fetch a brand-new image (the old one is invalidated).
+				got := strings.TrimSpace(form.Get("captcha"))
+				m.imageCaptchaValues = append(m.imageCaptchaValues, got)
+				expected := m.imageCaptchaLastAnswer
+				if expected == "" || got != expected {
 					m.captchaNeed = true
+					m.rotateCaptchaTokensLocked()
+					exec, salt := m.captchaExec, m.captchaSalt
+					m.mu.Unlock()
+					w.Header().Set("Content-Type", "text/html; charset=utf-8")
+					w.WriteHeader(http.StatusUnauthorized)
+					_, _ = io.WriteString(w, nwafuMockCASLoginHTMLWithSwitch(exec, salt, "验证码错误", "1"))
+					return
 				}
-				m.rotateCaptchaTokensLocked()
-				exec, salt := m.captchaExec, m.captchaSalt
-				m.mu.Unlock()
-				w.Header().Set("Content-Type", "text/html; charset=utf-8")
-				w.WriteHeader(http.StatusUnauthorized)
-				_, _ = io.WriteString(w, nwafuMockCASLoginHTMLWithTokens(exec, salt, message))
-				return
+				m.captchaPassed = true
+			} else {
+				requireCaptcha := (m.captchaPasswordRequired || m.captchaAfterFailure) && !m.captchaPassed
+				if requireCaptcha {
+					message := m.captchaFailMessage
+					if message == "" {
+						message = "验证码错误"
+					}
+					if m.captchaAfterFailure {
+						m.captchaNeed = true
+					}
+					m.rotateCaptchaTokensLocked()
+					exec, salt := m.captchaExec, m.captchaSalt
+					m.mu.Unlock()
+					w.Header().Set("Content-Type", "text/html; charset=utf-8")
+					w.WriteHeader(http.StatusUnauthorized)
+					_, _ = io.WriteString(w, nwafuMockCASLoginHTMLWithTokens(exec, salt, message))
+					return
+				}
 			}
 			wantExec = m.captchaExec
 			wantSalt = m.captchaSalt
@@ -438,6 +513,11 @@ func (m *nwafuMock) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			m.captchaAcceptedExecution = form.Get("execution")
 			m.captchaAcceptedSalt = wantSalt
 			m.captchaAcceptedTokens = append(m.captchaAcceptedTokens, form.Get("execution"))
+			if m.imageCaptcha {
+				m.imageCaptchaAcceptedAnswer = form.Get("captcha")
+				m.imageCaptchaAcceptedExec = form.Get("execution")
+				m.imageCaptchaAcceptedSalt = wantSalt
+			}
 			m.mu.Unlock()
 		}
 		reauthURL := "/authserver/reAuthCheck/reAuthLoginView?isMultifactor=true&reAuthType=8&service=" + url.QueryEscape(nwafuMockService)
@@ -657,7 +737,7 @@ func (m *nwafuMock) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 const nwafuMockCASLoginHTML = `<!DOCTYPE html>
-<html><head><title>统一身份认证</title></head><body>
+<html><head><title>统一身份认证</title><script>var captchaSwitch = "2";</script></head><body>
 <form method="post" id="pwdFromId" action="/authserver/login">
   <input type="hidden" name="_eventId" value="submit" />
   <input type="hidden" id="cllt" name="cllt" value="userNameLogin" />
@@ -674,12 +754,18 @@ const nwafuMockCASLoginHTML = `<!DOCTYPE html>
 // execution/pwdEncryptSalt values and an optional #showErrorTip message. The
 // captcha mock uses it for every 401 that carries a refreshed form.
 func nwafuMockCASLoginHTMLWithTokens(execution, salt, errorMessage string) string {
+	return nwafuMockCASLoginHTMLWithSwitch(execution, salt, errorMessage, "2")
+}
+
+// nwafuMockCASLoginHTMLWithSwitch renders the CAS login form with the given
+// captchaSwitch (1: legacy YOLO image captcha, 2: slider).
+func nwafuMockCASLoginHTMLWithSwitch(execution, salt, errorMessage, switchValue string) string {
 	errorHTML := ""
 	if errorMessage != "" {
 		errorHTML = `<div class="form-error"><span id="showErrorTip"><span>` + errorMessage + `</span></span></div>`
 	}
 	return `<!DOCTYPE html>
-<html><head><title>统一身份认证</title></head><body>` + errorHTML + `
+<html><head><title>统一身份认证</title><script>var captchaSwitch = "` + switchValue + `";</script></head><body>` + errorHTML + `
 <form method="post" id="pwdFromId" action="/authserver/login">
   <input type="hidden" name="_eventId" value="submit" />
   <input type="hidden" id="cllt" name="cllt" value="userNameLogin" />
@@ -691,6 +777,20 @@ func nwafuMockCASLoginHTMLWithTokens(execution, salt, errorMessage string) strin
   <input type="password" name="password" value="" />
 </form>
 </body></html>`
+}
+
+// nwafuMockImageJPEG returns a fake but structurally recognizable JPEG-ish
+// payload (>100 bytes, SOI/EOI markers). The embedded marker tells the fake
+// test helper which getCaptcha fetch it is looking at, so it can print a
+// deliberately wrong answer for the first image and the right answer for the
+// refreshed image.
+func nwafuMockImageJPEG(fetch int) []byte {
+	var b bytes.Buffer
+	b.Write([]byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00})
+	_, _ = fmt.Fprintf(&b, "NWAFU-MOCK-CAPTCHA-%d;", fetch)
+	b.Write(bytes.Repeat([]byte{0xED}, 160))
+	b.Write([]byte{0xFF, 0xD9})
+	return b.Bytes()
 }
 
 // nwafuMockValidateSliderPayload reproduces the CAS server-side slider check:

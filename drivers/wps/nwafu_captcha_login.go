@@ -41,7 +41,7 @@ var nwafuCaptchaSleep = nwafuSleep
 //	NWAFU_CAPTCHA_SLIDER=off|0|false|no|disabled  disable automatic solving (default on)
 //	NWAFU_CAPTCHA_FORCE=1                         solve a slider even if checkNeedCaptcha says false
 //	NWAFU_CAPTCHA_TRACE=1                         log hole/track/verify metadata (never credentials)
-//	NWAFU_CAPTCHA_MAX_ATTEMPTS=1..10              fresh challenges per login (default 3)
+//	NWAFU_CAPTCHA_MAX_ATTEMPTS=1..10              fresh challenges / password retries per login (default 3; also bounds image-captcha refresh retries)
 type nwafuCaptchaConfig struct {
 	SolveSlider bool
 	MaxAttempts int

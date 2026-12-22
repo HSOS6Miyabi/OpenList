@@ -778,6 +778,15 @@ func nwafuDecodeStateLT(state string) string {
 // nwafuLoginAttempt runs one complete headless NWAFU -> WPS login and checks
 // the resulting session with account.wps.cn/api/v3/islogin.
 func nwafuLoginAttempt(ctx context.Context, username, password, totpSecret, mode string) (*nwafuLoginResult, error) {
+	return nwafuLoginAttemptWithImageHelper(ctx, username, password, totpSecret, mode, "")
+}
+
+// nwafuLoginAttemptWithImageHelper is nwafuLoginAttempt with an optional
+// explicit path to the native YOLO image-captcha helper (Addition field
+// nwafu_captcha_yolo_cmd). When empty, the helper is resolved from
+// NWAFU_CAPTCHA_YOLO_CMD/OPENLIST_NWAFU_YOLO or auto-discovered under
+// tools/captcha-yolo/bin. It is only used for captchaSwitch=1.
+func nwafuLoginAttemptWithImageHelper(ctx context.Context, username, password, totpSecret, mode, imageHelper string) (*nwafuLoginResult, error) {
 	wpsBase := strings.TrimRight(nwafuWPSBaseURL, "/")
 	authBase := strings.TrimRight(nwafuAuthBaseURL, "/")
 	sess := newNWAFUSession()
@@ -838,16 +847,25 @@ func nwafuLoginAttempt(ctx context.Context, username, password, totpSecret, mode
 	}
 
 	// 4. Submit the encrypted password. A successful password step redirects
-	// to the reAuthLoginView MFA page. CAS may require a slider captcha first
-	// (captchaSwitch=2): checkNeedCaptcha is a best-effort hint, and a
-	// captcha-worded password rejection with a refreshed form is retried after
-	// solving a fresh slider on the rotated execution/salt. Plain wrong
-	// credentials are never retried, to conserve the bad-credential budget.
+	// to the reAuthLoginView MFA page. CAS may require a captcha first:
+	// captchaSwitch=2 is the in-process jigsaw slider; captchaSwitch=1 is the
+	// legacy 4-character JPEG solved by the one-shot native YOLO/ONNX Runtime
+	// helper. checkNeedCaptcha is a best-effort hint, and a captcha-worded
+	// password rejection with a refreshed form is retried after solving a
+	// fresh challenge on the rotated execution/salt (and, when the page says
+	// switch=1, a new getCaptcha image). Plain wrong credentials are never
+	// retried, to conserve the bad-credential budget.
 	captchaCfg := nwafuCaptchaConfigFromEnv()
+	imageCaptchaCfg := nwafuImageCaptchaConfigFromEnv()
 	forceCaptcha := captchaCfg.Force
 	currentPage := string(loginPage.Body)
 	loginPostURL := authBase + nwafuLoginPath
-	const maxPasswordAttempts = 3
+	// The same bounded attempt budget covers slider challenges and image
+	// captcha refresh/retry: each retry fetches a brand-new image.
+	maxPasswordAttempts := captchaCfg.MaxAttempts
+	if maxPasswordAttempts < 1 {
+		maxPasswordAttempts = nwafuCaptchaDefaultMaxAttempts
+	}
 	var reauthURL string
 	passwordAccepted := false
 	for attempt := 1; attempt <= maxPasswordAttempts; attempt++ {
@@ -884,12 +902,22 @@ func nwafuLoginAttempt(ctx context.Context, username, password, totpSecret, mode
 		if precheckFailed {
 			nwafuCaptchaTracef(captchaCfg, "checkNeedCaptcha unavailable; deferring to login response: %v", precheckErr)
 		}
+		captchaSwitch := nwafuParseCaptchaSwitch(currentPage)
+		captchaAnswer := ""
 		if needsCaptcha {
-			if !captchaCfg.SolveSlider {
-				return nil, nwafuErrorf("cas-captcha", false, "NWAFU CAS requires a slider captcha but automatic solving is disabled (unset NWAFU_CAPTCHA_SLIDER or set it to on)")
-			}
-			if err := nwafuSolveSliderCaptcha(ctx, sess, authBase, captchaCfg, loginPageURL); err != nil {
-				return nil, err
+			if captchaSwitch == 1 {
+				answer, err := nwafuSolveImageCaptcha(ctx, sess, authBase, imageCaptchaCfg, imageHelper, loginPageURL, captchaCfg.Trace)
+				if err != nil {
+					return nil, err
+				}
+				captchaAnswer = answer
+			} else {
+				if !captchaCfg.SolveSlider {
+					return nil, nwafuErrorf("cas-captcha", false, "NWAFU CAS requires a slider captcha but automatic solving is disabled (unset NWAFU_CAPTCHA_SLIDER or set it to on)")
+				}
+				if err := nwafuSolveSliderCaptcha(ctx, sess, authBase, captchaCfg, loginPageURL); err != nil {
+					return nil, err
+				}
 			}
 		}
 
@@ -897,7 +925,7 @@ func nwafuLoginAttempt(ctx context.Context, username, password, totpSecret, mode
 		passwordForm.Set("_eventId", "submit")
 		passwordForm.Set("username", username)
 		passwordForm.Set("password", encryptedPassword)
-		passwordForm.Set("captcha", "")
+		passwordForm.Set("captcha", captchaAnswer)
 		passwordForm.Set("cllt", cllt)
 		passwordForm.Set("dllt", dllt)
 		passwordForm.Set("lt", formInputs["lt"])
@@ -921,10 +949,10 @@ func nwafuLoginAttempt(ctx context.Context, username, password, totpSecret, mode
 				strings.TrimSpace(refreshedInputs["execution"]) != "" &&
 				strings.TrimSpace(refreshedInputs["pwdEncryptSalt"]) != ""
 			if nwafuShouldRetryPasswordWithCaptcha(attempt, maxPasswordAttempts, refreshedForm, precheckFailed, detail) {
-				if !captchaCfg.SolveSlider {
-					return nil, nwafuErrorf("cas-captcha", false, "NWAFU CAS requires a slider captcha but automatic solving is disabled (unset NWAFU_CAPTCHA_SLIDER or set it to on)")
-				}
-				nwafuCaptchaTracef(captchaCfg, "password POST rejected (%s); retrying on the refreshed form with a forced slider solve", detail)
+				// The next iteration re-parses captchaSwitch from the refreshed
+				// page; with switch=1 it fetches a new image, otherwise it
+				// solves a new slider. Disabled-mode errors are reported there.
+				nwafuCaptchaTracef(captchaCfg, "password POST rejected (%s); retrying on the refreshed form with a forced captcha solve", detail)
 				currentPage = refreshedPage
 				forceCaptcha = true
 				continue
@@ -1313,7 +1341,7 @@ func (d *Wps) nwafuLogin(ctx context.Context) (time.Duration, error) {
 		if nwafuLoginAttemptTimeout > 0 {
 			attemptCtx, cancel = context.WithTimeout(ctx, nwafuLoginAttemptTimeout)
 		}
-		result, err := nwafuLoginAttempt(attemptCtx, d.nwafuUsername(), d.NWAFUPassword, d.nwafuTOTPSecret(), d.Mode)
+		result, err := nwafuLoginAttemptWithImageHelper(attemptCtx, d.nwafuUsername(), d.NWAFUPassword, d.nwafuTOTPSecret(), d.Mode, d.NWAFUCaptchaYoloCmd)
 		cancel()
 		if err == nil {
 			if result.CookieHeader == "" {
