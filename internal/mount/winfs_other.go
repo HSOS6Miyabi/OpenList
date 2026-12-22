@@ -22,8 +22,12 @@ func ValidateMountSettings(settings MountSettings) error {
 	if s == "" {
 		return errors.New("mount: mount point is empty; pass a free drive letter such as X: or a directory path")
 	}
-	if strings.HasPrefix(s, `\\?\UNC\`) ||
-		((strings.HasPrefix(s, `\\`) || strings.HasPrefix(s, `//`)) && !strings.HasPrefix(s, `\\?\`)) {
+	if strings.HasPrefix(s, `\\?\`) {
+		rest := strings.TrimPrefix(s, `\\?\`)
+		if len(rest) >= 4 && strings.EqualFold(rest[:4], `UNC\`) {
+			return fmt.Errorf("mount: %q is a UNC path; WinFsp mounts require a free drive letter (for example X:) or a local directory path", settings.MountPoint)
+		}
+	} else if strings.HasPrefix(s, `\\`) || strings.HasPrefix(s, `//`) {
 		return fmt.Errorf("mount: %q is a UNC path; WinFsp mounts require a free drive letter (for example X:) or a local directory path", settings.MountPoint)
 	}
 	driveCandidate := s

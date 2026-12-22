@@ -39,4 +39,9 @@ func TestValidateMountSettingsNonWindowsParity(t *testing.T) {
 	if err := ValidateMountSettings(MountSettings{MountPoint: `\\?\UNC\server\share`, NetworkMode: true}); err == nil {
 		t.Fatal("extended UNC mount point was accepted")
 	}
+	for _, mp := range []string{`\\?\UNC\server\share`, `\\?\unc\server\share`} {
+		if err := ValidateMountSettings(MountSettings{MountPoint: mp}); err == nil {
+			t.Fatalf("extended UNC mount point %q accepted with network mode off", mp)
+		}
+	}
 }

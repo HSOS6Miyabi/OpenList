@@ -1410,7 +1410,6 @@ type vfsFile struct {
 	renameGen            uint64
 	renameObservedCached bool
 	sizeDiscovered       bool
-	discoveredSize       int64
 	discoveredID         string
 	discoveredName       string
 	discoveredModTime    time.Time
@@ -1488,7 +1487,7 @@ func (v *VFS) openFileRel(rel string, flag int, perm os.FileMode) (File, error) 
 			infos = append(infos, v.infoFor(childRel, child))
 		}
 		sort.Slice(infos, func(i, j int) bool { return strings.ToLower(infos[i].Name()) < strings.ToLower(infos[j].Name()) })
-		return v.trackFileHandle(&vfsFile{v: v, rel: actual, entry: e, info: v.infoFor(actual, e), dir: true, dirEnts: infos, allowRead: true}, lookupEpoch, observedSeq, observedInFlight, observedCached), nil
+		return v.trackFileHandle(&vfsFile{v: v, rel: actual, entry: e, info: v.infoFor(actual, e), dir: true, dirEnts: infos, allowRead: true}, lookupEpoch, preSeq, observedSeq, observedInFlight, observedCached), nil
 	}
 	if exists && flag&os.O_TRUNC != 0 {
 		// truncate is a write even if an unusual caller combined O_RDONLY.
@@ -1533,7 +1532,7 @@ func (v *VFS) openFileRel(rel string, flag int, perm os.FileMode) (File, error) 
 		if !exists {
 			info = &fileInfo{entry: Entry{Name: e.Name, ModTime: e.ModTime}, readOnly: false, path: actual}
 		}
-		return v.trackFileHandle(&vfsFile{v: v, rel: actual, entry: e, info: info, allowRead: allowRead, allowWrite: allowWrite, appendMode: flag&os.O_APPEND != 0, session: s}, lookupEpoch, observedSeq, observedInFlight, observedCached), nil
+		return v.trackFileHandle(&vfsFile{v: v, rel: actual, entry: e, info: info, allowRead: allowRead, allowWrite: allowWrite, appendMode: flag&os.O_APPEND != 0, session: s}, lookupEpoch, preSeq, observedSeq, observedInFlight, observedCached), nil
 	}
 	info := v.infoFor(actual, e)
 	var activeSession *writeSession
@@ -1550,7 +1549,7 @@ func (v *VFS) openFileRel(rel string, flag int, perm os.FileMode) (File, error) 
 		s.mu.Unlock()
 		if serr == nil {
 			live := Entry{Name: stdpath.Base(actual), Size: st.Size(), ModTime: st.ModTime()}
-			return v.trackFileHandle(&vfsFile{v: v, rel: actual, entry: live, info: v.infoFor(actual, live), allowRead: allowRead, allowWrite: false, session: s}, lookupEpoch, observedSeq, observedInFlight, observedCached), nil
+			return v.trackFileHandle(&vfsFile{v: v, rel: actual, entry: live, info: v.infoFor(actual, live), allowRead: allowRead, allowWrite: false, session: s}, lookupEpoch, preSeq, observedSeq, observedInFlight, observedCached), nil
 		}
 		_ = v.releaseWrite(s, false)
 	}
@@ -1562,7 +1561,7 @@ func (v *VFS) openFileRel(rel string, flag int, perm os.FileMode) (File, error) 
 		deadline = time.Time{}
 	}
 	return v.trackFileHandle(&vfsFile{v: v, rel: actual, entry: e, info: info, allowRead: allowRead, allowWrite: false,
-		metaEpoch: finalEpoch, metaRefreshDeadline: deadline}, lookupEpoch, observedSeq, observedInFlight, observedCached), nil
+		metaEpoch: finalEpoch, metaRefreshDeadline: deadline}, lookupEpoch, preSeq, observedSeq, observedInFlight, observedCached), nil
 }
 
 func (v *VFS) lookupEntry(rel string) (Entry, error) {
@@ -1635,7 +1634,7 @@ func (f *vfsFile) rebindPathLocked(newRel string) {
 	f.direct = directReadBuf{}
 }
 
-func (v *VFS) trackFileHandle(f *vfsFile, lookupEpoch, observedSeq uint64, observedInFlight, observedCached bool) *vfsFile {
+func (v *VFS) trackFileHandle(f *vfsFile, lookupEpoch, preSeq, observedSeq uint64, observedInFlight, observedCached bool) *vfsFile {
 	f.renameGen = observedSeq
 	f.renameObservedCached = observedCached
 	v.readMu.Lock()
@@ -1670,29 +1669,30 @@ func (v *VFS) trackFileHandle(f *vfsFile, lookupEpoch, observedSeq uint64, obser
 	if f.closed {
 		return f
 	}
-	currentGen := v.renameSeq.Load()
-	if currentGen > observedSeq {
-		// The lookup completed before these renames. Follow the earliest
-		// applicable alias regardless of what now occupies the old path.
-		if newRel, ok := v.resolveRenameAliasesLocked(f.rel, observedSeq, false); ok {
+	_, current, lerr := v.lookup(v.ctx, f.rel)
+	if lerr == nil {
+		// A cached observation from before an in-flight rename belongs to the
+		// old object even if a recreated occupant has identical metadata. A
+		// fresh lookup matching the current object is the new occupant.
+		oldView := observedCached || !sameObservedEntry(current, f.entry)
+		lower, allowSame := observedSeq, false
+		if oldView && observedInFlight {
+			// Replays must start at the pre-lookup sequence so a rename that
+			// completed during the lookup is not skipped.
+			lower, allowSame = preSeq, true
+		}
+		if newRel, ok := v.resolveRenameAliasesLocked(f.rel, lower, allowSame); ok {
 			f.rebindPathLocked(newRel)
 		}
-	} else if observedInFlight {
-		_, current, lerr := v.lookup(v.ctx, f.rel)
-		if lerr == nil {
-			// A cached observation from before the in-flight rename belongs
-			// to the old object even if the recreated occupant has identical
-			// metadata. A fresh lookup that matches the current object is the
-			// new occupant (ID equality is authoritative when present).
-			if observedCached || !sameObservedEntry(current, f.entry) {
-				if newRel, ok := v.resolveRenameAliasesLocked(f.rel, observedSeq, true); ok {
-					f.rebindPathLocked(newRel)
-				}
-			}
-		} else if errors.Is(lerr, os.ErrNotExist) {
-			if newRel, ok := v.resolveRenameAliasesLocked(f.rel, observedSeq, true); ok {
-				f.rebindPathLocked(newRel)
-			}
+	} else if errors.Is(lerr, os.ErrNotExist) {
+		// The observed path disappeared. If any rename overlapped this lookup,
+		// replay from before the lookup so all chained renames are followed.
+		lower, allowSame := observedSeq, false
+		if observedInFlight || observedSeq != preSeq {
+			lower, allowSame = preSeq, true
+		}
+		if newRel, ok := v.resolveRenameAliasesLocked(f.rel, lower, allowSame); ok {
+			f.rebindPathLocked(newRel)
 		}
 	}
 	return f
@@ -1962,7 +1962,12 @@ func (f *vfsFile) refreshReadMetadataLocked() {
 	if err != nil || e.IsDir {
 		return
 	}
-	if e.Size < 0 && f.sizeDiscovered && f.entry.Size >= 0 {
+	if e.Size >= 0 {
+		// Backend now reports a known size; any previously discovered
+		// unknown-size identity must not be reused if metadata becomes
+		// unknown again for a different object.
+		f.sizeDiscovered = false
+	} else if f.sizeDiscovered && f.entry.Size >= 0 {
 		// Keep a size discovered by statLocked only while the observed
 		// identity is unchanged; a new object (growth/replacement) must be
 		// rescanned instead of pinning the old length forever.
@@ -2261,7 +2266,6 @@ func (f *vfsFile) statLocked() (os.FileInfo, error) {
 			return nil, err
 		}
 		f.sizeDiscovered = true
-		f.discoveredSize = size
 		f.discoveredID = f.entry.ID
 		f.discoveredName = f.entry.Name
 		f.discoveredModTime = f.entry.ModTime
@@ -2287,6 +2291,17 @@ func (f *vfsFile) Sync() error {
 	}
 	if f.session == nil {
 		return nil
+	}
+	if f.closed {
+		// A handle closed after a successful upload has already released its
+		// staging file; Sync on it is a no-op. A dirty session whose staging
+		// file is still open (failed Close) falls through and retries.
+		f.session.mu.Lock()
+		stagingClosed := f.session.f == nil && !f.session.dirty
+		f.session.mu.Unlock()
+		if stagingClosed {
+			return nil
+		}
 	}
 	// Serialize flushes with rename/remove (exclusive writeMu) while allowing
 	// unrelated reads and concurrent uploads (shared RLock). Otherwise Sync
