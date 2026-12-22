@@ -647,7 +647,10 @@ func (c *rangeCache) Close() error {
 					}
 				}
 			} else {
-				_ = os.Remove(c.leasePath)
+				if rmErr := os.Remove(c.leasePath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+					leaseErr = errors.Join(leaseErr, rmErr)
+					c.leaseCleanupPath = c.leasePath
+				}
 			}
 			c.leasePath = ""
 		}
