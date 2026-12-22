@@ -2213,6 +2213,30 @@ func TestVFSMetadataOperationsProceedDuringBlockedMutations(t *testing.T) {
 	})
 }
 
+func TestVFSRenameDirectoryIntoItselfRejected(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.dirs["a"] = true
+	mb.dirs["a/existing"] = true
+	v, err := NewVFS(mb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	if err := v.Rename("/a", "/a/new"); !errors.Is(err, os.ErrInvalid) {
+		t.Fatalf("rename directory into itself error = %v, want os.ErrInvalid", err)
+	}
+	if err := v.Rename("/a", "/a/existing/new"); !errors.Is(err, os.ErrInvalid) {
+		t.Fatalf("rename directory into nested child error = %v, want os.ErrInvalid", err)
+	}
+	mb.mu.Lock()
+	aExists := mb.dirs["a"]
+	nestedExists := mb.dirs["a/new"] || mb.dirs["a/existing/new"]
+	mb.mu.Unlock()
+	if !aExists || nestedExists {
+		t.Fatalf("directory state after invalid self-rename: a=%v nested=%v", aExists, nestedExists)
+	}
+}
+
 func TestVFSOverlayUsesPerDirectorySessionIndex(t *testing.T) {
 	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
 	mb.dirs["dirA"] = true

@@ -2877,13 +2877,16 @@ func (v *VFS) Rename(source, target string) error {
 	if oldRel == "." || newRel == "." {
 		return os.ErrPermission
 	}
-	oldActual, _, err := v.lookup(v.ctx, oldRel)
+	oldActual, oldEntry, err := v.lookup(v.ctx, oldRel)
 	if err != nil {
 		return err
 	}
 	newRel, err = v.canonicalNewRel(v.ctx, newRel)
 	if err != nil {
 		return err
+	}
+	if oldEntry.IsDir && strings.HasPrefix(newRel, oldActual+"/") {
+		return invalidOperation("cannot move directory %q inside itself (%q)", oldActual, newRel)
 	}
 	targetActual := newRel
 	if ta, _, lookupErr := v.lookup(v.ctx, newRel); lookupErr == nil {
