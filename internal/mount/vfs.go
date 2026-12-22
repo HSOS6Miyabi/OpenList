@@ -316,12 +316,12 @@ func (v *VFS) writeOpenTokenCurrent(rel string, token writeOpenToken) bool {
 
 func (v *VFS) rememberEntryAt(rel string, e Entry, epoch uint64) {
 	if v.opts.AttrTimeout > 0 {
-		activeRename := false
-		if state := v.renameState.Load(); state != nil {
-			activeRename = state.active && state.moving
-		}
 		v.metaMu.Lock()
 		if v.metaEpoch == epoch {
+			activeRename := false
+			if state := v.renameState.Load(); state != nil {
+				activeRename = state.active && state.moving
+			}
 			v.attrs[rel] = attrCacheEntry{entry: e, expires: time.Now().Add(v.opts.AttrTimeout), activeRename: activeRename}
 		}
 		v.metaMu.Unlock()
@@ -966,6 +966,12 @@ func (v *VFS) invalidateRangeCachePath(rel string) {
 	v.cacheKeyMu.Unlock()
 	if v.rangeCache != nil {
 		v.rangeCache.Invalidate(rel)
+	}
+}
+
+func (v *VFS) trimUnknownRangeCache(rel string, size int64) {
+	if v.rangeCache != nil {
+		v.rangeCache.TrimBlocksToSize(rel, size)
 	}
 }
 
@@ -2551,15 +2557,16 @@ func (f *vfsFile) statLocked() (os.FileInfo, error) {
 		f.info = f.v.infoFor(f.rel, f.entry)
 		if hadScanned {
 			if size != previousScanned {
-				// The object size changed (growth or truncation). Drop cached
-				// blocks so stale full/tail blocks beyond the new end disappear.
-				f.v.invalidateRangeCachePath(f.rel)
+				// The object size changed (growth or truncation). Drop only
+				// blocks incompatible with the new size, keeping valid prefix.
+				f.v.trimUnknownRangeCache(f.rel, size)
 			}
 		} else if f.v.rangeCache != nil && f.v.rangeCache.HasKeyHash(rangeCacheKeyHash(f.rel)) {
 			// The first scan may follow range-cache fills; revalidate that
 			// coverage so an earlier in-place truncation cannot leave stale
-			// full blocks behind.
-			f.v.invalidateRangeCachePath(f.rel)
+			// full blocks behind, while retaining prefix blocks compatible
+			// with the newly discovered size.
+			f.v.trimUnknownRangeCache(f.rel, size)
 		}
 		if f.v.opts.AttrTimeout > 0 {
 			f.metaRefreshDeadline = time.Now().Add(f.v.opts.AttrTimeout)

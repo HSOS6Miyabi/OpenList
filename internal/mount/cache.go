@@ -435,6 +435,40 @@ func (c *rangeCache) Invalidate(key string) {
 	c.removePaths(paths)
 }
 
+// TrimBlocksToSize drops cached blocks that are not compatible with the newly
+// observed object size, while retaining valid prefix blocks. It is used when
+// an unknown-size scan discovers the real size (growth or truncation).
+func (c *rangeCache) TrimBlocksToSize(key string, size int64) {
+	if size < 0 {
+		return
+	}
+	hash := rangeCacheKeyHash(key)
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	ks := c.keys[hash]
+	if ks == nil {
+		c.mu.Unlock()
+		return
+	}
+	var paths []string
+	for idx, e := range ks.blocks {
+		if e.length != rangeBlockLength(size, idx, c.blockSize) {
+			if p := c.removeEntryLocked(e); p != "" {
+				paths = append(paths, p)
+			}
+		}
+	}
+	if len(ks.blocks) == 0 {
+		c.maybePruneEmptyKeyLocked(ks)
+	}
+	c.mu.Unlock()
+	c.removePaths(paths)
+	c.enforceBudget()
+}
+
 // HasKey reports whether the cache currently has a key state for key. It is
 // used by the VFS to prune its path bookkeeping after cache eviction/expiry.
 func (c *rangeCache) HasKey(key string) bool {

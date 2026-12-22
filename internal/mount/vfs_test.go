@@ -3129,6 +3129,48 @@ func TestVFSRenameOwnCachedOldMetadataFollowsAlias(t *testing.T) {
 	}
 }
 
+func TestVFSRenameClearsMovePhaseCacheFlags(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["a"] = []byte("OLD")
+	mb.files["c"] = []byte("unrelated")
+	bb := &blockingRenameBackend{memBackend: mb, started: make(chan struct{}), release: make(chan struct{})}
+	eff := testEffective(CacheModeOff, t.TempDir())
+	eff.AttrTimeout = time.Hour
+	eff.DirCacheTime = time.Hour
+	v, err := NewVFS(bb, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	renameDone := make(chan error, 1)
+	go func() { renameDone <- v.Rename("/a", "/b") }()
+	select {
+	case <-bb.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("rename did not reach backend")
+	}
+	v.clearMeta()
+	if _, err := v.Stat("/c"); err != nil {
+		t.Fatal(err)
+	}
+	v.metaMu.RLock()
+	activeDuringMove := v.attrs["c"].activeRename
+	v.metaMu.RUnlock()
+	if !activeDuringMove {
+		t.Fatal("unrelated path cached during move phase was not marked activeRename")
+	}
+	close(bb.release)
+	if err := <-renameDone; err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	v.metaMu.RLock()
+	activeAfter := v.attrs["c"].activeRename
+	v.metaMu.RUnlock()
+	if activeAfter {
+		t.Fatal("move-phase cache flag survived rename completion on unrelated path")
+	}
+}
+
 func TestVFSFreshOldRenameStartedAfterPreSeqStillFollows(t *testing.T) {
 	v, b := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
 	defer v.Close()
@@ -4080,6 +4122,44 @@ func TestVFSUnknownSizeFirstStatAfterCachedReadsShrink(t *testing.T) {
 	n, rerr := f.ReadAt(buf, 4)
 	if n != 1 || !errors.Is(rerr, io.EOF) || string(buf[:n]) != "4" {
 		t.Fatalf("read after first-scan shrink = %q n=%d err=%v; want 4/EOF", buf[:n], n, rerr)
+	}
+}
+
+func TestVFSUnknownSizeFirstStatKeepsCompatibleCacheBlocks(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["first-stat-keep.bin"] = []byte("01234567")
+	cb := &countingRangeBackend{Backend: &stableUnknownSizeBackend{memBackend: mb}}
+	eff := testEffective(CacheModeFull, t.TempDir())
+	eff.ReadChunkSize = 4
+	eff.ReadAhead = 0
+	eff.AttrTimeout = 0
+	eff.DirCacheTime = 0
+	v, err := NewVFS(cb, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	f, err := v.OpenFile("/first-stat-keep.bin", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	buf := make([]byte, 4)
+	if _, err := f.ReadAt(buf, 0); err != nil || string(buf) != "0123" {
+		t.Fatalf("initial block0 = %q, %v", buf, err)
+	}
+	if _, err := f.ReadAt(buf, 4); err != nil || string(buf) != "4567" {
+		t.Fatalf("initial block1 = %q, %v", buf, err)
+	}
+	if st, err := f.Stat(); err != nil || st.Size() != 8 {
+		t.Fatalf("first Stat = %v, %v; want 8", st, err)
+	}
+	before := cb.fetchCount()
+	if _, err := f.ReadAt(buf, 0); err != nil || string(buf) != "0123" {
+		t.Fatalf("read after first Stat = %q, %v", buf, err)
+	}
+	if after := cb.fetchCount(); after != before {
+		t.Fatalf("first Stat discarded compatible cached block: fetches before=%d after=%d", before, after)
 	}
 }
 
