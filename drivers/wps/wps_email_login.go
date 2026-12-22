@@ -10,7 +10,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -41,7 +40,9 @@ const (
 	// with a headed browser, and may wait another 30s after a drag. 240s bounds
 	// the whole helper process; one helper invocation already contains the
 	// helper's own headless + headed fallback. This matches the CloudSync Rust
-	// SDK's helper timeout.
+	// SDK's helper timeout. The process itself gets 240s minus the cleanup
+	// reserve (wpsEmailProcessKillTimeout + wpsEmailHelperWaitDelay), so the
+	// whole call returns within the 240s budget even when cleanup is needed.
 	wpsEmailLoginAttemptTimeout = 240 * time.Second
 	wpsEmailLoginVerifyTimeout  = 20 * time.Second
 
@@ -59,6 +60,12 @@ var (
 	wpsEmailLoginMaxAttempts = 1
 	wpsEmailLoginRetryDelay  = 3 * time.Second
 	wpsEmailLoginMaxRetry    = 10 * time.Second
+
+	// After the helper context is canceled, WaitDelay bounds how long Wait may
+	// block on descendants that still hold the stdout/stderr pipes; the
+	// process-tree kill itself is bounded by wpsEmailProcessKillTimeout.
+	wpsEmailHelperWaitDelay    = 8 * time.Second
+	wpsEmailProcessKillTimeout = 5 * time.Second
 )
 
 // wpsEmailLoginResult is the usable part of a successful helper run.
@@ -180,11 +187,13 @@ func wpsEmailHelperAutoDirs() []string {
 		add(filepath.Join(exeDir, "wps-email-login"))
 	}
 	if cwd, err := os.Getwd(); err == nil {
+		// Only the process working directory itself: parent directories are
+		// not searched, so running OpenList from an untrusted directory cannot
+		// pick up a helper planted in an unrelated parent tree. Running from a
+		// package subdirectory (for example `go test ./drivers/wps`) requires
+		// wps_email_helper / WPS_EMAIL_HELPER or an executable-adjacent helper.
 		add(filepath.Join(cwd, "tools", "wps-email-login"))
 		add(filepath.Join(cwd, "wps-email-login"))
-		// Running tests or go run from a package subdirectory.
-		add(filepath.Join(cwd, "..", "tools", "wps-email-login"))
-		add(filepath.Join(cwd, "..", "..", "tools", "wps-email-login"))
 	}
 	return dirs
 }
@@ -229,7 +238,7 @@ func resolveWPSEmailHelper(configured string) (string, error) {
 				return looked, nil
 			}
 		}
-		return "", fmt.Errorf("WPS email login helper not found at %q: %w", configured, err)
+		return "", fmt.Errorf("WPS email login helper not found at %q: %w (an explicitly configured helper path never falls back to auto-discovered helpers)", configured, err)
 	}
 	if info.IsDir() {
 		return findWPSEmailHelperInDirs([]string{configured})
@@ -271,12 +280,18 @@ func (b *wpsLimitedBuffer) String() string { return b.buf.String() }
 
 // wpsEmailHelperCommand builds the invocation for a helper path. Node scripts
 // (.mjs/.js/.cjs) run through Node.js (WPS_NODE may override the executable);
-// executables run directly. Credentials are never put in argv.
+// executables run directly; .cmd/.bat wrappers run through cmd.exe. Credentials
+// are never put in argv.
+//
+// Every variant is placed in its own process tree with a cancellation hook
+// that kills the whole tree, and WaitDelay bounds Wait if a leftover
+// descendant still holds the stdout/stderr pipes.
 func wpsEmailHelperCommand(ctx context.Context, helper string, headed bool, cookieOut string) (*exec.Cmd, error) {
 	args := []string{"--cookie-out", cookieOut}
 	if headed {
 		args = append(args, "--headed")
 	}
+	var cmd *exec.Cmd
 	switch strings.ToLower(filepath.Ext(helper)) {
 	case ".mjs", ".js", ".cjs":
 		node := strings.TrimSpace(os.Getenv("WPS_NODE"))
@@ -287,16 +302,16 @@ func wpsEmailHelperCommand(ctx context.Context, helper string, headed bool, cook
 			}
 			node = found
 		}
-		return exec.CommandContext(ctx, node, append([]string{helper}, args...)...), nil
+		cmd = exec.CommandContext(ctx, node, append([]string{helper}, args...)...)
+	case ".cmd", ".bat":
+		cmd = wpsEmailCmdCommand(ctx, helper, args)
+	default:
+		cmd = exec.CommandContext(ctx, helper, args...)
 	}
-	if runtime.GOOS == "windows" && strings.EqualFold(filepath.Ext(helper), ".cmd") {
-		comspec := os.Getenv("ComSpec")
-		if comspec == "" {
-			comspec = "cmd.exe"
-		}
-		return exec.CommandContext(ctx, comspec, append([]string{"/d", "/s", "/c", helper}, args...)...), nil
-	}
-	return exec.CommandContext(ctx, helper, args...), nil
+	wpsEmailConfigureProcessTree(cmd)
+	cmd.WaitDelay = wpsEmailHelperWaitDelay
+	cmd.Cancel = func() error { return wpsEmailKillProcessTree(cmd) }
+	return cmd, nil
 }
 
 var wpsEmailDiagnosticCookieRE = regexp.MustCompile(`(?i)\b(wps_sid|kso_sid|rtk_p|rtk|itk|csrf|_ku|cv|uid|sid|token|ticket)=([^;\s"'&]+)`)
@@ -417,6 +432,7 @@ func wpsEmailLoginViaHelper(ctx context.Context, email, password, configuredHelp
 	if err != nil {
 		return nil, err
 	}
+	log.Infof("wps: using WPS email login helper %s", helper)
 	tmpDir, err := os.MkdirTemp("", "openlist-wps-email-*")
 	if err != nil {
 		return nil, fmt.Errorf("create WPS email login temp directory: %w", err)
@@ -424,7 +440,18 @@ func wpsEmailLoginViaHelper(ctx context.Context, email, password, configuredHelp
 	defer os.RemoveAll(tmpDir)
 	cookiePath := filepath.Join(tmpDir, "cookie.txt")
 
-	cmd, err := wpsEmailHelperCommand(ctx, helper, headed, cookiePath)
+	// Bound the helper even when the caller passed a context without a
+	// deadline (or a very long one). A shorter caller deadline is preserved.
+	// Leave cleanup headroom (process-tree kill + WaitDelay) inside the 240s
+	// overall budget so Run cannot exceed it when a timeout needs cleanup.
+	helperBudget := wpsEmailHelperTimeoutBudget()
+	helperCtx := ctx
+	helperCancel := func() {}
+	if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > helperBudget {
+		helperCtx, helperCancel = context.WithTimeout(ctx, helperBudget)
+		defer helperCancel()
+	}
+	cmd, err := wpsEmailHelperCommand(helperCtx, helper, headed, cookiePath)
 	if err != nil {
 		return nil, err
 	}
@@ -434,7 +461,7 @@ func wpsEmailLoginViaHelper(ctx context.Context, email, password, configuredHelp
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	runErr := cmd.Run()
-	if ctxErr := ctx.Err(); ctxErr != nil {
+	if ctxErr := helperCtx.Err(); ctxErr != nil {
 		if errors.Is(ctxErr, context.DeadlineExceeded) {
 			return nil, fmt.Errorf("WPS email login helper timed out: %w", ctxErr)
 		}
@@ -464,6 +491,17 @@ func wpsEmailLoginViaHelper(ctx context.Context, email, password, configuredHelp
 		UserID:    parsed.UserID,
 		LoginMode: parsed.LoginMode,
 	}, nil
+}
+
+// wpsEmailHelperTimeoutBudget is the time the helper process itself may run:
+// the overall 240s timeout minus the reserved process-tree kill and WaitDelay
+// cleanup grace. Tests may override the two grace variables.
+func wpsEmailHelperTimeoutBudget() time.Duration {
+	budget := wpsEmailLoginAttemptTimeout - wpsEmailProcessKillTimeout - wpsEmailHelperWaitDelay
+	if budget <= 0 {
+		return wpsEmailLoginAttemptTimeout
+	}
+	return budget
 }
 
 // ---- Login / re-login state machine -----------------------------------------

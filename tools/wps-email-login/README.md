@@ -68,13 +68,23 @@ Helper discovery order (`drivers/wps/wps_email_login.go`):
 
 1. `wps_email_helper` driver field (helper file or its directory);
 2. `OPENLIST_WPS_EMAIL_HELPER`, `WPS_EMAIL_HELPER`, or `WPS_EMAIL_HELPER_DIR`;
-3. `tools/wps-email-login/` next to the OpenList executable, then next to the
-   working directory (and the repository layout `tools/wps-email-login` from a
-   package subdirectory).
+3. `tools/wps-email-login/` next to the OpenList executable;
+4. `tools/wps-email-login/` (or `wps-email-login/`) directly under the process
+   working directory. Parent directories are **not** searched.
 
 Inside a helper directory, a standalone `wps-email-login-helper.exe` /
 `wps-email-login.exe` is preferred over `wps-email-login.mjs`. Node scripts are
 run with `node` (or `WPS_NODE`).
+
+**Trust boundary:** a helper found by auto-discovery receives the plaintext
+`WPS_PASSWORD` through its environment and is executed locally. Auto-discovery
+therefore only checks the executable-adjacent and current-working-directory
+locations (never parent directories). When starting OpenList from an
+untrusted directory or from a package subdirectory (`go test ./drivers/wps`),
+set `wps_email_helper` / `WPS_EMAIL_HELPER` explicitly, or place the helper
+next to the executable. An explicitly configured path that no longer exists
+fails with an error and never silently falls back to another discovered
+helper; the helper path actually used is logged at Info level.
 
 Credentials can be configured with the `wps_email` / `wps_password` driver
 fields or, as an environment fallback, `WPS_EMAIL` / `WPS_PASSWORD`.

@@ -3,6 +3,7 @@ package wps
 import (
 	"context"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -57,7 +58,7 @@ func TestWPSEmailLiveLogin(t *testing.T) {
 	d := &Wps{Addition: Addition{
 		WPSEmail:       email,
 		WPSPassword:    password,
-		WPSEmailHelper: os.Getenv("WPS_EMAIL_HELPER"),
+		WPSEmailHelper: liveWPSEmailHelper(),
 		Mode:           "Business",
 	}}
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
@@ -176,4 +177,22 @@ func truncateForLog(s string, max int) string {
 		return s
 	}
 	return s[:max] + "..."
+}
+
+// liveWPSEmailHelper returns WPS_EMAIL_HELPER when set, otherwise the
+// repository helper relative to the test package directory. Auto-discovery
+// only checks the executable-adjacent and working-directory locations, so a
+// live test started from drivers/wps points at ../../tools explicitly.
+func liveWPSEmailHelper() string {
+	if helper := strings.TrimSpace(os.Getenv("WPS_EMAIL_HELPER")); helper != "" {
+		return helper
+	}
+	abs, err := filepath.Abs(filepath.Join("..", "..", "tools", "wps-email-login"))
+	if err != nil {
+		return ""
+	}
+	if info, err := os.Stat(abs); err == nil && info.IsDir() {
+		return abs
+	}
+	return ""
 }

@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -20,10 +22,31 @@ import (
 // diagnostics, non-zero exit on failure). No Node.js or browser is needed for
 // the deterministic tests.
 func TestMain(m *testing.M) {
+	if os.Getenv("OPENLIST_TEST_WPS_EMAIL_TREE_CHILD") == "1" {
+		os.Exit(runFakeWPSEmailTreeChild())
+	}
 	if os.Getenv("OPENLIST_TEST_WPS_EMAIL_HELPER") == "1" || os.Getenv("OPENLIST_TEST_WPS_EMAIL_NODE") == "1" {
 		os.Exit(runFakeWPSEmailHelperProcess())
 	}
 	os.Exit(m.Run())
+}
+
+// runFakeWPSEmailTreeChild is a grandchild process that keeps appending to a
+// heartbeat file. A helper timeout test uses it to prove that not only the
+// direct helper (or cmd.exe wrapper) was killed but the whole process tree.
+func runFakeWPSEmailTreeChild() int {
+	heartbeat := os.Getenv("OPENLIST_TEST_WPS_EMAIL_HEARTBEAT")
+	if heartbeat == "" {
+		return 2
+	}
+	for i := 0; i < 400; i++ {
+		if f, err := os.OpenFile(heartbeat, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600); err == nil {
+			_, _ = f.WriteString("tick\n")
+			_ = f.Close()
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	return 0
 }
 
 const (
@@ -112,6 +135,29 @@ func runFakeWPSEmailHelperProcess() int {
 	case "result-not-ok":
 		fmt.Fprintln(os.Stdout, `{"result":"failed","msg":"bad credentials"}`)
 		return 0
+	case "tree":
+		exe, err := os.Executable()
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "tree helper executable:", err)
+			return 1
+		}
+		heartbeat := os.Getenv("OPENLIST_TEST_WPS_EMAIL_HEARTBEAT")
+		if heartbeat == "" {
+			fmt.Fprintln(os.Stderr, "tree helper heartbeat path missing")
+			return 2
+		}
+		child := exec.Command(exe)
+		child.Env = append(os.Environ(), "OPENLIST_TEST_WPS_EMAIL_TREE_CHILD=1", "OPENLIST_TEST_WPS_EMAIL_HEARTBEAT="+heartbeat)
+		// Inherit stdout/stderr so the grandchild holds the helper's pipes:
+		// WaitDelay bounds Wait even if the child survives a direct kill.
+		child.Stdout = os.Stdout
+		child.Stderr = os.Stderr
+		if err := child.Start(); err != nil {
+			fmt.Fprintln(os.Stderr, "start tree child:", err)
+			return 1
+		}
+		time.Sleep(60 * time.Second)
+		return 1
 	}
 	if cookieOut == "" {
 		fmt.Fprintln(os.Stderr, "missing --cookie-out")
@@ -361,6 +407,107 @@ func TestWPSEmailHelperCommandErrors(t *testing.T) {
 	}
 }
 
+func TestWPSEmailHelperCommandTimeoutWiring(t *testing.T) {
+	clearWPSNativeCredentialEnv(t)
+	helper := filepath.Join(t.TempDir(), "wps-email-login.mjs")
+	if err := os.WriteFile(helper, []byte("// fake"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WPS_NODE", "node")
+	cmd, err := wpsEmailHelperCommand(context.Background(), helper, false, "cookie.txt")
+	if err != nil {
+		t.Fatalf("wpsEmailHelperCommand: %v", err)
+	}
+	if cmd.WaitDelay != wpsEmailHelperWaitDelay || cmd.WaitDelay <= 0 {
+		t.Fatalf("WaitDelay = %s, want %s", cmd.WaitDelay, wpsEmailHelperWaitDelay)
+	}
+	if cmd.Cancel == nil {
+		t.Fatal("Cancel hook is nil; timeout would not terminate the helper process tree")
+	}
+	if got := wpsEmailHelperTimeoutBudget() + wpsEmailProcessKillTimeout + wpsEmailHelperWaitDelay; got != wpsEmailLoginAttemptTimeout {
+		t.Fatalf("helper budget + cleanup grace = %s, want overall %s", got, wpsEmailLoginAttemptTimeout)
+	}
+}
+
+func assertWPSFakeTreeStops(t *testing.T, heartbeat string, elapsed, maxElapsed time.Duration) {
+	t.Helper()
+	if elapsed > maxElapsed {
+		t.Fatalf("helper timeout took %s, want < %s", elapsed, maxElapsed)
+	}
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	var sizeAfter int64
+	for {
+		if info, err := os.Stat(heartbeat); err == nil && info.Size() > 0 {
+			sizeAfter = info.Size()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("grandchild never wrote a heartbeat (helper timeout elapsed %s)", elapsed)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(350 * time.Millisecond)
+	info, err := os.Stat(heartbeat)
+	if err != nil {
+		t.Fatalf("stat heartbeat: %v", err)
+	}
+	if info.Size() != sizeAfter {
+		t.Fatalf("grandchild kept writing after helper timeout (%d -> %d bytes): process tree was not killed", sizeAfter, info.Size())
+	}
+}
+
+func TestWPSEmailHelperTimeoutKillsProcessTree(t *testing.T) {
+	exe, _ := stubWPSFakeEmailHelperEnv(t)
+	t.Setenv("OPENLIST_TEST_WPS_EMAIL_MODE", "tree")
+	heartbeat := filepath.Join(t.TempDir(), "heartbeat.txt")
+	t.Setenv("OPENLIST_TEST_WPS_EMAIL_HEARTBEAT", heartbeat)
+	previousWait := wpsEmailHelperWaitDelay
+	wpsEmailHelperWaitDelay = 2 * time.Second
+	t.Cleanup(func() { wpsEmailHelperWaitDelay = previousWait })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	_, err := wpsEmailLoginViaHelper(ctx, wpsEmailMockAddress, wpsEmailMockPassword, exe, false)
+	elapsed := time.Since(started)
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("error = %v, want helper timeout", err)
+	}
+	assertWPSFakeTreeStops(t, heartbeat, elapsed, 4*time.Second)
+}
+
+func TestWPSEmailHelperCmdTimeoutKillsProcessTree(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("cmd.exe helper wrapper is Windows-only")
+	}
+	exe, _ := stubWPSFakeEmailHelperEnv(t)
+	dir := filepath.Join(t.TempDir(), "helper dir with spaces")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmdPath := filepath.Join(dir, "wps-email-login.cmd")
+	script := "@echo off\r\n\"" + exe + "\" %*\r\n"
+	if err := os.WriteFile(cmdPath, []byte(script), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OPENLIST_TEST_WPS_EMAIL_MODE", "tree")
+	heartbeat := filepath.Join(t.TempDir(), "heartbeat.txt")
+	t.Setenv("OPENLIST_TEST_WPS_EMAIL_HEARTBEAT", heartbeat)
+	previousWait := wpsEmailHelperWaitDelay
+	wpsEmailHelperWaitDelay = 2 * time.Second
+	t.Cleanup(func() { wpsEmailHelperWaitDelay = previousWait })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	_, err := wpsEmailLoginViaHelper(ctx, wpsEmailMockAddress, wpsEmailMockPassword, cmdPath, false)
+	elapsed := time.Since(started)
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("error = %v, want helper timeout for .cmd wrapper", err)
+	}
+	assertWPSFakeTreeStops(t, heartbeat, elapsed, 5*time.Second)
+}
+
 func TestResolveWPSEmailHelper(t *testing.T) {
 	clearWPSNativeCredentialEnv(t)
 	t.Run("explicit missing path", func(t *testing.T) {
@@ -418,6 +565,40 @@ func TestResolveWPSEmailHelper(t *testing.T) {
 		}
 		if got != mustAbs(t, helper) {
 			t.Fatalf("resolved = %q, want %q", got, mustAbs(t, helper))
+		}
+	})
+	t.Run("parent directory is not searched", func(t *testing.T) {
+		tmp := t.TempDir()
+		helperDir := filepath.Join(tmp, "tools", "wps-email-login")
+		if err := os.MkdirAll(helperDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(helperDir, "wps-email-login.mjs"), []byte("js"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		work := filepath.Join(tmp, "nested", "pkg")
+		if err := os.MkdirAll(work, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(work)
+		got, err := resolveWPSEmailHelper("")
+		if err == nil {
+			t.Fatalf("resolved helper %q from a parent directory, want not found", got)
+		}
+		if !strings.Contains(err.Error(), "helper not found") {
+			t.Fatalf("error = %v, want helper not found", err)
+		}
+	})
+	t.Run("stale explicit path never falls back", func(t *testing.T) {
+		valid := filepath.Join(t.TempDir(), "wps-email-login.mjs")
+		if err := os.WriteFile(valid, []byte("js"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("WPS_EMAIL_HELPER", valid)
+		stale := filepath.Join(t.TempDir(), "removed-helper", "wps-email-login.mjs")
+		_, err := resolveWPSEmailHelper(stale)
+		if err == nil || !strings.Contains(err.Error(), "helper not found at") || !strings.Contains(err.Error(), "never falls back") {
+			t.Fatalf("error = %v, want stale explicit-path error without fallback", err)
 		}
 	})
 	t.Run("node script requires node", func(t *testing.T) {

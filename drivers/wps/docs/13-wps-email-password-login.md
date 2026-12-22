@@ -45,15 +45,17 @@ helper 发现顺序（`wps_email_login.go`）：
 1. `wps_email_helper` 字段（文件或目录）；
 2. `OPENLIST_WPS_EMAIL_HELPER` / `WPS_EMAIL_HELPER` / `WPS_EMAIL_HELPER_DIR`；
 3. 可执行文件旁的 `tools/wps-email-login/`、`wps-email-login/`；
-4. 工作目录下 `tools/wps-email-login/`、`wps-email-login/`，以及 `../tools/...`、`../../tools/...`（`go test` / `go run` 包目录场景）。
+4. 工作目录（仅当前目录本身，**不再向上搜索父目录**）下的 `tools/wps-email-login/`、`wps-email-login/`。
 
 目录内优先 `wps-email-login-helper.exe` / `wps-email-login.exe`，其次 `wps-email-login.mjs`。`.mjs` 通过 `node`（或 `WPS_NODE`）运行；其它可执行文件直接运行。
+
+**信任边界（M5）**：自动发现的 helper 会以 `WPS_EMAIL`/`WPS_PASSWORD` 环境变量收到明文密码并在本机执行。显式 `wps_email_helper`/环境变量最优先；为避免从不可信目录启动时误用父目录中植入的 helper，自动发现只检查**可执行文件旁**与**当前工作目录**（不遍历父目录）。若从包目录（如 `go test ./drivers/wps`）或不可信目录启动，请显式设置 helper 路径（live 测试默认显式指向 `../../tools/wps-email-login`）或把 helper 放到可执行文件旁。显式配置的路径不存在时直接报错，**不会**静默回退到 env/自动发现的其他 helper（避免 stale path 被替换执行）；实际使用的 helper 路径会以 Info 日志输出，便于核对是否过期路径。
 
 部分字段错误：只填 `wps_email` 或只填 `wps_password` 时 `Init` 在创建 client 前返回 `wps email credentials incomplete: wps_email and wps_password are both required`，不会发起请求。既有 NWAFU 部分字段错误消息保持原样（NWAFU 不完整优先报告）。
 
 ## 登录与重登流程
 
-1. **helper 调用**：`exec.CommandContext` 启动 helper，参数仅 `--cookie-out <临时文件>`（headed 时加 `--headed`）；`WPS_EMAIL`、`WPS_PASSWORD` 仅通过子进程环境传入；stdout 最多 1 MiB、stderr 最多 64 KiB；整体 240s 超时（与 CloudSync Rust SDK 一致）；使用 `os.MkdirTemp("openlist-wps-email-*")` 隔离 cookie 文件并在返回后删除。
+1. **helper 调用**：`exec.CommandContext` 启动 helper，参数仅 `--cookie-out <临时文件>`（headed 时加 `--headed`）；`WPS_EMAIL`、`WPS_PASSWORD` 仅通过子进程环境传入；stdout 最多 1 MiB、stderr 最多 64 KiB；**整体 240s 预算**（即使调用方传入无 deadline/更长 deadline 的 context 也在 `wpsEmailLoginViaHelper` 内兜底；与 CloudSync Rust SDK 的 240s 一致），其中 helper 进程最多 `227s = 240s − taskkill 5s − WaitDelay 8s`，为清理留出余量，保证 `Run` 在 240s 预算内返回；使用 `os.MkdirTemp("openlist-wps-email-*")` 隔离 cookie 文件并在返回后删除。**进程树有界（M3）**：`cmd.Cancel` 在超时/取消时杀整棵进程树（Windows `taskkill /T /F /PID`，Unix `Setpgid` + `kill(-pgid)`），`cmd.WaitDelay=8s` 兜底持有 stdout/stderr 管道的后代进程，`taskkill` 自身限时 5s 并回退 `Process.Kill()`；`.cmd`/`.bat` 通过 `cmd.exe /d /s /c` 显式命令行（`SysProcAttr.CmdLine`，支持带空格路径）同样走该取消/WaitDelay 路径，因此 `Run` 不会因 `.cmd` 子进程/Chrome 管道无限阻塞。
 2. **输出/文件校验**：stdout 必须是 `{"result":"ok",...}` JSON；Cookie 文件必须存在、非空、≤128 KiB、无控制字符（防 header 注入）、可被 `pkg/cookie.Parse` 解析、包含非空 `wps_sid`。stderr 诊断在进入错误信息前用 `redactWPSEmailDiagnostics` 脱敏密码、邮箱与 `wps_sid/kso_sid/rtk/rtk_p/itk/csrf/_ku/cv/uid/token/ticket` 值，并截断为末尾 600 rune。
 3. **islogin 验证 + 持久化**：临时把候选 Cookie 放入内存，用既有 `https://account.kdocs.cn/api/v3/islogin` 验证 `result=ok`；成功才 `saveWpsDriverStorage` 并返回按 `nexp/exp` 计算的续期延迟；失败则**恢复旧 Cookie** 且不保存（不会用坏会话覆盖可用会话）。不直接改 `d.login`，`Init` 在登录后重新查询 islogin 填充登录态，避免运行时重登与 `isPersonal()` 的并发读写。
 4. **续期**：沿用既有 `refreshSession`（`account.wps.cn/passport/secure/api/grant_token` + Set-Cookie 合并/持久化）；原生会话的路径限定 `rtk/rtk_p/itk` 在完整 Cookie 头中保留并由既有轮换逻辑处理。
@@ -84,14 +86,15 @@ helper 发现顺序（`wps_email_login.go`）：
 
 helper 运行时可能在自身目录生成 `captures/run-*/`（滑块图与 `offset.json` 调试）或 `captures/timeout-*.png`；已由 `tools/wps-email-login/.gitignore` 忽略，不含凭据/Cookie，可随时删除。本次 live 后已清理，不随仓库分发。
 
-部署：把 `tools/wps-email-login/` 放在 OpenList 可执行文件旁的 `tools/` 下即可自动发现；或设置 `wps_email_helper`/`WPS_EMAIL_HELPER` 指向 `.mjs` 或目录。也可设置 `WPS_EMAIL`/`WPS_PASSWORD` 环境变量 + `--headed` 环境（`WPS_HEADLESS=0`）运行。`.mjs` 需要 `node` 在 `PATH` 中，或设置 `WPS_NODE`。
+部署：把 `tools/wps-email-login/` 放在 OpenList 可执行文件旁的 `tools/` 下可自动发现；或设置 `wps_email_helper`/`WPS_EMAIL_HELPER` 指向 `.mjs` 或目录（从仓库根目录运行 `go run .` 时当前工作目录的 `tools/wps-email-login` 也可自动发现）。从其他目录/包目录启动时请显式配置路径（自动发现只查可执行文件旁与当前工作目录，不查父目录）。也可设置 `WPS_EMAIL`/`WPS_PASSWORD` 环境变量 + `--headed` 环境（`WPS_HEADLESS=0`）运行。`.mjs` 需要 `node` 在 `PATH` 中，或设置 `WPS_NODE`。
 
 ## 测试与 live 证据
 
 新增离线测试（`wps_email_login_test.go` + `wps_email_flow_test.go` + `wps_email_live_test.go`）：
 
 - helper 子进程契约（用 Go 测试二进制 re-exec 充当 fake helper，无需 Node/浏览器）：环境凭据传递、`--cookie-out` 临时文件与清理、stdout JSON、stdout 单行/带噪声容错、非零退出、stderr 脱敏、超时、空/缺/坏/换行注入 Cookie 拒绝、`result != ok` 拒绝；`.mjs` 经 `WPS_NODE` 的 Node 调用路径与 `--headed` 参数顺序。
-- helper 发现：显式缺失/目录优先 exe/env/工作目录自动发现/Node 缺失提示。
+- helper 发现：显式缺失/目录优先 exe/env/工作目录自动发现/Node 缺失提示；父目录不被搜索；显式 stale 路径不静默回退（报错）。
+- 进程树/超时清理（M3）：直接 exe 与 `.cmd`（含空格路径）helper 各启动一个继承 stdout/stderr 的孙进程写心跳；超时后 `wpsEmailLoginViaHelper` 在截止时间 + 清理宽限内返回 `timed out`，心跳停止增长（整棵进程树被杀死）；另校验 `cmd.WaitDelay` 与非空 `Cancel` 钩子。
 - `Init`：无 Cookie+env 凭据+env helper 的真实 fake 子进程端到端；字段路径；过期 Cookie+grant_token 失败→helper 回退；有效 Cookie 续期失败→helper 回退；有效 Cookie 不调用 helper；部分字段报错；helper 失败/过期 Cookie+helper 失败时 Cookie 保留、不落盘、不启动续期。
 - 偏好：两者都配置时原生邮箱优先且不触发 NWAFU；邮箱失败也不回退 NWAFU。
 - 验证失败回滚：候选 Cookie 被 islogin 拒绝时恢复旧 Cookie、不保存。
@@ -106,7 +109,7 @@ go test -race ./drivers/wps -run 'TestWPSEmail|...' -count=1   # 通过
 go vet ./drivers/wps                           # 通过（无输出）
 ```
 
-新增离线测试共 24 个顶层测试（含子测试）；`TestWPSEmailLiveLogin` 默认跳过。
+新增离线测试共 27 个顶层测试（含子测试；`.cmd` 超时测试仅 Windows 运行）；`TestWPSEmailLiveLogin` 默认跳过。
 
 **Live（gated）**：`WPS_EMAIL_LIVE=1 WPS_EMAIL=... WPS_PASSWORD=... go test ./drivers/wps -run '^TestWPSEmailLiveLogin$' -v -count=1`（凭据仅来自环境变量，不写入仓库）。两次运行：
 
@@ -118,6 +121,7 @@ go vet ./drivers/wps                           # 通过（无输出）
 ## 安全边界
 
 - 密码只经子进程环境变量传入 helper，不出现在 argv、URL、日志或错误信息中；错误诊断使用脱敏后的 stderr 片段。
+- 自动发现只从可执行文件旁与当前工作目录查找 helper；接受自动发现即表示信任该位置（密码会经环境变量交给该 helper）。从不可信目录启动时请显式配置 helper；显式路径失效直接报错不回退；使用中的 helper 路径写入 Info 日志。
 - Cookie 仅写入 `0700` 级临时目录下的 `--cookie-out` 文件（helper 原子写），读取校验后立即删除临时目录；不落盘到仓库。
 - 仅当 islogin 验证成功才持久化新 Cookie；失败恢复旧 Cookie。
 - 自动重登仅在 Cookie 缺失/失效/grant_token 失败/运行时认证错误时触发，且每次重登有界；并发请求复用同一新会话。
@@ -128,12 +132,17 @@ go vet ./drivers/wps                           # 通过（无输出）
 - helper 依赖本机浏览器会话语义：无桌面/无 Chrome/Edge 的最小容器无法登录；此时需预置 Cookie 或改用 NWAFU 模式。
 - 仅针对当前观测到的 Geetest v4 滑块（当前生产）。若 WPS 更换验证码类型/页面结构、或 headless/headed 均被挑战，helper 返回失败诊断；需重试，避免高频重复登录触发风控。
 - 默认 headless 被挑战时 helper 会弹一次可见浏览器窗口（有桌面会话的环境可用；服务进程可能没有交互式桌面，需保证 Chrome 可在该会话启动，或提前设置 `wps_email_headed`/`WPS_HEADLESS=0` 并运行在有桌面的会话）。
-- 超时/取消时 `exec.CommandContext` 会杀死 Node helper 主进程；若浏览器子进程未随 helper 正常关闭，可能残留 Chrome 进程（helper 正常路径会在 finally 关闭浏览器）。
+- 超时/取消时会杀整棵 helper 进程树（`taskkill /T` / Unix 进程组）并用 `WaitDelay` 兜底；极端情况下（`taskkill` 不可用且后代已脱离进程树/持有管道）仍可能残留 Chrome 进程或最多多等 `WaitDelay`（8s）后返回。helper 正常路径会在 finally 关闭浏览器。
 - helper 为外部 `.mjs` + 13.5 MB `node_modules/playwright-core`，未嵌入单个 OpenList 二进制；部署需带 `tools/wps-email-login/`，或设置 `wps_email_helper`。独立 exe 暂不可用。
 - 原生邮箱登录与 NWAFU 登录是同一 WPS 账号的两条入口（本次账号 `userid` 均为 `1662033382`）；WPS 可能仍对重复登录做风控挑战，需控制调用频率。
 - Go 的 `wps_email_headed`（默认 false）与 CloudSync Rust 的 `wps_email_headless`（默认 true）命名方向不同，语义一致；跨端配置时注意。
 
 ## 改动文件
 
-- 新增：`drivers/wps/wps_email_login.go`、`wps_email_login_test.go`、`wps_email_flow_test.go`、`wps_email_live_test.go`、`docs/13-wps-email-password-login.md`、`tools/wps-email-login/**`。
+- 新增：`drivers/wps/wps_email_login.go`、`wps_email_process_windows.go`、`wps_email_process_unix.go`、`wps_email_login_test.go`、`wps_email_flow_test.go`、`wps_email_live_test.go`、`docs/13-wps-email-password-login.md`、`tools/wps-email-login/**`。
 - 修改：`drivers/wps/meta.go`（4 个字段）、`driver.go`（`emailMu`、`Init` 凭据分支与回退、统一 `enableAutoRelogin`）、`nwafu_relogin.go`（统一重试条件/重登、保留 `enableNWAFUAutoRelogin` 别名）、`renew.go`（续期失败时邮箱重登）、`docs/README.md`（文档索引）。
+
+## 复审修复（task-20，2026-12-22）
+
+- **M3**：`wps_email_process_windows.go`（`taskkill /T /F /PID` + 5s 限时 + `Process.Kill` 回退；`.cmd/.bat` 用 `SysProcAttr.CmdLine` 显式引号命令行支持空格路径）、`wps_email_process_unix.go`（`Setpgid` + `kill(-pgid)`）；所有 helper 变体统一设置 `Cancel` 与 `WaitDelay=8s`；`wpsEmailLoginViaHelper` 自身兜底 240s 总预算（helper 227s + 清理 13s）。新增进程树超时测试（exe + `.cmd`）。
+- **M5/Low**：自动发现移除父目录遍历（仅显式/环境 → 可执行文件旁 → 当前工作目录），文档化信任边界；显式路径缺失直接报错且不回退；记录实际使用的 helper 路径日志；新增父目录不搜索、stale 显式路径不回退测试；live 测试改为显式指向仓库 helper。Rust/Java/internal/mount 未改动（Rust M1/M2/M4 由其他修复处理）。
