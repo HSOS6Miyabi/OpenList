@@ -389,7 +389,7 @@ func (b *OpenListBackend) Rename(ctx context.Context, oldRel, newRel string) err
 	// Case differences are only an alias on a case-insensitive namespace.
 	// On a case-sensitive backend "/A/x" -> "/a/y" may move between distinct
 	// directories, and "/dir/a" -> "/dir/A" may replace a distinct file.
-	caseOnly := oldFull != newFull && strings.EqualFold(oldFull, newFull) && sameStorageObject(oldObj, targetObj)
+	caseOnly := oldFull != newFull && strings.EqualFold(oldFull, newFull) && b.sameStorageObject(oldObj, targetObj)
 	// Paths differing only by case refer to the same directory on
 	// case-insensitive backends (notably Local on Windows). Treat them as a
 	// same-directory rename instead of going through the cross-directory
@@ -401,7 +401,7 @@ func (b *OpenListBackend) Rename(ctx context.Context, oldRel, newRel string) err
 		// in which case this is a genuine cross-directory move.
 		collisionObj, gerr := op.Get(ctx, b.storage, stdpath.Join(newDir, oldBase), true)
 		if gerr == nil {
-			sameDir = sameStorageObject(oldObj, collisionObj)
+			sameDir = b.sameStorageObject(oldObj, collisionObj)
 		} else if !errs.IsObjectNotFound(gerr) {
 			return mapBackendError(gerr)
 		}
@@ -569,20 +569,29 @@ func (b *OpenListBackend) pathExists(ctx context.Context, full string) (bool, er
 	}
 }
 
-// sameStorageObject reports whether a and b identify the same backend object.
-// Some drivers expose unique IDs; for drivers without IDs (such as Local) the
-// canonical object name, type, size and modification time distinguish a
-// case-insensitive alias from two genuinely distinct case-variant entries.
-func sameStorageObject(a, b model.Obj) bool {
-	if a == nil || b == nil {
+// sameStorageObject reports whether a and other identify the same backend
+// object. Local uses os.SameFile; other drivers use unique IDs when available,
+// falling back to canonical name/type/size/modification time.
+func (b *OpenListBackend) sameStorageObject(a, other model.Obj) bool {
+	if a == nil || other == nil {
 		return false
 	}
-	aid, bid := a.GetID(), b.GetID()
+	// The Local driver can answer alias identity exactly via os.SameFile,
+	// distinguishing a Windows case-insensitive alias from two genuinely
+	// distinct case-variant files/directories on a case-sensitive filesystem.
+	if strings.EqualFold(b.storage.Config().Name, "local") {
+		ai, aerr := os.Stat(a.GetPath())
+		otherInfo, otherErr := os.Stat(other.GetPath())
+		if aerr == nil && otherErr == nil {
+			return os.SameFile(ai, otherInfo)
+		}
+	}
+	aid, bid := a.GetID(), other.GetID()
 	if aid != "" || bid != "" {
 		return aid != "" && aid == bid
 	}
-	return a.GetName() == b.GetName() && a.IsDir() == b.IsDir() &&
-		a.GetSize() == b.GetSize() && a.ModTime().Equal(b.ModTime())
+	return a.GetName() == other.GetName() && a.IsDir() == other.IsDir() &&
+		a.GetSize() == other.GetSize() && a.ModTime().Equal(other.ModTime())
 }
 
 func (b *OpenListBackend) uniqueTemporarySibling(ctx context.Context, full string) (string, error) {
