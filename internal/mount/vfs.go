@@ -91,12 +91,14 @@ type VFS struct {
 
 	rangeCache *rangeCache
 
-	writeMu     sync.RWMutex
-	writes      map[string]*writeSession
-	opening     map[string]*pendingWriteOpen
-	writeView   atomic.Pointer[writeSessionView]
-	readMu      sync.Mutex
-	readHandles map[*vfsFile]struct{}
+	writeMu       sync.RWMutex
+	writes        map[string]*writeSession
+	opening       map[string]*pendingWriteOpen
+	writeView     atomic.Pointer[writeSessionView]
+	readMu        sync.Mutex
+	readHandles   map[*vfsFile]struct{}
+	renameMu      sync.Mutex
+	renameAliases map[string]string
 	// lifeMu excludes VFS.Close from in-flight file mutations (Write/Truncate)
 	// without making ordinary writes wait for rename/remove backend I/O.
 	lifeMu sync.RWMutex
@@ -446,25 +448,39 @@ func (v *VFS) listDir(ctx context.Context, rel string) ([]Entry, error) {
 	if v.closed.Load() {
 		return nil, os.ErrClosed
 	}
-	if entries, ok := v.cachedDir(rel); ok {
-		return v.overlayActiveWrites(rel, entries), nil
-	}
-	entries, err, _ := v.dirGroup.Do(rel, func() ([]Entry, error) {
-		if entries, ok := v.cachedDir(rel); ok {
-			return entries, nil
-		}
+	var last []Entry
+	for attempt := 0; attempt < 3; attempt++ {
 		epoch := v.metaEpochValue()
-		entries, err := v.backend.List(ctx, rel)
-		if err != nil {
-			return nil, mapBackendError(err)
+		if entries, ok := v.cachedDir(rel); ok {
+			out := v.overlayActiveWrites(rel, entries)
+			if v.metaEpochValue() == epoch {
+				return out, nil
+			}
+			last = out
+			continue
 		}
-		v.storeDir(rel, entries, epoch)
-		return entries, nil
-	})
-	if err != nil {
-		return nil, err
+		entries, err, _ := v.dirGroup.Do(rel, func() ([]Entry, error) {
+			if entries, ok := v.cachedDir(rel); ok {
+				return entries, nil
+			}
+			listEpoch := v.metaEpochValue()
+			entries, err := v.backend.List(ctx, rel)
+			if err != nil {
+				return nil, mapBackendError(err)
+			}
+			v.storeDir(rel, entries, listEpoch)
+			return entries, nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		out := v.overlayActiveWrites(rel, entries)
+		if v.metaEpochValue() == epoch {
+			return out, nil
+		}
+		last = out
 	}
-	return v.overlayActiveWrites(rel, entries), nil
+	return last, nil
 }
 
 // sessionEntry returns the live metadata of a staged writable file. Pending
@@ -1348,7 +1364,7 @@ func (v *VFS) openFileRel(rel string, flag int, perm os.FileMode) (File, error) 
 			infos = append(infos, v.infoFor(childRel, child))
 		}
 		sort.Slice(infos, func(i, j int) bool { return strings.ToLower(infos[i].Name()) < strings.ToLower(infos[j].Name()) })
-		return &vfsFile{v: v, rel: actual, entry: e, info: v.infoFor(actual, e), dir: true, dirEnts: infos, allowRead: true}, nil
+		return v.trackFileHandle(&vfsFile{v: v, rel: actual, entry: e, info: v.infoFor(actual, e), dir: true, dirEnts: infos, allowRead: true}, lookupEpoch), nil
 	}
 	if exists && flag&os.O_TRUNC != 0 {
 		// truncate is a write even if an unusual caller combined O_RDONLY.
@@ -1393,7 +1409,7 @@ func (v *VFS) openFileRel(rel string, flag int, perm os.FileMode) (File, error) 
 		if !exists {
 			info = &fileInfo{entry: Entry{Name: e.Name, ModTime: e.ModTime}, readOnly: false, path: actual}
 		}
-		return v.trackFileHandle(&vfsFile{v: v, rel: actual, entry: e, info: info, allowRead: allowRead, allowWrite: allowWrite, appendMode: flag&os.O_APPEND != 0, session: s}), nil
+		return v.trackFileHandle(&vfsFile{v: v, rel: actual, entry: e, info: info, allowRead: allowRead, allowWrite: allowWrite, appendMode: flag&os.O_APPEND != 0, session: s}, lookupEpoch), nil
 	}
 	info := v.infoFor(actual, e)
 	var activeSession *writeSession
@@ -1410,7 +1426,7 @@ func (v *VFS) openFileRel(rel string, flag int, perm os.FileMode) (File, error) 
 		s.mu.Unlock()
 		if serr == nil {
 			live := Entry{Name: stdpath.Base(actual), Size: st.Size(), ModTime: st.ModTime()}
-			return v.trackFileHandle(&vfsFile{v: v, rel: actual, entry: live, info: v.infoFor(actual, live), allowRead: allowRead, allowWrite: false, session: s}), nil
+			return v.trackFileHandle(&vfsFile{v: v, rel: actual, entry: live, info: v.infoFor(actual, live), allowRead: allowRead, allowWrite: false, session: s}, lookupEpoch), nil
 		}
 		_ = v.releaseWrite(s, false)
 	}
@@ -1422,7 +1438,7 @@ func (v *VFS) openFileRel(rel string, flag int, perm os.FileMode) (File, error) 
 		deadline = time.Time{}
 	}
 	return v.trackFileHandle(&vfsFile{v: v, rel: actual, entry: e, info: info, allowRead: allowRead, allowWrite: false,
-		metaEpoch: finalEpoch, metaRefreshDeadline: deadline}), nil
+		metaEpoch: finalEpoch, metaRefreshDeadline: deadline}, lookupEpoch), nil
 }
 
 func (v *VFS) lookupEntry(rel string) (Entry, error) {
@@ -1448,14 +1464,55 @@ func (v *VFS) retainWriteSession(rel string) *writeSession {
 	return s
 }
 
-func (v *VFS) trackFileHandle(f *vfsFile) *vfsFile {
+func (v *VFS) trackFileHandle(f *vfsFile, lookupEpoch uint64) *vfsFile {
 	v.readMu.Lock()
 	if v.readHandles == nil {
 		v.readHandles = make(map[*vfsFile]struct{})
 	}
 	v.readHandles[f] = struct{}{}
 	v.readMu.Unlock()
+	if f.session != nil || v.metaEpochValue() == lookupEpoch {
+		return f
+	}
+	// Register first, then revalidate. If a rename started after lookup and
+	// scanned handles before our registration, the alias chain below catches
+	// us; if it scans later, it will rebind this registered handle itself.
+	v.renameMu.Lock()
+	defer v.renameMu.Unlock()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.closed {
+		return f
+	}
+	if _, _, err := v.lookup(v.ctx, f.rel); err != nil && errors.Is(err, os.ErrNotExist) {
+		if newRel, ok := v.resolveRenameAliasesLocked(f.rel); ok {
+			f.rel = newRel
+			f.entry = Entry{Name: stdpath.Base(newRel), IsDir: f.dir}
+			f.info = v.infoFor(newRel, f.entry)
+			f.metaEpoch = 0
+			f.metaRefreshDeadline = time.Time{}
+			f.direct = directReadBuf{}
+		}
+	}
 	return f
+}
+
+func (v *VFS) resolveRenameAliasesLocked(rel string) (string, bool) {
+	changed := false
+	for step := 0; step < 32; step++ {
+		var bestOld, bestNew string
+		for oldRel, newRel := range v.renameAliases {
+			if (rel == oldRel || strings.HasPrefix(rel, oldRel+"/")) && len(oldRel) > len(bestOld) {
+				bestOld, bestNew = oldRel, newRel
+			}
+		}
+		if bestOld == "" {
+			break
+		}
+		rel = bestNew + strings.TrimPrefix(rel, bestOld)
+		changed = true
+	}
+	return rel, changed
 }
 
 func (v *VFS) untrackFileHandle(f *vfsFile) {
@@ -1475,6 +1532,10 @@ func (v *VFS) rebindReadHandles(oldActual, newActual string) {
 		f.mu.Lock()
 		if !f.closed && (f.rel == oldActual || strings.HasPrefix(f.rel, prefix)) {
 			f.rel = newActual + strings.TrimPrefix(f.rel, oldActual)
+			if f.dir {
+				f.entry.Name = stdpath.Base(f.rel)
+				f.info = v.infoFor(f.rel, f.entry)
+			}
 			f.metaEpoch = 0
 			f.metaRefreshDeadline = time.Time{}
 			f.direct = directReadBuf{}
@@ -1932,6 +1993,17 @@ func (f *vfsFile) Stat() (os.FileInfo, error) {
 }
 
 func (f *vfsFile) statLocked() (os.FileInfo, error) {
+	if f.dir {
+		if actual, e, err := f.v.lookup(f.v.ctx, f.rel); err == nil && e.IsDir {
+			e.Size = 0
+			f.rel = actual
+			f.entry = e
+			f.info = f.v.infoFor(actual, e)
+			f.metaEpoch = f.v.metaEpochValue()
+			f.metaRefreshDeadline = f.v.attrExpiry(actual)
+		}
+		return f.info, nil
+	}
 	if f.session != nil {
 		f.session.mu.Lock()
 		defer f.session.mu.Unlock()
@@ -2087,10 +2159,10 @@ func (v *VFS) Remove(name string) error {
 	for _, session := range sessions {
 		v.discardSessionLocked(session.s)
 	}
+	v.afterMutation(actual)
 	if len(sessions) > 0 {
 		v.publishWriteViewLocked()
 	}
-	v.afterMutation(actual)
 	return nil
 }
 
@@ -2102,6 +2174,8 @@ func (v *VFS) Rename(source, target string) error {
 	if v.readOnly() {
 		return os.ErrPermission
 	}
+	v.renameMu.Lock()
+	defer v.renameMu.Unlock()
 	oldRel, err := cleanRel(source)
 	if err != nil {
 		return err
@@ -2174,16 +2248,20 @@ func (v *VFS) Rename(source, target string) error {
 		discarded[session.s] = true
 		v.discardSessionLocked(session.s)
 	}
-	v.publishWriteViewLocked()
 	v.invalidateSubtree(oldActual)
 	v.invalidateSubtree(newRel)
 	if targetActual != newRel {
 		v.invalidateSubtree(targetActual)
 	}
+	v.publishWriteViewLocked()
 	// Release writeMu before touching read handles: a read holding f.mu may
 	// be waiting for writeMu.RLock in its metadata refresh path.
 	v.writeMu.Unlock()
 	v.rebindReadHandles(oldActual, newRel)
+	if v.renameAliases == nil {
+		v.renameAliases = make(map[string]string)
+	}
+	v.renameAliases[oldActual] = newRel
 	if cleanupErr != nil {
 		// The namespace change happened. Keep VFS session/metadata state in
 		// sync with it and surface the leftover-backup problem via logs; a

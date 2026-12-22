@@ -2265,6 +2265,76 @@ func TestVFSReadHandleFollowsRename(t *testing.T) {
 	readTailAfterRename(dirReader, "/olddir", "/newdir", "IJKLMNOP")
 }
 
+func TestVFSLateReadHandleFollowsConsecutiveRenames(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["old.txt"] = []byte("rename-chain-data")
+	eff := testEffective(CacheModeOff, t.TempDir())
+	eff.ReadChunkSize = 4
+	eff.ReadAhead = 0
+	v, err := NewVFS(mb, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	lookupEpoch := v.metaEpochValue()
+	actual, e, err := v.lookup(v.ctx, "old.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an open whose lookup happened before two renames and whose
+	// handle registration happens only after both renames completed.
+	f := &vfsFile{v: v, rel: actual, entry: e, info: v.infoFor(actual, e), allowRead: true,
+		metaEpoch: v.metaEpochValue(), metaRefreshDeadline: v.attrExpiry(actual)}
+	if err := v.Rename("/old.txt", "/mid.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Rename("/mid.txt", "/new.txt"); err != nil {
+		t.Fatal(err)
+	}
+	v.trackFileHandle(f, lookupEpoch)
+	defer f.Close()
+	if f.rel != "new.txt" {
+		t.Fatalf("late handle rel = %q, want new.txt", f.rel)
+	}
+	buf := make([]byte, 4)
+	if n, err := f.ReadAt(buf, 0); err != nil || n != 4 || string(buf) != "rena" {
+		t.Fatalf("late handle read = %q, n=%d, err=%v", buf, n, err)
+	}
+}
+
+func TestVFSDirectoryHandleFollowsRename(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.dirs["olddir"] = true
+	mb.files["olddir/child.txt"] = []byte("child")
+	v, err := NewVFS(mb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	dir, err := v.OpenFile("/olddir", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	if err := v.Rename("/olddir", "/newdir"); err != nil {
+		t.Fatal(err)
+	}
+	st, err := dir.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Name() != "newdir" || !st.IsDir() {
+		t.Fatalf("renamed directory handle stat = name %q isDir=%v", st.Name(), st.IsDir())
+	}
+	entries, err := dir.Readdir(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "child.txt" {
+		t.Fatalf("renamed directory handle entries = %v", entries)
+	}
+}
+
 func (b *delayedStatBackend) Stat(ctx context.Context, rel string) (Entry, error) {
 	if rel == b.blockRel {
 		b.mu.Lock()
