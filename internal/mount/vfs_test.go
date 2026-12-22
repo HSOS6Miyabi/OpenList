@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	stdpath "path"
 	"sort"
@@ -14,6 +15,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	olnet "github.com/OpenListTeam/OpenList/v4/internal/net"
 )
 
 // memBackend is a deterministic in-memory Backend for portable VFS tests.
@@ -2696,6 +2699,51 @@ func TestVFSUnknownSizePartialOverwritePreservesTail(t *testing.T) {
 	mb.mu.Unlock()
 	if got != "01Z3456789" {
 		t.Fatalf("unknown-size partial overwrite = %q, want 01Z3456789", got)
+	}
+}
+
+type eof416Backend struct {
+	*unknownSizeBackend
+}
+
+func (b *eof416Backend) OpenRange(ctx context.Context, rel string, offset, length int64) (io.ReadCloser, error) {
+	b.mu.Lock()
+	n := int64(len(b.files[rel]))
+	b.mu.Unlock()
+	if offset >= n {
+		return nil, olnet.HttpStatusCodeError(http.StatusRequestedRangeNotSatisfiable)
+	}
+	return b.unknownSizeBackend.OpenRange(ctx, rel, offset, length)
+}
+
+func TestVFSUnknownSizeMaterializeStopsAt416EOF(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	content := bytes.Repeat([]byte("a"), 1<<20)
+	mb.files["chunked.bin"] = content
+	b := &eof416Backend{unknownSizeBackend: &unknownSizeBackend{memBackend: mb}}
+	v, err := NewVFS(b, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	f, err := v.OpenFile("/chunked.bin", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st, err := f.Stat(); err != nil || st.Size() != int64(len(content)) {
+		t.Fatalf("staging size = %v, %v; want %d", st, err, len(content))
+	}
+	if _, err := f.WriteAt([]byte("Z"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	mb.mu.Lock()
+	got := mb.files["chunked.bin"]
+	mb.mu.Unlock()
+	if len(got) != len(content) || got[0] != 'Z' || got[len(got)-1] != 'a' {
+		t.Fatalf("unknown-size chunked upload size=%d first=%q last=%q", len(got), got[0], got[len(got)-1])
 	}
 }
 

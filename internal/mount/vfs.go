@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/http"
 	"os"
 	stdpath "path"
 	"sort"
@@ -17,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	olnet "github.com/OpenListTeam/OpenList/v4/internal/net"
 	"github.com/OpenListTeam/OpenList/v4/pkg/singleflight"
 	log "github.com/sirupsen/logrus"
 )
@@ -1114,7 +1116,8 @@ func (v *VFS) materializeUnknownSize(rel string, dst *os.File) error {
 	for {
 		rc, err := v.backend.OpenRange(v.ctx, rel, off, int64(len(buf)))
 		if err != nil {
-			if errors.Is(err, io.EOF) {
+			var statusErr olnet.HttpStatusCodeError
+			if errors.Is(err, io.EOF) || (errors.As(err, &statusErr) && statusErr == http.StatusRequestedRangeNotSatisfiable) {
 				break
 			}
 			return err
