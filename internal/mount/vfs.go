@@ -76,6 +76,7 @@ type VFS struct {
 	// directory's own (unused) key.
 	cacheKeys       map[string]struct{}
 	cacheKeyPruneAt int
+	cacheKeyActive  map[string]int
 	// namespaceEpoch changes on namespace mutations (mkdir/remove/rename);
 	// fileEpoch changes per path when an upload replaces file content. They
 	// let a write-open that materializes outside the session lock detect
@@ -108,16 +109,17 @@ func NewVFS(backend Backend, opts EffectiveOptions) (*VFS, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	v := &VFS{
-		backend:   backend,
-		opts:      opts,
-		ctx:       ctx,
-		cancel:    cancel,
-		attrs:     make(map[string]attrCacheEntry),
-		dirs:      make(map[string]dirCacheEntry),
-		cacheKeys: make(map[string]struct{}),
-		fileEpoch: make(map[string]uint64),
-		writes:    make(map[string]*writeSession),
-		opening:   make(map[string]*pendingWriteOpen),
+		backend:        backend,
+		opts:           opts,
+		ctx:            ctx,
+		cancel:         cancel,
+		attrs:          make(map[string]attrCacheEntry),
+		dirs:           make(map[string]dirCacheEntry),
+		cacheKeys:      make(map[string]struct{}),
+		cacheKeyActive: make(map[string]int),
+		fileEpoch:      make(map[string]uint64),
+		writes:         make(map[string]*writeSession),
+		opening:        make(map[string]*pendingWriteOpen),
 	}
 	useReadCache := opts.CacheMode == CacheModeFull
 	if !useReadCache && (opts.CacheMode == CacheModeMinimal || opts.CacheMode == CacheModeWrites) {
@@ -979,11 +981,9 @@ func (v *VFS) rangeRead(ctx context.Context, rel string, size, off int64, p []by
 		if readAhead < 0 {
 			readAhead = 0
 		}
-		v.noteRangeCacheKey(rel)
+		v.beginRangeCacheRead(rel)
 		n, err := v.rangeCache.ReadAt(v.ctx, rel, size, off, p, fetch, readAhead)
-		// Re-add/prune after the read as well: a concurrent prune can drop a
-		// key while this read is in flight before its block is admitted.
-		v.noteRangeCacheKey(rel)
+		v.endRangeCacheRead(rel)
 		if err != nil && errors.Is(err, io.EOF) && n == len(p) {
 			err = nil
 		}
@@ -1069,33 +1069,62 @@ func (v *VFS) fetchDirect(rel string, size, off int64, p []byte, direct *directR
 	return n, nil
 }
 
-// noteRangeCacheKey records rel for subtree invalidation and periodically
-// drops paths whose range-cache key state has been evicted or expired. This
-// keeps the path map bounded on long-lived read-only mounts.
-func (v *VFS) noteRangeCacheKey(rel string) {
+// beginRangeCacheRead pins rel in cacheKeys for the duration of a range read
+// so concurrent pruning cannot drop its subtree invalidation coverage before
+// blocks are admitted. It also periodically drops paths whose range-cache key
+// state is gone and that have no active read.
+func (v *VFS) beginRangeCacheRead(rel string) {
 	if v.rangeCache == nil {
 		return
 	}
 	v.metaMu.Lock()
 	v.cacheKeys[rel] = struct{}{}
+	v.cacheKeyActive[rel]++
+	v.pruneRangeCacheKeysLocked(rel)
+	v.metaMu.Unlock()
+}
+
+// endRangeCacheRead releases the active-read pin. If the key state survived
+// the read it remains tracked for later subtree invalidation; otherwise the
+// path is dropped (a future read will re-add it).
+func (v *VFS) endRangeCacheRead(rel string) {
+	if v.rangeCache == nil {
+		return
+	}
+	v.metaMu.Lock()
+	if n := v.cacheKeyActive[rel]; n <= 1 {
+		delete(v.cacheKeyActive, rel)
+		if v.rangeCache.HasKey(rel) {
+			v.cacheKeys[rel] = struct{}{}
+		} else {
+			delete(v.cacheKeys, rel)
+		}
+	} else {
+		v.cacheKeyActive[rel] = n - 1
+	}
+	v.pruneRangeCacheKeysLocked(rel)
+	v.metaMu.Unlock()
+}
+
+func (v *VFS) pruneRangeCacheKeysLocked(keep string) {
 	if v.cacheKeyPruneAt < 64 {
 		v.cacheKeyPruneAt = 64
 	}
-	if len(v.cacheKeys) >= v.cacheKeyPruneAt {
-		for key := range v.cacheKeys {
-			if key == rel {
-				continue
-			}
-			if !v.rangeCache.HasKey(key) {
-				delete(v.cacheKeys, key)
-			}
+	if len(v.cacheKeys) < v.cacheKeyPruneAt {
+		return
+	}
+	for key := range v.cacheKeys {
+		if key == keep || v.cacheKeyActive[key] > 0 {
+			continue
 		}
-		v.cacheKeyPruneAt = len(v.cacheKeys) * 2
-		if v.cacheKeyPruneAt < 64 {
-			v.cacheKeyPruneAt = 64
+		if !v.rangeCache.HasKey(key) {
+			delete(v.cacheKeys, key)
 		}
 	}
-	v.metaMu.Unlock()
+	v.cacheKeyPruneAt = len(v.cacheKeys) * 2
+	if v.cacheKeyPruneAt < 64 {
+		v.cacheKeyPruneAt = 64
+	}
 }
 
 func (v *VFS) readAt(ctx context.Context, rel string, e Entry, off int64, p []byte, direct *directReadBuf) (int, error) {
@@ -1979,7 +2008,9 @@ func (v *VFS) invalidateSubtree(rel string) {
 	for key := range v.cacheKeys {
 		if key == rel || strings.HasPrefix(key, prefix) {
 			cacheKeys = append(cacheKeys, key)
-			delete(v.cacheKeys, key)
+			if v.cacheKeyActive[key] == 0 {
+				delete(v.cacheKeys, key)
+			}
 		}
 	}
 	if rel != "." {
@@ -1991,10 +2022,9 @@ func (v *VFS) invalidateSubtree(rel string) {
 	}
 	v.metaMu.Unlock()
 	if v.rangeCache != nil {
-		if len(cacheKeys) == 0 {
-			v.rangeCache.Invalidate(rel)
-		} else {
-			for _, key := range cacheKeys {
+		v.rangeCache.Invalidate(rel)
+		for _, key := range cacheKeys {
+			if key != rel {
 				v.rangeCache.Invalidate(key)
 			}
 		}

@@ -1780,6 +1780,53 @@ func TestVFSCachePathBookkeepingPrunesEvictedKeys(t *testing.T) {
 	}
 }
 
+func TestVFSActiveRangeReadIsNotPrunedFromCacheKeys(t *testing.T) {
+	v, _ := newTestVFS(t, CacheModeFull, Capabilities{RangeReads: true, RandomWrites: true})
+	defer v.Close()
+	if v.rangeCache == nil {
+		t.Fatal("full cache mode did not create a range cache")
+	}
+	v.beginRangeCacheRead("active.bin")
+	v.metaMu.RLock()
+	_, tracked := v.cacheKeys["active.bin"]
+	v.metaMu.RUnlock()
+	if !tracked {
+		t.Fatal("active read was not tracked in cacheKeys")
+	}
+	// Force a prune while active.bin has no range-cache key yet. Stale paths
+	// with no cache key and no active read should be removed.
+	v.metaMu.Lock()
+	for i := 0; i < 70; i++ {
+		v.cacheKeys[fmt.Sprintf("stale-%02d.bin", i)] = struct{}{}
+	}
+	v.metaMu.Unlock()
+	v.beginRangeCacheRead("trigger.bin")
+	v.endRangeCacheRead("trigger.bin")
+	v.metaMu.RLock()
+	_, stillTracked := v.cacheKeys["active.bin"]
+	active := v.cacheKeyActive["active.bin"]
+	v.metaMu.RUnlock()
+	if !stillTracked || active != 1 {
+		t.Fatalf("active read path lost during prune: tracked=%v active=%d", stillTracked, active)
+	}
+	// Invalidation during the active read must still cover the path.
+	v.invalidateSubtree("active.bin")
+	v.metaMu.RLock()
+	_, trackedAfterInvalidate := v.cacheKeys["active.bin"]
+	v.metaMu.RUnlock()
+	if !trackedAfterInvalidate {
+		t.Fatal("active read path was dropped from cacheKeys by invalidation")
+	}
+	v.endRangeCacheRead("active.bin")
+	v.metaMu.RLock()
+	_, trackedAfterEnd := v.cacheKeys["active.bin"]
+	_, activeAfterEnd := v.cacheKeyActive["active.bin"]
+	v.metaMu.RUnlock()
+	if trackedAfterEnd || activeAfterEnd {
+		t.Fatalf("active read path not released after end: tracked=%v active=%v", trackedAfterEnd, activeAfterEnd)
+	}
+}
+
 func TestVFSCaseCollidingNamesPreferExactSpelling(t *testing.T) {
 	v, b := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
 	b.files["Report.txt"] = []byte("upper")

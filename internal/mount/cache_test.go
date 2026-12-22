@@ -1799,6 +1799,55 @@ func TestRangeCacheEvictionDropsEmptyKeyState(t *testing.T) {
 	}
 }
 
+func TestRangeCacheEvictionKeepsKeyWithInFlightBlock(t *testing.T) {
+	const block = int64(16)
+	content := rcTestContent(3 * int(block))
+	size := int64(len(content))
+	c, _ := newRCTestCache(t, block, block, 0)
+	src := newRCTestSource(content)
+	// Cache K block 0 first.
+	rcTestMustRead(t, c, "K", size, 0, int(block), src.fetch, 0)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	src.setHook(func(ctx context.Context, off, length int64) error {
+		if off == block {
+			once.Do(func() { close(started) })
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return nil
+	})
+	done := make(chan error, 1)
+	go func() {
+		dst := make([]byte, block)
+		_, err := c.ReadAt(context.Background(), "K", size, block, dst, src.fetch, 0)
+		done <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("K block 1 fetch did not start")
+	}
+	// Admitting another key evicts K's last cached block while K block 1 is
+	// still in flight. K's key state must stay so the flight can commit it.
+	rcTestMustRead(t, c, "B", block, 0, int(block), src.fetch, 0)
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatalf("K block 1 read: %v", err)
+	}
+	if entry := rcTestEntry(c, "K", 1); entry == nil {
+		t.Fatal("K block 1 in-flight commit was dropped because its key state was pruned")
+	}
+	if entry := rcTestEntry(c, "B", 0); entry != nil {
+		t.Fatal("B block should have been evicted to admit K block 1")
+	}
+}
+
 func TestRangeCacheFailedDeletionKeepsBudgetAccountingAndRetries(t *testing.T) {
 	const block = int64(16)
 	content := rcTestContent(2 * int(block))

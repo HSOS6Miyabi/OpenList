@@ -103,9 +103,10 @@ type rangeCache struct {
 	// removed tracks block files that were unlinked from the indexes but not
 	// yet successfully deleted from disk. orphanSize is the on-disk bytes of
 	// failed removals and counts against maxSize until a retry succeeds.
-	removeFile func(string) error
-	removed    map[string]removedCacheFile
-	orphanSize int64
+	removeFile   func(string) error
+	removed      map[string]removedCacheFile
+	orphanSize   int64
+	prefetchRefs map[*rangeKeyState]int
 }
 
 type removedCacheFile struct {
@@ -224,21 +225,22 @@ func newRangeCache(dir string, blockSize, maxSize int64, maxAge time.Duration) (
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &rangeCache{
-		dir:        root,
-		blockSize:  blockSize,
-		maxSize:    maxSize,
-		maxAge:     maxAge,
-		now:        time.Now,
-		ctx:        ctx,
-		cancel:     cancel,
-		prefetchCh: make(chan rangePrefetchTask, rangeCachePrefetchQueue),
-		keys:       make(map[string]*rangeKeyState),
-		lru:        list.New(),
-		expOrder:   list.New(),
-		inflight:   make(map[rangeFlightID]*rangeBlockFlight),
-		removed:    make(map[string]removedCacheFile),
-		removeFile: os.Remove,
-		nextGen:    1,
+		dir:          root,
+		blockSize:    blockSize,
+		maxSize:      maxSize,
+		maxAge:       maxAge,
+		now:          time.Now,
+		ctx:          ctx,
+		cancel:       cancel,
+		prefetchCh:   make(chan rangePrefetchTask, rangeCachePrefetchQueue),
+		keys:         make(map[string]*rangeKeyState),
+		lru:          list.New(),
+		expOrder:     list.New(),
+		inflight:     make(map[rangeFlightID]*rangeBlockFlight),
+		removed:      make(map[string]removedCacheFile),
+		prefetchRefs: make(map[*rangeKeyState]int),
+		removeFile:   os.Remove,
+		nextGen:      1,
 	}
 	c.wg.Add(rangeCachePrefetchWorkers)
 	for i := 0; i < rangeCachePrefetchWorkers; i++ {
@@ -615,9 +617,7 @@ func (c *rangeCache) enforceBudget() {
 		}
 		paths, emptied := c.evictForLocked(0)
 		for _, ks := range emptied {
-			if ks != nil && len(ks.blocks) == 0 && c.keys[ks.hash] == ks {
-				delete(c.keys, ks.hash)
-			}
+			c.maybePruneEmptyKeyLocked(ks)
 		}
 		c.mu.Unlock()
 		if len(paths) == 0 {
@@ -681,6 +681,48 @@ func (c *rangeCache) evictForLocked(need int64) (paths []string, emptied []*rang
 		}
 	}
 	return paths, emptied
+}
+
+// keyHasActiveWorkLocked reports whether an in-flight flight or a queued
+// prefetch still references ks. Such key state must remain indexed so those
+// operations can validate their generation and commit their blocks.
+func (c *rangeCache) keyHasActiveWorkLocked(ks *rangeKeyState) bool {
+	if ks == nil {
+		return false
+	}
+	if c.prefetchRefs[ks] > 0 {
+		return true
+	}
+	for fid := range c.inflight {
+		if fid.hash == ks.hash && fid.gen == ks.gen {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *rangeCache) maybePruneEmptyKeyLocked(ks *rangeKeyState) {
+	if ks == nil || len(ks.blocks) > 0 || c.keys[ks.hash] != ks || c.keyHasActiveWorkLocked(ks) {
+		return
+	}
+	delete(c.keys, ks.hash)
+}
+
+func (c *rangeCache) releasePrefetchRefLocked(ks *rangeKeyState) {
+	if ks == nil {
+		return
+	}
+	if n := c.prefetchRefs[ks] - 1; n > 0 {
+		c.prefetchRefs[ks] = n
+	} else {
+		delete(c.prefetchRefs, ks)
+	}
+}
+
+func (c *rangeCache) releasePrefetchRef(ks *rangeKeyState) {
+	c.mu.Lock()
+	c.releasePrefetchRefLocked(ks)
+	c.mu.Unlock()
 }
 
 // acquireBlock atomically resolves a block request to either a pinned cache
@@ -760,9 +802,7 @@ func (c *rangeCache) readBlock(ctx context.Context, hash string, size, blockIdx 
 			// either fetch the block or join someone else's fetch.
 			c.mu.Lock()
 			p := c.removeEntryLocked(entry)
-			if len(entry.ks.blocks) == 0 && c.keys[entry.ks.hash] == entry.ks {
-				delete(c.keys, entry.ks.hash)
-			}
+			c.maybePruneEmptyKeyLocked(entry.ks)
 			c.mu.Unlock()
 			c.removePaths([]string{p})
 			c.unpinEntry(entry)
@@ -942,9 +982,7 @@ func (c *rangeCache) commitBlock(fl *rangeBlockFlight, data []byte) {
 			if ek == nil || (!includeCurrent && ek == ks) {
 				continue
 			}
-			if len(ek.blocks) == 0 && c.keys[ek.hash] == ek {
-				delete(c.keys, ek.hash)
-			}
+			c.maybePruneEmptyKeyLocked(ek)
 		}
 	}
 	if old := ks.blocks[fl.block]; old != nil {
@@ -1107,12 +1145,20 @@ func (c *rangeCache) schedulePrefetch(hash string, size, after, readAhead int64,
 			fetch: fetch,
 		})
 	}
-	c.mu.Unlock()
 	for _, task := range tasks {
+		c.prefetchRefs[task.ks]++
+	}
+	c.mu.Unlock()
+	for i, task := range tasks {
 		select {
 		case c.prefetchCh <- task:
 		default:
 			// The queue is full; skip the rest instead of delaying ReadAt.
+			c.mu.Lock()
+			for _, dropped := range tasks[i:] {
+				c.releasePrefetchRefLocked(dropped.ks)
+			}
+			c.mu.Unlock()
 			return
 		}
 	}
@@ -1137,6 +1183,7 @@ func (c *rangeCache) prefetchWorker() {
 // background flight and waits for it so at most rangeCachePrefetchWorkers
 // background fetches run concurrently.
 func (c *rangeCache) runPrefetch(task rangePrefetchTask) {
+	defer c.releasePrefetchRef(task.ks)
 	if c.ctx.Err() != nil {
 		return
 	}
