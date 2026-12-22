@@ -71,7 +71,6 @@ func acquireCacheSessionLease(path string) (*cacheSessionLease, error) {
 	}
 	lk := unix.Flock_t{Type: unix.F_WRLCK}
 	if err := unix.FcntlFlock(f.Fd(), unix.F_SETLK, &lk); err != nil {
-		aixLeaseRegistry.Lock()
 		_ = f.Close()
 		aixLeaseRegistry.Unlock()
 		return nil, err
