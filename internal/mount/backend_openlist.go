@@ -938,7 +938,14 @@ func stripURLSpans(text string) string {
 				}
 				if strings.HasPrefix(tail, "status=") || strings.HasPrefix(tail, "code=") {
 					left := strings.TrimRight(text[:j], " ")
-					if !strings.HasSuffix(left, "=status") && !strings.HasSuffix(left, "=code") {
+					// Only split when the item before the comma ends with a
+					// three-digit status value (...status=404,status=403);
+					// query lists such as fields=id,code=404 stay in the URL.
+					n := len(left)
+					if n >= 3 && left[n-1] >= '0' && left[n-1] <= '9' &&
+						left[n-2] >= '0' && left[n-2] <= '9' &&
+						left[n-3] >= '0' && left[n-3] <= '9' &&
+						(n == 3 || left[n-4] == '=' || left[n-4] == ':') {
 						break
 					}
 				}

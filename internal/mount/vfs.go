@@ -215,10 +215,11 @@ func (v *VFS) mapClosedError(err error) error {
 }
 
 // Close cancels in-flight backend requests, releases the disk cache and
-// closes the backend. It is idempotent.
+// closes the backend. Shutdown is once-only; transient cache/staging cleanup
+// failures are retried by later calls, so the returned error can become nil.
 func (v *VFS) Close() error {
 	v.closeOnce.Do(func() {
-		var baseErr error
+		var baseErrs []error
 		v.closed.Store(true)
 		v.lifeMu.Lock()
 		defer v.lifeMu.Unlock()
@@ -230,9 +231,7 @@ func (v *VFS) Close() error {
 			if err := s.sync(); err != nil {
 				log.Errorf("mount: flushing %s during close failed: %v", s.rel, err)
 				flushFailed = true
-				if baseErr == nil {
-					baseErr = err
-				}
+				baseErrs = append(baseErrs, err)
 			}
 			s.mu.Lock()
 			if s.f != nil {
@@ -268,10 +267,10 @@ func (v *VFS) Close() error {
 				v.closeRetryMu.Unlock()
 			}
 		}
-		if err := v.backend.Close(); err != nil && baseErr == nil {
-			baseErr = err
+		if err := v.backend.Close(); err != nil {
+			baseErrs = append(baseErrs, err)
 		}
-		v.closeBaseErr = baseErr
+		v.closeBaseErr = errors.Join(baseErrs...)
 	})
 	v.closeRetryMu.Lock()
 	defer v.closeRetryMu.Unlock()

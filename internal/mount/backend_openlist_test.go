@@ -807,6 +807,9 @@ func TestMapBackendErrorHTTPStatusAndTextBoundaries(t *testing.T) {
 		"open /mnt/code=403 notes.txt: input/output error",
 		`Get "https://example.com/download?fields=status,code=404": dial tcp: connection refused`,
 		"get size from url https://example.com/download?fields=status,code=403 failed: connection reset",
+		`Get "https://example.com/download?fields=id,code=404": dial tcp: connection refused`,
+		"get size from url https://example.com/download?fields=id,code=404 failed",
+		"get size from url https://example.com/download?fields=name,code=403 failed",
 		"code: 404abc",
 	} {
 		if mapped := mapBackendError(errors.New(msg)); errors.Is(mapped, os.ErrPermission) {

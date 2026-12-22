@@ -509,10 +509,11 @@ func (c *rangeCache) HasKeyHash(hash string) bool {
 // work, waits for prefetch workers, in-flight fetches and active ReadAt calls
 // to finish, and removes the session's own directory. It does not remove the
 // caller-supplied cache root and never touches another rangeCache instance's
-// files. Close is idempotent: later calls return the same result and do no
-// further work. After Close begins, no new background fetch is started and
-// ReadAt returns errRangeCacheClosed. fetch implementations must honor their
-// context for Close to return promptly.
+// files. Shutdown is once-only and idempotent; if session directory removal
+// fails transiently, later Close calls retry it and may return a different
+// result. After Close begins, no new background fetch is started and ReadAt
+// returns errRangeCacheClosed. fetch implementations must honor their context
+// for Close to return promptly.
 func (c *rangeCache) Close() error {
 	c.closeOnce.Do(func() {
 		c.mu.Lock()
