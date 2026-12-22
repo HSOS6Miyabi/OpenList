@@ -2549,9 +2549,16 @@ func (f *vfsFile) statLocked() (os.FileInfo, error) {
 			f.sizeRevalidateDelay = 5 * time.Minute
 		}
 		f.info = f.v.infoFor(f.rel, f.entry)
-		if hadScanned && size != previousScanned {
-			// The object size changed (growth or truncation). Drop cached
-			// blocks so stale full/tail blocks beyond the new end disappear.
+		if hadScanned {
+			if size != previousScanned {
+				// The object size changed (growth or truncation). Drop cached
+				// blocks so stale full/tail blocks beyond the new end disappear.
+				f.v.invalidateRangeCachePath(f.rel)
+			}
+		} else if f.v.rangeCache != nil && f.v.rangeCache.HasKeyHash(rangeCacheKeyHash(f.rel)) {
+			// The first scan may follow range-cache fills; revalidate that
+			// coverage so an earlier in-place truncation cannot leave stale
+			// full blocks behind.
 			f.v.invalidateRangeCachePath(f.rel)
 		}
 		if f.v.opts.AttrTimeout > 0 {

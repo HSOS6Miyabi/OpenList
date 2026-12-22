@@ -899,35 +899,21 @@ func (c *rangeCache) readBlock(ctx context.Context, hash string, size, blockIdx 
 			return 0, err
 		}
 		if entry != nil {
-			// For unknown-size reads, the highest cached block may hide an
-			// in-place truncation. Revalidate it after the same window used
-			// for terminal EOF markers.
+			// For unknown-size reads any cached full block may outlive an
+			// in-place truncation. Revalidate aged blocks on the same window.
 			if size == math.MaxInt64 && entry.length == want && c.now().Sub(entry.cachedAt) >= rangeCacheUnknownEOFRevalidate {
-				highest := true
-				if ks := entry.ks; ks != nil {
-					c.mu.Lock()
-					for idx := range ks.blocks {
-						if idx > entry.block {
-							highest = false
-							break
-						}
-					}
-					c.mu.Unlock()
-				}
-				if highest {
-					c.mu.Lock()
-					p := c.removeEntryLocked(entry)
-					c.maybePruneEmptyKeyLocked(entry.ks)
-					c.mu.Unlock()
-					c.removePaths([]string{p})
-					c.unpinEntry(entry)
-					continue
-				}
+				c.mu.Lock()
+				p := c.removeEntryLocked(entry)
+				c.maybePruneEmptyKeyLocked(entry.ks)
+				c.mu.Unlock()
+				c.removePaths([]string{p})
+				c.unpinEntry(entry)
+				continue
 			}
 			// A cached unknown-size terminal block is only a point-in-time EOF
 			// observation. If this read reaches or crosses its cached end,
 			// refetch after the revalidation window to detect in-place growth.
-			if entry.length < want && entry.length-int64(blockOff) < int64(len(dst)) {
+			if entry.length < want && entry.length-int64(blockOff) <= int64(len(dst)) {
 				if c.now().Sub(entry.cachedAt) >= rangeCacheUnknownEOFRevalidate {
 					c.mu.Lock()
 					p := c.removeEntryLocked(entry)

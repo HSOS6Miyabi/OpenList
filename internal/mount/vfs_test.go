@@ -4012,6 +4012,111 @@ func TestVFSUnknownSizeCachedFullBlockTailRevalidatesShrink(t *testing.T) {
 	}
 }
 
+func TestVFSUnknownSizeCachedLowerFullBlockRevalidatesShrink(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["shrink-lower.bin"] = []byte("01234567")
+	eff := testEffective(CacheModeFull, t.TempDir())
+	eff.ReadChunkSize = 4
+	eff.ReadAhead = 0
+	eff.AttrTimeout = 0
+	eff.DirCacheTime = 0
+	v, err := NewVFS(&stableUnknownSizeBackend{memBackend: mb}, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	f, err := v.OpenFile("/shrink-lower.bin", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	buf := make([]byte, 4)
+	if _, err := f.ReadAt(buf, 0); err != nil || string(buf) != "0123" {
+		t.Fatalf("initial block0 = %q, %v", buf, err)
+	}
+	if _, err := f.ReadAt(buf, 4); err != nil || string(buf) != "4567" {
+		t.Fatalf("initial block1 = %q, %v", buf, err)
+	}
+	mb.mu.Lock()
+	mb.files["shrink-lower.bin"] = []byte("01")
+	mb.mu.Unlock()
+	expireRangeCacheEOFMarkers(v)
+	n, rerr := f.ReadAt(buf, 0)
+	if n != 2 || !errors.Is(rerr, io.EOF) || string(buf[:n]) != "01" {
+		t.Fatalf("lower block after shrink = %q n=%d err=%v; want 01/EOF", buf[:n], n, rerr)
+	}
+}
+
+func TestVFSUnknownSizeFirstStatAfterCachedReadsShrink(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["first-stat-shrink.bin"] = []byte("0123456789ab")
+	eff := testEffective(CacheModeFull, t.TempDir())
+	eff.ReadChunkSize = 4
+	eff.ReadAhead = 0
+	eff.AttrTimeout = 0
+	eff.DirCacheTime = 0
+	v, err := NewVFS(&stableUnknownSizeBackend{memBackend: mb}, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	f, err := v.OpenFile("/first-stat-shrink.bin", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	buf := make([]byte, 4)
+	for off := int64(0); off < 12; off += 4 {
+		if _, err := f.ReadAt(buf, off); err != nil {
+			t.Fatalf("initial read at %d: %v", off, err)
+		}
+	}
+	mb.mu.Lock()
+	mb.files["first-stat-shrink.bin"] = []byte("01234")
+	mb.mu.Unlock()
+	if st, err := f.Stat(); err != nil || st.Size() != 5 {
+		t.Fatalf("first Stat after cached reads and shrink = %v, %v; want 5", st, err)
+	}
+	n, rerr := f.ReadAt(buf, 4)
+	if n != 1 || !errors.Is(rerr, io.EOF) || string(buf[:n]) != "4" {
+		t.Fatalf("read after first-scan shrink = %q n=%d err=%v; want 4/EOF", buf[:n], n, rerr)
+	}
+}
+
+func TestVFSUnknownSizeShortTerminalExactTailRevalidatesShrink(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["short-shrink.bin"] = []byte("0123456789")
+	eff := testEffective(CacheModeFull, t.TempDir())
+	eff.ReadChunkSize = 4
+	eff.ReadAhead = 0
+	eff.AttrTimeout = 0
+	eff.DirCacheTime = 0
+	v, err := NewVFS(&stableUnknownSizeBackend{memBackend: mb}, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	f, err := v.OpenFile("/short-shrink.bin", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	buf := make([]byte, 2)
+	if n, rerr := f.ReadAt(buf, 8); n != 2 || rerr != nil || string(buf) != "89" {
+		t.Fatalf("initial short tail = %q n=%d err=%v", buf, n, rerr)
+	}
+	mb.mu.Lock()
+	mb.files["short-shrink.bin"] = []byte("012345678")
+	mb.mu.Unlock()
+	expireRangeCacheEOFMarkers(v)
+	if n, rerr := f.ReadAt(buf, 8); n != 1 || !errors.Is(rerr, io.EOF) || string(buf[:n]) != "8" {
+		t.Fatalf("tail read after shrink = %q n=%d err=%v; want 8/EOF", buf[:n], n, rerr)
+	}
+	if n, rerr := f.ReadAt(buf[:1], 9); n != 0 || !errors.Is(rerr, io.EOF) {
+		t.Fatalf("exact tail read after shrink = %q n=%d err=%v; want 0/EOF", buf[:1], n, rerr)
+	}
+}
+
 type stableUnknownSizeBackend struct {
 	*memBackend
 }
@@ -4130,19 +4235,19 @@ func TestVFSUnknownSizeStatKeepsCacheReuse(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	buf := make([]byte, 4)
-	if _, err := f.ReadAt(buf, 0); err != nil || string(buf) != "0123" {
-		t.Fatalf("initial block read = %q, %v", buf, err)
-	}
 	if st, err := f.Stat(); err != nil || st.Size() != 8 {
 		t.Fatalf("Stat = %v, %v; want 8", st, err)
 	}
-	before := cb.fetchCount()
+	buf := make([]byte, 4)
 	if _, err := f.ReadAt(buf, 0); err != nil || string(buf) != "0123" {
 		t.Fatalf("post-Stat block read = %q, %v", buf, err)
 	}
+	before := cb.fetchCount()
+	if _, err := f.ReadAt(buf, 0); err != nil || string(buf) != "0123" {
+		t.Fatalf("repeated post-Stat block read = %q, %v", buf, err)
+	}
 	if after := cb.fetchCount(); after != before {
-		t.Fatalf("Stat changed range-cache key and refetched: fetches before=%d after=%d", before, after)
+		t.Fatalf("discovered-size read changed range-cache key and refetched: fetches before=%d after=%d", before, after)
 	}
 }
 
