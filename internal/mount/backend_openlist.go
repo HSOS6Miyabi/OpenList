@@ -897,7 +897,18 @@ func stripURLSpans(text string) string {
 				break
 			}
 			if c == ',' && (strings.HasPrefix(text[j+1:], "status") || strings.HasPrefix(text[j+1:], "code")) {
-				break
+				// A comma can be a query-list separator (fields=status,code=500)
+				// or a real delimiter before an adjacent status token. Only
+				// end the URL here when no other status token follows the next
+				// whitespace outside the URL.
+				tail := text[j+1:]
+				keepInURL := false
+				if ws := strings.IndexAny(tail, " \t\n\r"); ws >= 0 {
+					keepInURL = httpStatusFromErrorText(tail[ws:]) != 0
+				}
+				if !keepInURL {
+					break
+				}
 			}
 			j++
 		}
@@ -931,7 +942,7 @@ func scanStatusPrefix(msg, prefix string) (int, int) {
 			return -1, 0
 		}
 		i += search
-		if i > 0 && !isStatusWordBoundary(msg[i-1]) {
+		if i > 0 && (!isStatusWordBoundary(msg[i-1]) || msg[i-1] == '/' || msg[i-1] == '\\') {
 			search = i + 1
 			continue
 		}
@@ -984,11 +995,40 @@ func isStatusPhraseRightBoundary(msg string, end int) bool {
 	if end >= len(msg) {
 		return true
 	}
+	isClosing := func(ch byte) bool {
+		return ch == '"' || ch == '\'' || ch == ')' || ch == ']' || ch == '}' || ch == '>'
+	}
+	i := end
+	for i < len(msg) && isClosing(msg[i]) {
+		i++
+	}
+	if i < len(msg) && (msg[i] == '.' || msg[i] == '!' || msg[i] == '?') {
+		i++
+		for i < len(msg) && isClosing(msg[i]) {
+			i++
+		}
+		if i >= len(msg) {
+			return true
+		}
+		switch msg[i] {
+		case ' ', '\t', '\n', '\r', ',', ';', ':', '|':
+			return true
+		}
+		return false
+	}
+	if i >= len(msg) {
+		return true
+	}
+	if i != end {
+		switch msg[i] {
+		case ' ', '\t', '\n', '\r', ',', ';', ':', '|':
+			return true
+		}
+		return false
+	}
 	switch msg[end] {
 	case ' ', '\t', '\n', '\r', ',', ';', ')', ']', '}', ':', '|', '"', '\'', '>':
 		return true
-	case '.':
-		return end+1 == len(msg) || msg[end+1] == ' ' || msg[end+1] == '\t' || msg[end+1] == '\n' || msg[end+1] == '\r'
 	}
 	return false
 }
