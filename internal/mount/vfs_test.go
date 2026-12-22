@@ -3567,6 +3567,76 @@ func TestVFSUnknownSizeTailRevalidatesGrowth(t *testing.T) {
 	}
 }
 
+func TestVFSUnknownSizeStatThenTailGrowth(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["stat-grow.bin"] = []byte("0123456789")
+	cb := &countingRangeBackend{Backend: &stableUnknownSizeBackend{memBackend: mb}}
+	eff := testEffective(CacheModeFull, t.TempDir())
+	eff.ReadChunkSize = 4
+	eff.ReadAhead = 0
+	eff.AttrTimeout = 0
+	eff.DirCacheTime = 0
+	v, err := NewVFS(cb, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	f, err := v.OpenFile("/stat-grow.bin", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if st, err := f.Stat(); err != nil || st.Size() != 10 {
+		t.Fatalf("initial Stat = %v, %v; want 10", st, err)
+	}
+	mb.mu.Lock()
+	mb.files["stat-grow.bin"] = []byte("0123456789ab")
+	mb.mu.Unlock()
+	buf := make([]byte, 4)
+	n, rerr := f.ReadAt(buf, 8)
+	if n != 4 || rerr != nil || string(buf[:n]) != "89ab" {
+		t.Fatalf("tail read after Stat+growth = %q, n=%d, err=%v; want 89ab", buf[:n], n, rerr)
+	}
+	if st, err := f.Stat(); err != nil || st.Size() != 12 {
+		t.Fatalf("Stat after growth read = %v, %v; want 12", st, err)
+	}
+}
+
+func TestVFSUnknownSizeStatKeepsCacheReuse(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["stat-cache.bin"] = []byte("01234567")
+	cb := &countingRangeBackend{Backend: &unknownSizeBackend{memBackend: mb}}
+	eff := testEffective(CacheModeFull, t.TempDir())
+	eff.ReadChunkSize = 4
+	eff.ReadAhead = 0
+	eff.AttrTimeout = 0
+	eff.DirCacheTime = 0
+	v, err := NewVFS(cb, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	f, err := v.OpenFile("/stat-cache.bin", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	buf := make([]byte, 4)
+	if _, err := f.ReadAt(buf, 0); err != nil || string(buf) != "0123" {
+		t.Fatalf("initial block read = %q, %v", buf, err)
+	}
+	if st, err := f.Stat(); err != nil || st.Size() != 8 {
+		t.Fatalf("Stat = %v, %v; want 8", st, err)
+	}
+	before := cb.fetchCount()
+	if _, err := f.ReadAt(buf, 0); err != nil || string(buf) != "0123" {
+		t.Fatalf("post-Stat block read = %q, %v", buf, err)
+	}
+	if after := cb.fetchCount(); after != before {
+		t.Fatalf("Stat changed range-cache key and refetched: fetches before=%d after=%d", before, after)
+	}
+}
+
 func (b *delayedStatBackend) Stat(ctx context.Context, rel string) (Entry, error) {
 	if rel == b.blockRel {
 		b.mu.Lock()

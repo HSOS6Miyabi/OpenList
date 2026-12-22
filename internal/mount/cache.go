@@ -1290,10 +1290,12 @@ func (c *rangeCache) schedulePrefetch(hash string, size, after, readAhead int64,
 	}
 	gen := ks.gen
 	terminalBlock := int64(-1)
-	for idx, e := range ks.blocks {
-		if idx > terminalBlock && e.length > 0 && e.length < rangeBlockLength(size, idx, c.blockSize) &&
-			(c.maxAge <= 0 || now.Sub(e.cachedAt) < c.maxAge) {
-			terminalBlock = idx
+	if size == math.MaxInt64 {
+		for idx, e := range ks.blocks {
+			if idx > terminalBlock && e.length > 0 && e.length < rangeBlockLength(size, idx, c.blockSize) &&
+				(c.maxAge <= 0 || now.Sub(e.cachedAt) < c.maxAge) {
+				terminalBlock = idx
+			}
 		}
 	}
 	if terminalBlock >= 0 && firstBlock > terminalBlock {

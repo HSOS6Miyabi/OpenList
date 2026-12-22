@@ -2058,7 +2058,23 @@ func (f *vfsFile) readAtLocked(p []byte, off int64) (int, error) {
 		}
 		return n, nil
 	}
-	return f.v.readAt(f.v.ctx, f.rel, f.entry, off, p, &f.direct)
+	readEntry := f.entry
+	if f.sizeDiscovered && readEntry.Size >= 0 {
+		// The backend still reports unknown size; keep reads on the
+		// unknown-size cache path so terminal-block revalidation and
+		// same-identity growth detection remain active.
+		readEntry.Size = -1
+	}
+	n, err := f.v.readAt(f.v.ctx, f.rel, readEntry, off, p, &f.direct)
+	if f.sizeDiscovered && n > 0 && off+int64(n) > f.entry.Size {
+		// A read crossed the previously discovered end: the object grew or
+		// was replaced in place. Drop the stale length; Stat rescans.
+		f.sizeDiscovered = false
+		f.entry.Size = -1
+		f.info = f.v.infoFor(f.rel, f.entry)
+		f.metaRefreshDeadline = time.Time{}
+	}
+	return n, err
 }
 
 // refreshReadMetadataLocked keeps a long-lived read handle coherent with
