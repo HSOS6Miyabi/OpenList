@@ -1393,6 +1393,8 @@ func TestResolveReadChunkSizeLimit(t *testing.T) {
 
 func TestResolveCacheDirValidation(t *testing.T) {
 	customDir := filepath.Join(t.TempDir(), "cache dir with spaces")
+	readOnlyCaps := optionsTestCloudCaps
+	readOnlyCaps.ReadOnly = true
 	cases := []struct {
 		name     string
 		caps     Capabilities
@@ -1420,11 +1422,15 @@ func TestResolveCacheDirValidation(t *testing.T) {
 		},
 		{
 			name: "explicit empty dir with local auto is allowed", caps: optionsTestLocalCaps,
-			mode: CacheModeAuto, dir: "", wantMode: CacheModeOff, wantDir: os.TempDir(),
+			mode: CacheModeAuto, dir: "", wantMode: CacheModeOff, wantDir: vfsDefaultCacheDir(),
 		},
 		{
 			name: "explicit empty dir with cloud off is allowed", caps: optionsTestCloudCaps,
-			mode: CacheModeOff, dir: "", wantMode: CacheModeOff, wantDir: os.TempDir(),
+			mode: CacheModeOff, dir: "", wantMode: CacheModeOff, wantDir: vfsDefaultCacheDir(),
+		},
+		{
+			name: "explicit empty dir with read-only off stays empty", caps: readOnlyCaps,
+			mode: CacheModeOff, dir: "", wantMode: CacheModeOff, wantDir: "",
 		},
 		{
 			name: "explicit empty dir with local full is rejected", caps: optionsTestLocalCaps,
@@ -1463,7 +1469,7 @@ func TestResolveCacheDirValidation(t *testing.T) {
 				if tc.caps.Local {
 					optionsCheckEffective(t, "local empty dir", func() EffectiveOptions {
 						w := optionsLocalWant()
-						w.CacheDir = os.TempDir()
+						w.CacheDir = vfsDefaultCacheDir()
 						return w
 					}(), got)
 				} else {

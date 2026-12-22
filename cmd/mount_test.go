@@ -215,6 +215,33 @@ func TestMountCacheDirNeeded(t *testing.T) {
 	}
 }
 
+func TestValidateMountWriteStaging(t *testing.T) {
+	dir := t.TempDir()
+	if err := validateMountWriteStaging(dir); err != nil {
+		t.Fatalf("missing staging child rejected: %v", err)
+	}
+	if err := validateMountWriteStaging(filepath.Join(dir, "missing", "cache")); err != nil {
+		t.Fatalf("missing cache root with creatable staging rejected: %v", err)
+	}
+	stage := filepath.Join(dir, "openlist-vfs-writes")
+	if err := os.WriteFile(stage, []byte("occupied"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := validateMountWriteStaging(dir)
+	if err == nil || !strings.Contains(err.Error(), "write staging") {
+		t.Fatalf("file-shaped staging child error = %v, want write staging rejection", err)
+	}
+	if err := os.Remove(stage); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(stage, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateMountWriteStaging(dir); err != nil {
+		t.Fatalf("existing staging directory rejected: %v", err)
+	}
+}
+
 func TestMountOptionsValidatedBeforeRemoteAccess(t *testing.T) {
 	o := mount.DefaultOptions()
 	o.Explicit = map[string]bool{"vfs-read-chunk-size": true, "vfs-read-chunk-size-limit": true}

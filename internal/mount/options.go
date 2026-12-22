@@ -461,8 +461,9 @@ func (o Options) Resolve(caps Capabilities) (EffectiveOptions, error) {
 	}
 	if eff.CacheMode == CacheModeOff && !eff.ReadOnly && strings.TrimSpace(eff.CacheDir) == "" {
 		// Writable off-mode mounts still stage uploads in a cache directory;
-		// report the effective fallback so dry-run does not print an empty path.
-		eff.CacheDir = os.TempDir()
+		// report the default directory so dry-run matches the actual staging
+		// location instead of printing an empty path.
+		eff.CacheDir = vfsDefaultCacheDir()
 	}
 	if eff.ReadChunkSizeLimit > 0 && eff.ReadChunkSizeLimit < eff.ReadChunkSize {
 		return EffectiveOptions{}, optErrorf("vfs-read-chunk-size-limit (%d bytes) must be 0 (unlimited) or at least vfs-read-chunk-size (%d bytes)",

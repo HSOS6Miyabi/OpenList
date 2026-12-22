@@ -293,6 +293,11 @@ func runMount(cmd *cobra.Command, args []string) error {
 		if err := validateMountCacheDir(effective.CacheDir); err != nil {
 			return err
 		}
+		if !effective.ReadOnly {
+			if err := validateMountWriteStaging(effective.CacheDir); err != nil {
+				return err
+			}
+		}
 	}
 	settings := mount.MountSettings{
 		MountPoint:  opts.MountPoint,
@@ -429,6 +434,20 @@ func validateMountCacheDir(path string) error {
 		}
 		cur = parent
 	}
+}
+
+// validateMountWriteStaging rejects an existing non-directory entry (or
+// unusable symlink) at the reserved write-staging path that createWriteSession
+// will create. Read-only mounts skip this because they never stage uploads.
+func validateMountWriteStaging(path string) error {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		path = os.TempDir()
+	}
+	if err := validateMountCacheDir(filepath.Join(path, "openlist-vfs-writes")); err != nil {
+		return fmt.Errorf("write staging: %w", err)
+	}
+	return nil
 }
 
 func parseMountSize(s string) (int64, error) {
