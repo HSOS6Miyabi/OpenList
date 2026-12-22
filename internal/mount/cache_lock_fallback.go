@@ -3,12 +3,16 @@
 package mount
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // cacheSessionLease is a portable fallback for hosts without flock or
@@ -27,6 +31,14 @@ var fallbackLeaseRegistry = struct {
 
 var fallbackLeaseAcquireMu sync.Mutex
 
+var fallbackLeaseInstanceToken = func() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return hex.EncodeToString(b[:])
+	}
+	return fmt.Sprintf("%d-%d", os.Getpid(), time.Now().UnixNano())
+}()
+
 func acquireCacheSessionLease(path string) (*cacheSessionLease, error) {
 	fallbackLeaseAcquireMu.Lock()
 	defer fallbackLeaseAcquireMu.Unlock()
@@ -40,8 +52,17 @@ func acquireCacheSessionLease(path string) (*cacheSessionLease, error) {
 		}
 		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 		if err == nil {
-			_, _ = f.WriteString(strconv.Itoa(os.Getpid()))
-			_ = f.Sync()
+			record := strconv.Itoa(os.Getpid()) + " " + fallbackLeaseInstanceToken
+			if _, werr := f.WriteString(record); werr != nil {
+				_ = f.Close()
+				_ = os.Remove(path)
+				return nil, werr
+			}
+			if serr := f.Sync(); serr != nil {
+				_ = f.Close()
+				_ = os.Remove(path)
+				return nil, serr
+			}
 			fallbackLeaseRegistry.Lock()
 			fallbackLeaseRegistry.held[key] = struct{}{}
 			fallbackLeaseRegistry.Unlock()
@@ -50,8 +71,14 @@ func acquireCacheSessionLease(path string) (*cacheSessionLease, error) {
 		if !errors.Is(err, os.ErrExist) {
 			return nil, err
 		}
-		if !fallbackLeaseOwnerDead(path) {
+		staleRecord, dead := fallbackLeaseOwnerDead(path)
+		if !dead {
 			return nil, os.ErrExist
+		}
+		// Re-read before unlinking: another contender may already have
+		// replaced the stale lease with its own live record.
+		if current, readErr := os.ReadFile(path); readErr != nil || string(current) != staleRecord {
+			continue
 		}
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil, err
@@ -60,22 +87,47 @@ func acquireCacheSessionLease(path string) (*cacheSessionLease, error) {
 	return nil, os.ErrExist
 }
 
-func fallbackLeaseOwnerDead(path string) bool {
+func fallbackLeaseOwnerDead(path string) (string, bool) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return false
+		return "", false
 	}
-	pid, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	record := string(data)
+	fields := strings.Fields(string(data))
+	pid, err := strconv.Atoi(strings.TrimSpace(firstFallbackField(fields)))
 	if err != nil || pid <= 0 {
-		return false
+		// Legacy fallback leases had no owner content. Only reclaim an
+		// unparseable file after a grace period so a creator that has opened
+		// the file but not yet written its PID is not treated as stale.
+		info, statErr := os.Stat(path)
+		return record, statErr == nil && time.Since(info.ModTime()) > 5*time.Second
 	}
 	if pid == os.Getpid() {
-		// The in-process registry was already checked and does not hold this
-		// lease, so a same-pid file is a leftover from a crashed/reloaded
-		// in-process owner.
-		return true
+		if len(fields) >= 2 && fields[1] == fallbackLeaseInstanceToken {
+			// Registry was already checked: this instance's stale file.
+			return record, true
+		}
+		if len(fields) < 2 {
+			// Lease written by the pre-token fallback; same process + not held.
+			return record, true
+		}
+		// Same PID but a different instance token (for example wasm workers
+		// sharing a PID): fall through to the platform liveness probe.
 	}
-	return !fallbackLeaseOwnerAlive(pid)
+	if pid == os.Getpid() && len(fields) >= 2 {
+		return record, !fallbackLeaseOwnerAlive(pid)
+	}
+	if pid == os.Getpid() {
+		return record, false
+	}
+	return record, !fallbackLeaseOwnerAlive(pid)
+}
+
+func firstFallbackField(fields []string) string {
+	if len(fields) == 0 {
+		return ""
+	}
+	return fields[0]
 }
 
 func canonicalFallbackLeasePath(path string) string {
@@ -99,7 +151,18 @@ func (l *cacheSessionLease) release() error {
 	fallbackLeaseRegistry.Lock()
 	delete(fallbackLeaseRegistry.held, l.path)
 	fallbackLeaseRegistry.Unlock()
-	removeErr := os.Remove(l.path)
+	var removeErr error
+	if data, readErr := os.ReadFile(l.path); readErr == nil {
+		fields := strings.Fields(string(data))
+		if len(fields) < 2 || fields[1] != fallbackLeaseInstanceToken {
+			// A contender already took over this lease path; do not unlink
+			// its live record.
+			return err
+		}
+		removeErr = os.Remove(l.path)
+	} else if !errors.Is(readErr, os.ErrNotExist) {
+		removeErr = readErr
+	}
 	if err == nil {
 		err = removeErr
 	}

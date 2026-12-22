@@ -3082,11 +3082,11 @@ func TestRangeCacheStartupReapsStaleSessionsButKeepsLive(t *testing.T) {
 		t.Fatal(err)
 	}
 	oldLease := filepath.Join(root, ".rangecache-lease-dead")
-	if err := os.WriteFile(oldLease, []byte("lease"), 0o600); err != nil {
+	if err := os.WriteFile(oldLease, []byte(fmt.Sprintf("%d", os.Getpid())), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	orphanLease := filepath.Join(root, ".rangecache-lease-orphan")
-	if err := os.WriteFile(orphanLease, []byte("orphan"), 0o600); err != nil {
+	if err := os.WriteFile(orphanLease, []byte(fmt.Sprintf("%d", os.Getpid())), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	other, err := newRangeCache(root, 16, 64, 0)
