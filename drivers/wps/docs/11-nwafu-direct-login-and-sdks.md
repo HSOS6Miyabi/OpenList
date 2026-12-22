@@ -49,6 +49,7 @@ NWAFU CAS 生产配置 `captchaSwitch=2` 为滑块拼图验证码（`checkNeedCa
 ## OpenList Go 实现
 
 - `meta.go` 新增 `nwafu_username`、`nwafu_password`(secret)、`nwafu_totp_secret`(secret)；Cookie 可选，未配置 NWAFU 时行为不变。
+- 另新增 WPS 原生邮箱/密码登录（非 NWAFU SSO，`wps_email`/`wps_password`/`wps_email_helper`）；与 NWAFU 同时配置时原生邮箱优先，详见 [13-wps-email-password-login.md](13-wps-email-password-login.md)。
 - `nwafu_login.go` 纯 Go `net/http` 实现上述全流程（AES/TOTP/CSRF/选账号/login/验证），内置滑块预检/求解/401 刷新重试；`nwafu_captcha.go` + `nwafu_captcha_login.go` 为纯 Go 求解器与验证流程；`nwafu_cookie.go` 实现按 domain/path/Secure/expiry 的 cookie jar；`nwafu_relogin.go` 实现重登（共享带滑块的 `nwafuLogin`）。
 - `Init`：无 Cookie + NWAFU 凭据→直接登录；Cookie 失效且 grant_token 失败→完整 NWAFU 重登；运行时 401/userNotLogin/TokenInvalid→一次重登+重试；续期失败→完整重登，指数退避有界。
 - 44 个 NWAFU 测试（42 个离线单测/模拟测试 + 2 个 live 门控），另有 renew/teams 等驱动测试；`go test ./drivers/wps`、`go test -race ./drivers/wps`、`go vet ./drivers/wps` 通过。`nwafu_live_test.go` 由 `WPS_NWAFU_LIVE=1` / `WPS_NWAFU_LIVE_CAPTCHA=1` + 环境变量控制，凭据只从环境变量读取。

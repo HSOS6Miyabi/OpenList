@@ -25,6 +25,7 @@
 - [10-block-multipart-live-protocol.md](10-block-multipart-live-protocol.md)：20MiB 文件真实完成分块上传全链路（门槛、create 响应、分片票、分片 PUT+ETag、merge 请求体、merge 票 XML POST、commit），补全08未恢复的 merge 语义。
 - [11-nwafu-direct-login-and-sdks.md](11-nwafu-direct-login-and-sdks.md)：NWAFU 纯 HTTP 直登（AES 密码 + TOTP + CAS + WPS verify/login）、OpenList 自动重登、Rust/Java SDK 与测试边界。
 - [12-cloud-thumbnails-and-properties.md](12-cloud-thumbnails-and-properties.md)：WPS 原生云缩略图（`/api/v5/files/pic/thumbnail?fileids=…&max_edge=…`，实测 JPEG 256×192 / 64×48 与 `thumbnailNotSupported`）和云属性（metadata/ACL/file_zone，无 EXIF 接口）；纠正 v3/v1 候选、记录原生 `WpsDriveThumbnailProvider`/`clouddoc.getThumbnailV5` 证据与 CloudSync/SDK 落地边界。
+- [13-wps-email-password-login.md](13-wps-email-password-login.md)：WPS 原生邮箱/密码登录（非 NWAFU SSO）：Geetest v4 helper 分发（纯 JS CV、Node + 系统 Chrome/Edge）、`wps_email`/`wps_password`/`wps_email_helper` 配置与优先级、islogin 验证/持久化、运行时 401 与 grant_token 失败的自动重登、live 证据与限制。
 
 ## 证据标记
 

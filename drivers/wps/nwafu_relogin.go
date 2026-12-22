@@ -64,29 +64,42 @@ func wpsResponseAuthExpired(resp *resty.Response) bool {
 	return false
 }
 
-// enableNWAFUAutoRelogin installs a resty retry condition for credential
-// mode: when a runtime API call reports an expired/invalid WPS session, the
-// slice runs a full NWAFU login once, replaces the cookie, and retries the
-// request with the new session. The islogin and grant_token endpoints are
-// handled explicitly by Init and the renewal loop, so they are skipped here.
+// enableNWAFUAutoRelogin is kept for callers/tests that used the original
+// NWAFU-only name. It now enables automatic re-login for either credential
+// mode (native WPS email/password or NWAFU SSO).
 func (d *Wps) enableNWAFUAutoRelogin() {
-	if d.client == nil || !d.hasNWAFUCredentials() {
+	d.enableAutoRelogin()
+}
+
+// enableAutoRelogin installs a resty retry condition for credential mode:
+// when a runtime API call reports an expired/invalid WPS session, the slice
+// runs one full credential login (native WPS email/password when configured,
+// otherwise NWAFU SSO), replaces the cookie, and retries the request with the
+// new session. The islogin and grant_token endpoints are handled explicitly by
+// Init and the renewal loop, so they are skipped here.
+func (d *Wps) enableAutoRelogin() {
+	if d.client == nil || (!d.hasNWAFUCredentials() && !d.hasWPSNativeCredentials()) {
 		return
 	}
 	d.client.SetRetryCount(nwafuWPSAuthRetryCount)
 	d.client.SetRetryWaitTime(nwafuWPSAuthRetryWaitTime)
 	d.client.SetRetryMaxWaitTime(nwafuWPSAuthRetryWaitTime)
-	d.client.AddRetryCondition(d.nwafuAuthRetryCondition)
+	d.client.AddRetryCondition(d.wpsAuthRetryCondition)
 	d.client.OnBeforeRequest(func(_ *resty.Client, r *resty.Request) error {
 		// The Cookie header is resolved again for every attempt, including a
-		// retry that follows a successful NWAFU re-login.
+		// retry that follows a successful credential re-login.
 		r.SetHeader("Cookie", d.cookieHeader())
 		return nil
 	})
 }
 
+// nwafuAuthRetryCondition is kept as an alias for the generic condition.
 func (d *Wps) nwafuAuthRetryCondition(resp *resty.Response, err error) bool {
-	if err != nil || resp == nil || !d.hasNWAFUCredentials() {
+	return d.wpsAuthRetryCondition(resp, err)
+}
+
+func (d *Wps) wpsAuthRetryCondition(resp *resty.Response, err error) bool {
+	if err != nil || resp == nil || (!d.hasNWAFUCredentials() && !d.hasWPSNativeCredentials()) {
 		return false
 	}
 	req := resp.Request
@@ -116,11 +129,24 @@ func (d *Wps) nwafuAuthRetryCondition(resp *resty.Response, err error) bool {
 		loginCtx, cancel = context.WithTimeout(ctx, nwafuLoginAttemptTimeout)
 	}
 	defer cancel()
-	if _, loginErr := d.nwafuLogin(loginCtx); loginErr != nil {
-		log.Warnf("wps: automatic NWAFU re-login after expired WPS session failed: %v", loginErr)
+	// The cookie that produced the failed response is the stale value. Passing
+	// it lets wpsEmailRelogin skip a duplicate browser login if another
+	// goroutine already replaced the session while this request was in flight.
+	staleCookie := ""
+	if req.Header != nil {
+		staleCookie = req.Header.Get("Cookie")
+	}
+	var loginErr error
+	if d.hasWPSNativeCredentials() {
+		_, loginErr = d.wpsEmailRelogin(loginCtx, staleCookie)
+	} else {
+		_, loginErr = d.nwafuLogin(loginCtx)
+	}
+	if loginErr != nil {
+		log.Warnf("wps: automatic %s re-login after expired WPS session failed: %v", d.wpsLoginDisplayMethod(), loginErr)
 		return false
 	}
-	log.Infof("wps: detected expired WPS session (HTTP %d), NWAFU re-login succeeded; retrying %s %s", resp.StatusCode(), req.Method, path)
+	log.Infof("wps: detected expired WPS session (HTTP %d), %s re-login succeeded; retrying %s %s", resp.StatusCode(), d.wpsLoginDisplayMethod(), req.Method, path)
 	return true
 }
 

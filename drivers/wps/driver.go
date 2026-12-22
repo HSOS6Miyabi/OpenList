@@ -31,6 +31,7 @@ type Wps struct {
 	renewDone   chan struct{}
 
 	nwafuMu sync.Mutex
+	emailMu sync.Mutex
 }
 
 var newWpsRestyClient = base.NewRestyClient
@@ -45,9 +46,13 @@ func (d *Wps) GetAddition() driver.Additional {
 
 func (d *Wps) Init(ctx context.Context) error {
 	hasNWAFUCreds := d.hasNWAFUCredentials()
-	if d.cookieHeader() == "" && !hasNWAFUCreds {
+	hasEmailCreds := d.hasWPSNativeCredentials()
+	if d.cookieHeader() == "" && !hasNWAFUCreds && !hasEmailCreds {
 		if d.nwafuCredentialsIncomplete() {
 			return fmt.Errorf("nwafu credentials incomplete: nwafu_username, nwafu_password and nwafu_totp_secret are all required")
+		}
+		if d.wpsEmailCredentialsIncomplete() {
+			return fmt.Errorf("wps email credentials incomplete: wps_email and wps_password are both required")
 		}
 		return fmt.Errorf("cookie is empty")
 	}
@@ -55,8 +60,13 @@ func (d *Wps) Init(ctx context.Context) error {
 	d.client = newWpsRestyClient()
 
 	if d.cookieHeader() == "" {
-		// Credential-only mode: perform the full headless NWAFU SSO login.
-		if _, err := d.nwafuLogin(ctx); err != nil {
+		// Credential-only mode: native WPS email/password login takes precedence
+		// over NWAFU SSO when both are configured (matching CloudSync).
+		if hasEmailCreds {
+			if _, err := d.wpsEmailLogin(ctx); err != nil {
+				return fmt.Errorf("failed to log in with WPS email/password: %w", err)
+			}
+		} else if _, err := d.nwafuLogin(ctx); err != nil {
 			return fmt.Errorf("failed to log in with NWAFU account: %w", err)
 		}
 	}
@@ -71,23 +81,31 @@ func (d *Wps) Init(ctx context.Context) error {
 		// while the session can still be renewed with grant_token.
 		loginErr := fmt.Errorf("failed to check login status, status code: %d, body: %s", resp.StatusCode(), resp.String())
 		renewDelay, renewErr := d.refreshSession(ctx)
-		if renewErr != nil && hasNWAFUCreds {
-			log.Warnf("wps: cookie renewal failed during init: %v; falling back to full NWAFU login", renewErr)
-			loginDelay, nwafuErr := d.nwafuLogin(ctx)
-			if nwafuErr != nil {
-				return fmt.Errorf("%w; failed to renew session: %v; NWAFU login failed: %v", loginErr, renewErr, nwafuErr)
+		if renewErr != nil {
+			switch {
+			case hasEmailCreds:
+				log.Warnf("wps: cookie renewal failed during init: %v; falling back to full WPS email/password login", renewErr)
+				loginDelay, emailErr := d.wpsEmailLogin(ctx)
+				if emailErr != nil {
+					return fmt.Errorf("%w; failed to renew session: %v; WPS email/password login failed: %v", loginErr, renewErr, emailErr)
+				}
+				if err := d.wpsRecheckLoginAfterLogin(ctx, "WPS email/password"); err != nil {
+					return err
+				}
+				renewDelay = loginDelay
+			case hasNWAFUCreds:
+				log.Warnf("wps: cookie renewal failed during init: %v; falling back to full NWAFU login", renewErr)
+				loginDelay, nwafuErr := d.nwafuLogin(ctx)
+				if nwafuErr != nil {
+					return fmt.Errorf("%w; failed to renew session: %v; NWAFU login failed: %v", loginErr, renewErr, nwafuErr)
+				}
+				if err := d.wpsRecheckLoginAfterLogin(ctx, "NWAFU"); err != nil {
+					return err
+				}
+				renewDelay = loginDelay
+			default:
+				return fmt.Errorf("%w; failed to renew session: %v", loginErr, renewErr)
 			}
-			d.login = &loginState{}
-			resp, err = d.request(ctx).SetResult(d.login).Get("https://account.kdocs.cn/api/v3/islogin")
-			if err != nil {
-				return err
-			}
-			if !resp.IsSuccess() || d.login.Result != "ok" {
-				return fmt.Errorf("failed to check login status after NWAFU login, status code: %d, body: %s", resp.StatusCode(), resp.String())
-			}
-			renewDelay = loginDelay
-		} else if renewErr != nil {
-			return fmt.Errorf("%w; failed to renew session: %v", loginErr, renewErr)
 		} else {
 			d.login = &loginState{}
 			resp, err = d.request(ctx).SetResult(d.login).Get("https://account.kdocs.cn/api/v3/islogin")
@@ -98,7 +116,7 @@ func (d *Wps) Init(ctx context.Context) error {
 				return fmt.Errorf("failed to check login status after renewal, status code: %d, body: %s", resp.StatusCode(), resp.String())
 			}
 		}
-		d.enableNWAFUAutoRelogin()
+		d.enableAutoRelogin()
 		d.startRenewal(renewDelay)
 		return nil
 	}
@@ -109,7 +127,13 @@ func (d *Wps) Init(ctx context.Context) error {
 	if err != nil {
 		log.Warnf("wps: failed to renew session during init: %v", err)
 		renewDelay = wpsRenewalInitialRetryDelay
-		if hasNWAFUCreds {
+		if hasEmailCreds {
+			if loginDelay, loginErr := d.wpsEmailLogin(ctx); loginErr != nil {
+				log.Warnf("wps: WPS email/password login during init failed: %v", loginErr)
+			} else {
+				renewDelay = loginDelay
+			}
+		} else if hasNWAFUCreds {
 			if loginDelay, loginErr := d.nwafuLogin(ctx); loginErr != nil {
 				log.Warnf("wps: NWAFU login during init failed: %v", loginErr)
 			} else {
@@ -117,7 +141,7 @@ func (d *Wps) Init(ctx context.Context) error {
 			}
 		}
 	}
-	d.enableNWAFUAutoRelogin()
+	d.enableAutoRelogin()
 	d.startRenewal(renewDelay)
 	return nil
 }

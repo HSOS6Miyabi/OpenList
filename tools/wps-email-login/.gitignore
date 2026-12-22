@@ -1,0 +1,14 @@
+# The repository root ignores *.json and *.exe globally. Re-include the
+# helper's runtime metadata and verify-only JSON files so the bundled
+# playwright-core copy (and an optional standalone helper executable) can be
+# tracked together with wps-email-login.mjs.
+!package.json
+!package-lock.json
+!node_modules/playwright-core/**/*.json
+!wps-email-login-helper.exe
+!wps-email-login.exe
+
+# Local runtime outputs; never commit cookies or captcha captures.
+cookie*.txt
+captures/
+artifacts/

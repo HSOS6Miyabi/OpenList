@@ -7,9 +7,14 @@ import (
 
 type Addition struct {
 	driver.RootPath
-	Cookie   string `json:"cookie" help:"Optional WPS Cookie header. Required when NWAFU credentials are not configured. When NWAFU credentials are set, a missing or expired Cookie is renewed automatically with a full NWAFU SSO login."`
+	Cookie   string `json:"cookie" help:"Optional WPS Cookie header. Required when neither WPS email/password nor NWAFU credentials are configured. With credentials configured, a missing or expired Cookie is renewed automatically (native WPS email/password login takes precedence over NWAFU SSO when both are set)."`
 	Mode     string `json:"mode" type:"select" options:"Personal,Business" default:"Personal"`
 	CustomUA string `json:"custom_ua"`
+
+	WPSEmail       string `json:"wps_email" help:"WPS native account email (or phone). Fill together with wps_password to sign in through the official WPS account login and to re-login automatically when the WPS session expires. Native email/password login takes precedence over NWAFU SSO when both are configured."`
+	WPSPassword    string `json:"wps_password" secret:"true" help:"WPS native account password. Passed only to the local WPS email login helper through the WPS_PASSWORD environment variable; never logged."`
+	WPSEmailHelper string `json:"wps_email_helper" help:"Optional path to the WPS email login helper (wps-email-login-helper.exe or wps-email-login.mjs), or its directory. Defaults to OPENLIST_WPS_EMAIL_HELPER / WPS_EMAIL_HELPER / WPS_EMAIL_HELPER_DIR, then tools/wps-email-login next to the OpenList executable or working directory. The helper needs system Chrome/Edge (and Node.js >= 20 only when using the .mjs helper)."`
+	WPSEmailHeaded bool   `json:"wps_email_headed" type:"bool" default:"false" help:"Run the WPS email login browser in headed mode. By default the helper runs headless and automatically retries with a visible browser if headless is challenged."`
 
 	NWAFUUsername   string `json:"nwafu_username" help:"NWAFU campus username (student/staff number). Fill together with nwafu_password and nwafu_totp_secret to enable headless direct NWAFU login and automatic re-login when the WPS Cookie is missing or expires."`
 	NWAFUPassword   string `json:"nwafu_password" secret:"true" help:"NWAFU campus password. Used only for the headless official NWAFU SSO login; never sent to WPS."`

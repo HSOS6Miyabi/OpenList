@@ -1,0 +1,111 @@
+# WPS native email/password login helper
+
+This directory contains the distributable helper used by the OpenList WPS
+driver (`drivers/wps`) for **native WPS account email/password login**
+(`account.wps.cn/v1/accountlogin`). It is an alternative to the pure-Go NWAFU
+SSO login: it signs in with the WPS account email and password instead of the
+campus account, and WPS may present a Geetest v4 slide captcha for it.
+
+WPS generates the Geetest `w` token with the login page's own JavaScript, so
+this helper drives the installed Chrome/Edge through `playwright-core`, reads
+the captcha images from the page canvas, solves the slide locally with a small
+pure-JavaScript CV routine and performs the drag. Everything after the helper
+returns the session cookie is ordinary HTTPS handled by the OpenList driver:
+`islogin` verification, `grant_token` renewal, persistence and automatic
+re-login.
+
+## Requirements
+
+- **Node.js >= 20** (`node` in `PATH`, or set `WPS_NODE` to the executable).
+- **Google Chrome or Microsoft Edge** installed in its standard location
+  (or set `WPS_BROWSER_PATH`).
+- No Python, Pillow, numpy, Playwright browser download or cloud API is
+  required. `node_modules/playwright-core` is included; the helper launches
+  the system browser.
+
+## Usage
+
+```powershell
+$env:WPS_EMAIL = '<wps account email>'
+$env:WPS_PASSWORD = '<wps account password>'
+node .\wps-email-login.mjs --cookie-out .\cookie.txt
+```
+
+- Default mode is headless Chrome/Edge. If the headless attempt is challenged
+  or fails, the helper automatically retries once with a visible browser.
+  Pass `--headed` (or set `WPS_HEADLESS=0`) to start headed.
+- On success stdout is **one JSON object**:
+  `{"result":"ok","email":"...","userid":1662033382,"loginmode":"email:n***o@nwafu.edu.cn","cookie_bytes":1400}`.
+- Diagnostics (CV scores, drag offsets, retry state) go to **stderr**. The raw
+  password, cookie values and tokens are never printed.
+- `--cookie-out PATH` atomically writes the raw `Cookie` header value (all
+  `.wps.cn` cookies joined with `; `, no trailing newline).
+- Exit code is non-zero on failure.
+
+### Options
+
+| option / env | meaning |
+|---|---|
+| `WPS_EMAIL`, `WPS_PASSWORD` | required account credentials (passed via environment) |
+| `--cookie-out PATH` | write the raw `Cookie` header value to PATH |
+| `--headed` / `WPS_HEADLESS=0` | start with a visible Chrome/Edge window |
+| `--keep-browser` | leave the browser open for debugging |
+| `--timeout-ms N` | wait for captcha/login before failure (default 45000) |
+| `--json` | accepted; stdout is always one JSON summary line |
+| `WPS_BROWSER_PATH` | explicit Chrome/Edge executable |
+| `WPS_NODE` | explicit Node.js executable when OpenList launches the `.mjs` helper |
+| `WPS_DRAG_DX` | debug: skip CV and drag this CSS pixel offset |
+
+## How OpenList uses it
+
+The WPS driver invokes the helper as a subprocess with `WPS_EMAIL` and
+`WPS_PASSWORD` in the environment (never in argv), an isolated temp
+`--cookie-out` path, and a bounded timeout. It reads and validates the cookie
+file, verifies the session with `account.kdocs.cn/api/v3/islogin`, then
+persists the cookie exactly like a manually supplied one.
+
+Helper discovery order (`drivers/wps/wps_email_login.go`):
+
+1. `wps_email_helper` driver field (helper file or its directory);
+2. `OPENLIST_WPS_EMAIL_HELPER`, `WPS_EMAIL_HELPER`, or `WPS_EMAIL_HELPER_DIR`;
+3. `tools/wps-email-login/` next to the OpenList executable, then next to the
+   working directory (and the repository layout `tools/wps-email-login` from a
+   package subdirectory).
+
+Inside a helper directory, a standalone `wps-email-login-helper.exe` /
+`wps-email-login.exe` is preferred over `wps-email-login.mjs`. Node scripts are
+run with `node` (or `WPS_NODE`).
+
+Credentials can be configured with the `wps_email` / `wps_password` driver
+fields or, as an environment fallback, `WPS_EMAIL` / `WPS_PASSWORD`.
+`wps_email_headed=true` passes `--headed`. One helper invocation contains the
+helper's own headless + headed fallback; the driver does not add unbounded
+retries. `wps_email_helper` and the credentials are documented in
+`drivers/wps/docs/13-wps-email-password-login.md`.
+
+## Files
+
+- `wps-email-login.mjs` — helper entry point (pure-JS CV, SHA-256
+  `ECF4F80B86C07C8575FC6A259370F8D5A7E0C21AE3FB1B14FEDB675559593CC6`).
+- `node_modules/playwright-core/` — runtime dependency (Apache-2.0).
+- `package.json`, `package-lock.json` — dependency pin (`playwright-core`
+  1.66.1).
+- `spec.md` — captured WPS native login protocol and reverse-engineering
+  notes; contains no real password or cookie values.
+
+At runtime the helper may create `captures/run-*/` (captcha images and `offset.json` for CV
+debugging) and `captures/timeout-*.png` under this directory. They are ignored by
+`.gitignore`, contain no credentials or cookies, and can be deleted at any time.
+
+## Known limits
+
+- Targets the Geetest v4 slide challenge observed for WPS native login. A
+  different captcha type or a changed page layout may make the helper fail
+  with diagnostics on stderr (to be retried later; avoid rapid repeated logins
+  because WPS risk controls may challenge them).
+- Requires a local desktop/browser: the helper cannot run in a browserless
+  minimal container. `--headed` / `WPS_HEADLESS=0` is the fallback when
+  headless is challenged.
+- The helper writes the raw cookie only to `--cookie-out`; temporary files and
+  the browser profile are ephemeral. Do not commit generated cookies or
+  captures.

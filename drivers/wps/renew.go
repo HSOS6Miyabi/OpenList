@@ -211,12 +211,29 @@ func (d *Wps) renewalLoop(ctx context.Context, done chan struct{}, delay time.Du
 			return
 		case <-timer.C:
 		}
+		beforeRenewalCookie := d.cookieHeader()
 		nextDelay, err := d.refreshSession(ctx)
 		if ctx.Err() != nil {
 			return
 		}
 		if err != nil {
-			if d.hasNWAFUCredentials() {
+			if d.hasWPSNativeCredentials() {
+				// The grant_token refresh failed (or the session is invalid).
+				// Native email/password credential mode recovers by running the
+				// helper once and replaying the full login.
+				log.Warnf("wps: failed to renew session: %v; attempting full WPS email/password re-login", err)
+				loginDelay, loginErr := d.wpsEmailRelogin(ctx, beforeRenewalCookie)
+				if ctx.Err() != nil {
+					return
+				}
+				if loginErr == nil {
+					log.Infof("wps: WPS email/password re-login after renewal failure succeeded; next renewal in %s", loginDelay)
+					retryDelay = wpsRenewalInitialRetryDelay
+					timer.Reset(loginDelay)
+					continue
+				}
+				log.Warnf("wps: WPS email/password re-login failed: %v; retrying in %s", loginErr, retryDelay)
+			} else if d.hasNWAFUCredentials() {
 				// The grant_token refresh failed (or the session is invalid).
 				// Credential mode recovers by replaying the complete NWAFU SSO
 				// login instead of only retrying the refresh request.
