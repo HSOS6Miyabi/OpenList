@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	stdpath "path"
@@ -1336,5 +1337,94 @@ func TestVFSSyncDuringRenameUploadsToNewPath(t *testing.T) {
 	mb.mu.Unlock()
 	if newContent != "NEW2e" || oldExists {
 		t.Fatalf("post-rename backend: new.txt=%q oldExists=%v", newContent, oldExists)
+	}
+}
+
+type blockingCreateBackend struct {
+	*memBackend
+	once    sync.Once
+	started chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingCreateBackend) Create(ctx context.Context, rel string, r io.Reader, size int64, modTime time.Time, overwrite bool) error {
+	if rel == "upload.bin" {
+		b.once.Do(func() {
+			close(b.started)
+			<-b.release
+		})
+	}
+	return b.memBackend.Create(ctx, rel, r, size, modTime, overwrite)
+}
+
+func TestVFSReadsProceedWhileAnotherUploadIsBlocked(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["other.txt"] = []byte("read me")
+	bb := &blockingCreateBackend{memBackend: mb, started: make(chan struct{}), release: make(chan struct{})}
+	v, err := NewVFS(bb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	// Warm metadata and make sure the upload is genuinely in progress.
+	if _, err := v.Stat("/other.txt"); err != nil {
+		t.Fatal(err)
+	}
+	upload, err := v.OpenFile("/upload.bin", os.O_CREATE|os.O_RDWR, 0o666)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := upload.Write([]byte("payload")); err != nil {
+		t.Fatal(err)
+	}
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- upload.Close() }()
+	select {
+	case <-bb.started:
+	case <-time.After(5 * time.Second):
+		close(bb.release)
+		t.Fatal("upload did not reach backend")
+	}
+	opDone := make(chan error, 1)
+	go func() {
+		if st, err := v.Stat("/other.txt"); err != nil || st.Size() != int64(len("read me")) {
+			opDone <- fmt.Errorf("stat: %v, %v", st, err)
+			return
+		}
+		f, err := v.OpenFile("/other.txt", os.O_RDONLY, 0)
+		if err != nil {
+			opDone <- err
+			return
+		}
+		data, err := io.ReadAll(f)
+		_ = f.Close()
+		if err != nil || string(data) != "read me" {
+			opDone <- fmt.Errorf("read = %q, %v", data, err)
+			return
+		}
+		opDone <- nil
+	}()
+	blocked := false
+	var opErr error
+	select {
+	case opErr = <-opDone:
+	case <-time.After(500 * time.Millisecond):
+		blocked = true
+	}
+	close(bb.release)
+	if err := <-closeDone; err != nil {
+		t.Fatalf("upload close: %v", err)
+	}
+	if blocked {
+		t.Fatal("metadata/read operations on another file were blocked by an in-flight upload")
+	}
+	if opErr != nil {
+		t.Fatal(opErr)
+	}
+	mb.mu.Lock()
+	uploaded := string(mb.files["upload.bin"])
+	mb.mu.Unlock()
+	if uploaded != "payload" {
+		t.Fatalf("uploaded data = %q", uploaded)
 	}
 }

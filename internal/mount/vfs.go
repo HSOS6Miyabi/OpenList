@@ -81,7 +81,7 @@ type VFS struct {
 
 	rangeCache *rangeCache
 
-	writeMu sync.Mutex
+	writeMu sync.RWMutex
 	writes  map[string]*writeSession
 
 	closeOnce sync.Once
@@ -337,10 +337,10 @@ func (v *VFS) listDir(ctx context.Context, rel string) ([]Entry, error) {
 // writes must be visible even before WinFsp dispatches the final Close callback
 // that uploads them to the backend.
 func (v *VFS) sessionEntry(rel string) (Entry, bool) {
-	v.writeMu.Lock()
+	v.writeMu.RLock()
 	s := v.writes[rel]
 	if s == nil {
-		v.writeMu.Unlock()
+		v.writeMu.RUnlock()
 		return Entry{}, false
 	}
 	s.mu.Lock()
@@ -350,7 +350,7 @@ func (v *VFS) sessionEntry(rel string) (Entry, bool) {
 		st, err = s.f.Stat()
 	}
 	s.mu.Unlock()
-	v.writeMu.Unlock()
+	v.writeMu.RUnlock()
 	if err != nil || st == nil {
 		return Entry{}, false
 	}
@@ -361,9 +361,9 @@ func (v *VFS) sessionEntry(rel string) (Entry, bool) {
 // backend listing may be shared from the metadata cache, so the overlay always
 // allocates a fresh slice.
 func (v *VFS) overlayActiveWrites(rel string, entries []Entry) []Entry {
-	v.writeMu.Lock()
+	v.writeMu.RLock()
 	if len(v.writes) == 0 {
-		v.writeMu.Unlock()
+		v.writeMu.RUnlock()
 		return entries
 	}
 	out := append([]Entry(nil), entries...)
@@ -396,7 +396,7 @@ func (v *VFS) overlayActiveWrites(rel string, entries []Entry) []Entry {
 		}
 		changed = true
 	}
-	v.writeMu.Unlock()
+	v.writeMu.RUnlock()
 	if changed {
 		sort.Slice(out, func(i, j int) bool { return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name) })
 	}
@@ -941,7 +941,11 @@ func (v *VFS) OpenFile(name string, flag int, perm os.FileMode) (File, error) {
 		return &vfsFile{v: v, rel: actual, entry: e, info: info, allowRead: allowRead, allowWrite: allowWrite, appendMode: flag&os.O_APPEND != 0, session: s}, nil
 	}
 	info := v.infoFor(actual, e)
-	if s := v.retainWriteSession(actual); s != nil {
+	var activeSession *writeSession
+	if _, ok := v.sessionEntry(actual); ok {
+		activeSession = v.retainWriteSession(actual)
+	}
+	if s := activeSession; s != nil {
 		s.mu.Lock()
 		var st os.FileInfo
 		serr := os.ErrClosed
@@ -1014,20 +1018,35 @@ func (v *VFS) discardSessionLocked(s *writeSession) {
 }
 
 func (v *VFS) releaseWrite(s *writeSession, upload bool) error {
+	var upErr error
+	if upload {
+		// Hold only a shared lock during the backend upload so reads and
+		// metadata operations on other paths do not wait for network I/O.
+		// Rename/Remove/Close take the exclusive lock and therefore still
+		// serialize against this upload.
+		v.writeMu.RLock()
+		s.mu.Lock()
+		if !s.discarded {
+			upErr = s.syncLocked()
+		}
+		s.mu.Unlock()
+		v.writeMu.RUnlock()
+	}
 	v.writeMu.Lock()
 	defer v.writeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var upErr error
-	if upload && !s.discarded {
-		upErr = s.syncLocked()
+	if upload && !s.dirty && s.f != nil {
+		// Another concurrent flush (for example a rename) completed the
+		// upload while we were between the shared and exclusive lock.
+		upErr = nil
 	}
 	s.refs--
 	if s.discarded {
 		return upErr
 	}
 	if s.refs <= 0 {
-		if upload && upErr != nil {
+		if upload && upErr != nil && s.dirty {
 			// Keep the staging file and session (with zero active handles) so
 			// that a later open/Sync can retry the upload. Windows' gofs Close
 			// ignores the error returned here, so dropping the only copy would
@@ -1131,7 +1150,11 @@ func (f *vfsFile) refreshReadMetadataLocked() {
 	// If another handle is staging writes for this path, read through its
 	// session so the reader sees in-progress data instead of pairing a live
 	// size with stale backend bytes.
-	if s := f.v.retainWriteSession(actual); s != nil {
+	var s *writeSession
+	if _, ok := f.v.sessionEntry(actual); ok {
+		s = f.v.retainWriteSession(actual)
+	}
+	if s != nil {
 		s.mu.Lock()
 		var st os.FileInfo
 		var serr error
@@ -1390,11 +1413,11 @@ func (f *vfsFile) Sync() error {
 	if f.session == nil {
 		return nil
 	}
-	// Serialize flushes with rename/remove, which hold writeMu while they
-	// upload and then rebind session paths. Otherwise Sync could upload to
-	// the old path between the backend move and the session rebind.
-	f.v.writeMu.Lock()
-	defer f.v.writeMu.Unlock()
+	// Serialize flushes with rename/remove (exclusive writeMu) while allowing
+	// unrelated reads and concurrent uploads (shared RLock). Otherwise Sync
+	// could upload to the old path between the backend move and rebind.
+	f.v.writeMu.RLock()
+	defer f.v.writeMu.RUnlock()
 	s := f.session
 	s.mu.Lock()
 	defer s.mu.Unlock()
