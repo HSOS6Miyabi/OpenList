@@ -92,12 +92,13 @@ type rangeCache struct {
 	// before deleting the session directory.
 	readWG sync.WaitGroup
 
-	closeOnce      sync.Once
-	closeCleanupMu sync.Mutex
-	closeErr       error
-	removeDir      func(string) error
-	lease          *cacheSessionLease
-	leasePath      string
+	closeOnce        sync.Once
+	closeCleanupMu   sync.Mutex
+	closeErr         error
+	removeDir        func(string) error
+	lease            *cacheSessionLease
+	leasePath        string
+	leaseCleanupPath string
 
 	fileSeq atomic.Uint64
 
@@ -629,18 +630,28 @@ func (c *rangeCache) Close() error {
 		}
 		c.retainedFiles = 0
 		c.mu.Unlock()
+		var leaseErr error
+		var removesFile bool
 		if c.lease != nil {
-			removesFile := c.lease.releaseRemovesFile()
-			_ = c.lease.release()
+			removesFile = c.lease.releaseRemovesFile()
+			leaseErr = c.lease.release()
 			c.lease = nil
-			if c.leasePath != "" {
-				if !removesFile {
-					_ = os.Remove(c.leasePath)
-				}
-				c.leasePath = ""
-			}
 		}
-		c.closeErr = c.removeSessionDir()
+		if c.leasePath != "" {
+			if removesFile {
+				if leaseErr != nil {
+					if rmErr := os.Remove(c.leasePath); rmErr == nil || errors.Is(rmErr, os.ErrNotExist) {
+						leaseErr = nil
+					} else {
+						c.leaseCleanupPath = c.leasePath
+					}
+				}
+			} else {
+				_ = os.Remove(c.leasePath)
+			}
+			c.leasePath = ""
+		}
+		c.closeErr = errors.Join(leaseErr, c.removeSessionDir())
 	})
 	c.closeCleanupMu.Lock()
 	defer c.closeCleanupMu.Unlock()
@@ -648,7 +659,18 @@ func (c *rangeCache) Close() error {
 		// A transient failure (for example a Windows directory handle) must
 		// not latch the session-directory leak forever; retry removal on later
 		// Close calls.
-		c.closeErr = c.removeSessionDir()
+		var errs []error
+		if c.leaseCleanupPath != "" {
+			if err := os.Remove(c.leaseCleanupPath); err == nil || errors.Is(err, os.ErrNotExist) {
+				c.leaseCleanupPath = ""
+			} else {
+				errs = append(errs, err)
+			}
+		}
+		if err := c.removeSessionDir(); err != nil {
+			errs = append(errs, err)
+		}
+		c.closeErr = errors.Join(errs...)
 	}
 	return c.closeErr
 }
