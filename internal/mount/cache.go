@@ -804,9 +804,7 @@ func (c *rangeCache) acquireBlock(hash string, size, blockIdx, want int64, fetch
 	}
 	ks, stale := c.keyForReadLocked(hash, size, now)
 	if existing := ks.blocks[blockIdx]; existing != nil {
-		validLength := existing.length == want ||
-			(size == math.MaxInt64 && existing.length > 0 && existing.length < want)
-		if validLength && (c.maxAge <= 0 || now.Sub(existing.cachedAt) < c.maxAge) {
+		if c.validBlockEntry(existing, want, size, now) {
 			existing.pins++
 			existing.lastUsed = now
 			if existing.lruElem != nil {
@@ -839,6 +837,19 @@ func (c *rangeCache) acquireBlock(hash string, size, blockIdx, want int64, fetch
 	}
 	c.mu.Unlock()
 	return nil, fl, stale, nil
+}
+
+// validBlockEntry reports whether a cached block can satisfy the nominal
+// block length. For unknown-size reads a shorter non-empty entry is a cached
+// terminal block and remains valid for requests inside its prefix.
+func (c *rangeCache) validBlockEntry(e *rangeBlockEntry, want, size int64, now time.Time) bool {
+	if e == nil || (c.maxAge > 0 && now.Sub(e.cachedAt) >= c.maxAge) {
+		return false
+	}
+	if e.length == want {
+		return true
+	}
+	return size == math.MaxInt64 && e.length > 0 && e.length < want
 }
 
 // readBlock serves the part of one block described by blockOff and dst from
@@ -1143,7 +1154,7 @@ func (c *rangeCache) commitBlock(fl *rangeBlockFlight, data []byte) {
 		}
 	}
 	if old := ks.blocks[fl.block]; old != nil {
-		if old.length == fl.want && (c.maxAge <= 0 || now.Sub(old.cachedAt) < c.maxAge) {
+		if c.validBlockEntry(old, fl.want, fl.size, now) {
 			// Another flight already admitted a valid block for this index.
 			c.mu.Unlock()
 			c.discardUnadmitted(final, dataLen)
@@ -1278,7 +1289,21 @@ func (c *rangeCache) schedulePrefetch(hash string, size, after, readAhead int64,
 		return
 	}
 	gen := ks.gen
+	terminalBlock := int64(-1)
+	for idx, e := range ks.blocks {
+		if idx > terminalBlock && e.length > 0 && e.length < rangeBlockLength(size, idx, c.blockSize) &&
+			(c.maxAge <= 0 || now.Sub(e.cachedAt) < c.maxAge) {
+			terminalBlock = idx
+		}
+	}
+	if terminalBlock >= 0 && firstBlock > terminalBlock {
+		c.mu.Unlock()
+		return
+	}
 	for b := firstBlock; b <= lastBlock; b++ {
+		if terminalBlock >= 0 && b > terminalBlock {
+			break
+		}
 		blockLen := rangeBlockLength(size, b, c.blockSize)
 		if c.maxSize > 0 && blockLen > c.maxSize {
 			// Blocks larger than the whole cache budget are never admitted
@@ -1286,7 +1311,7 @@ func (c *rangeCache) schedulePrefetch(hash string, size, after, readAhead int64,
 			continue
 		}
 		if e := ks.blocks[b]; e != nil {
-			if e.length == blockLen && (c.maxAge <= 0 || now.Sub(e.cachedAt) < c.maxAge) {
+			if c.validBlockEntry(e, blockLen, size, now) {
 				continue
 			}
 		}
@@ -1356,7 +1381,7 @@ func (c *rangeCache) runPrefetch(task rangePrefetchTask) {
 		return
 	}
 	if e := task.ks.blocks[task.block]; e != nil {
-		if e.length == want && (c.maxAge <= 0 || now.Sub(e.cachedAt) < c.maxAge) {
+		if c.validBlockEntry(e, want, task.size, now) {
 			// A hit for read-ahead counts as a use for LRU purposes.
 			e.lastUsed = now
 			if e.lruElem != nil {
