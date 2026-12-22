@@ -57,6 +57,7 @@ func normalizeWindowsFinalPath(path string) string {
 // normalizeWindowsLocalAdminShare maps local admin-share spellings such as
 // \\localhost\D$\dir back to D:\dir so overlap checks compare the same volume.
 func normalizeWindowsLocalAdminShare(path string) string {
+	path = normalizeWindowsUNCAuthority(path)
 	lower := strings.ToLower(path)
 	prefixes := []string{`\\localhost\`, `\\127.0.0.1\`}
 	if host, err := os.Hostname(); err == nil && host != "" {
@@ -100,4 +101,37 @@ func normalizeWindowsLocalAdminShare(path string) string {
 		}
 	}
 	return path
+}
+
+func normalizeWindowsUNCAuthority(path string) string {
+	if !strings.HasPrefix(path, `\\`) || strings.HasPrefix(path, `\\?\`) || strings.HasPrefix(path, `\\.\`) {
+		return path
+	}
+	rest := path[2:]
+	slash := strings.IndexByte(rest, '\\')
+	if slash <= 0 {
+		return path
+	}
+	authority := rest[:slash]
+	bracket := ""
+	if strings.HasSuffix(authority, "]") {
+		bracket = "]"
+		authority = authority[:len(authority)-1]
+	}
+	if pct := strings.LastIndexByte(authority, '%'); pct >= 0 && pct+1 < len(authority) {
+		scope := authority[pct+1:]
+		allDigits := true
+		for i := 0; i < len(scope); i++ {
+			if scope[i] < '0' || scope[i] > '9' {
+				allDigits = false
+				break
+			}
+		}
+		if allDigits {
+			if n, err := strconv.ParseUint(scope, 10, 32); err == nil {
+				authority = authority[:pct+1] + strconv.FormatUint(n, 10)
+			}
+		}
+	}
+	return `\\` + authority + bracket + rest[slash:]
 }
