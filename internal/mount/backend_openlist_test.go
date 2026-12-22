@@ -367,6 +367,45 @@ func TestLimitedReadCloserBoundsUnknownSizeOverread(t *testing.T) {
 	}
 }
 
+type countingGetDriver struct {
+	*local.Local
+	gets atomic.Int32
+}
+
+func (d *countingGetDriver) Get(ctx context.Context, path string) (model.Obj, error) {
+	d.gets.Add(1)
+	return d.Local.Get(ctx, path)
+}
+
+func TestOpenRangeReusesResolvedObjectForLink(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "count.txt"), []byte("abcdefgh"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	backend := loadLocalTestStorage(t, root)
+	localDriver, ok := backend.storage.(*local.Local)
+	if !ok {
+		t.Fatal("unexpected local test driver type")
+	}
+	counted := &countingGetDriver{Local: localDriver}
+	b := NewOpenListBackend(counted, "/")
+	rc, err := b.OpenRange(context.Background(), "count.txt", 2, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(rc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rc.Close()
+	if string(data) != "cdef" {
+		t.Fatalf("OpenRange data = %q", data)
+	}
+	if got := counted.gets.Load(); got != 1 {
+		t.Fatalf("Get calls for one OpenRange = %d, want 1 (duplicate GetUnwrap removed)", got)
+	}
+}
+
 func TestOpenListBackendVFSLocalWritesAndRenameReplacement(t *testing.T) {
 	root := t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "edit.txt"), []byte("hello world"), 0o600); err != nil {

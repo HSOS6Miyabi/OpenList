@@ -199,7 +199,7 @@ func (b *OpenListBackend) OpenRange(ctx context.Context, rel string, offset, len
 			length = size - offset
 		}
 	}
-	link, _, err := op.Link(ctx, b.storage, full, model.LinkArgs{})
+	link, _, err := op.LinkWithObj(ctx, b.storage, full, model.LinkArgs{}, obj)
 	if err != nil {
 		return nil, mapBackendError(err)
 	}

@@ -234,6 +234,19 @@ var linkG = singleflight.Group[*objWithLink]{}
 
 // Link get link, if is an url. should have an expiry time
 func Link(ctx context.Context, storage driver.Driver, path string, args model.LinkArgs) (*model.Link, model.Obj, error) {
+	return linkWithObj(ctx, storage, path, args, nil)
+}
+
+// LinkWithObj is Link with an already resolved object. Callers that have just
+// fetched the object (for range validation) can pass it here so a link-cache
+// miss does not perform the same GetUnwrap lookup a second time. The object is
+// only a lookup hint: cached links still keep their original admission
+// semantics, and validation of file type still happens before linking.
+func LinkWithObj(ctx context.Context, storage driver.Driver, path string, args model.LinkArgs, resolved model.Obj) (*model.Link, model.Obj, error) {
+	return linkWithObj(ctx, storage, path, args, resolved)
+}
+
+func linkWithObj(ctx context.Context, storage driver.Driver, path string, args model.LinkArgs, resolved model.Obj) (*model.Link, model.Obj, error) {
 	if storage.Config().CheckStatus && storage.GetStorage().Status != WORK {
 		return nil, nil, errors.WithMessagef(errs.StorageNotInit, "storage status: %s", storage.GetStorage().Status)
 	}
@@ -260,9 +273,13 @@ func Link(ctx context.Context, storage driver.Driver, path string, args model.Li
 	}
 
 	fn := func() (*objWithLink, error) {
-		file, err := GetUnwrap(ctx, storage, path)
-		if err != nil {
-			return nil, errors.WithMessage(err, "failed to get file")
+		file := resolved
+		if file == nil {
+			var err error
+			file, err = GetUnwrap(ctx, storage, path)
+			if err != nil {
+				return nil, errors.WithMessage(err, "failed to get file")
+			}
 		}
 		if file.IsDir() {
 			return nil, errors.WithStack(errs.NotFile)
