@@ -23,6 +23,16 @@
 
 **2026-12-22 10:49–10:51 最终复核**：CAS 风控冷却后，Rust SDK NWAFU 示例直登成功；CloudSync release `wps-inspect` 在无 Cookie、仅配置环境凭据时自动登录成功，并在故意提供失效 Cookie 时自动完成完整 NWAFU 重登后成功；Java SDK `NwafuLoginExample` 也直登成功（`userId=1662033382`, `Spaces=4`）。Go/Java/Rust 三条直登路径均完成 live 验证。
 
+## 可分发的 NWAFU 滑块验证码自动识别（2026-12-22 补充）
+
+NWAFU CAS 生产配置 `captchaSwitch=2` 为滑块拼图验证码（`checkNeedCaptcha.htl` 可能因失败次数返回 `isNeed:true`）。CloudSync 已在 `sdk/rust/src/captcha.rs` 实现纯 Rust、自包含的自动识别并集成到 `auth::nwafu`：
+
+- 流程：`GET common/toSliderCaptcha.htl` → `GET common/openSliderCaptcha.htl`（返回 `bigImage`/`smallImage`/`tagWidth`/`yHeight`）→ 离线定位目标 x 并生成 19–22 点拟人轨迹 → `POST common/verifySliderCaptcha.htl`（`sign=encryptPassword(JSON.stringify({canvasLength,moveLength,tracks}), safeSecure)`，`safeSecure` 为 smallImage base64 解码后末 16 个 atob 字符；AES-128-CBC/PKCS7，随机16字符 IV + 64字符前缀）→ `errorCode:1` 后同会话重新解析轮换后的 `execution`/`pwdEncryptSalt` 再提交正确密码。
+- 算法：alpha 轮廓/白色描边一维相关峰定位，不依赖浏览器、云 API 或模型；`moveLength = x0 * 280 / bigImageNaturalWidth`；等待 `sum(tracks[].c)` 后验证。
+- 分发：`nwafu-captcha.exe`（`--open-json <challenge.json|->` 或 `--big <jpg> --small <png>`，输出 target/moveLength/tracks/payload/sign/waitMs）已随 CloudSync 安装包分发。Go/OpenList 与 Java SDK 当前内置流程尚未自动调用该 CLI/移植该逻辑；CAS 要求滑块时仍可能返回验证码错误，可直接调用此 CLI 或按同一协议移植。
+- 证据：Python 同协议原型与 Rust SDK 均真实验证 `verifySliderCaptcha` 返回 `{"errorCode":1,"errorMsg":"success"}`；Rust 强制滑块 trace 后继续完成正确密码 + TOTP 登录（`user_id=1662033382`）。3 组真实图片夹具 + 5 项测试通过；仓库只含图片/签名，不含 Cookie/凭据。
+- 边界：`captchaSwitch=1` 的 80×30 字符图形 OCR 尚未实现（当前生产为滑块）；设计参考 `nju-unified-auth`（MIT）的轨迹形状与加密调用顺序，独立实现，NOTICE 见 `CloudSync/sdk/captcha/NOTICE.md`。
+
 ## OpenList Go 实现
 
 - `meta.go` 新增 `nwafu_username`、`nwafu_password`(secret)、`nwafu_totp_secret`(secret)；Cookie 可选，未配置 NWAFU 时行为不变。
