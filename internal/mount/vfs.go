@@ -51,6 +51,8 @@ type attrCacheEntry struct {
 type dirCacheEntry struct {
 	entries []Entry
 	expires time.Time
+	exact   map[string]int
+	folded  map[string][]int
 }
 
 // VFS is the in-process filesystem exposed to WinFsp. It provides:
@@ -329,6 +331,41 @@ func (v *VFS) cachedDir(rel string) ([]Entry, bool) {
 	return d.entries, true
 }
 
+// cachedDirCandidate resolves one leaf from a live parent directory cache
+// without a linear scan. It preserves exact-case preference and falls back to
+// EqualFold groups for Unicode case variants.
+func (v *VFS) cachedDirCandidate(rel, base string) (Entry, bool) {
+	if v.opts.DirCacheTime <= 0 {
+		return Entry{}, false
+	}
+	v.metaMu.RLock()
+	d, ok := v.dirs[rel]
+	if !ok || time.Now().After(d.expires) {
+		v.metaMu.RUnlock()
+		return Entry{}, false
+	}
+	if i, ok := d.exact[base]; ok {
+		e := d.entries[i]
+		v.metaMu.RUnlock()
+		return e, true
+	}
+	for _, i := range d.folded[strings.ToLower(base)] {
+		if e := d.entries[i]; strings.EqualFold(e.Name, base) {
+			v.metaMu.RUnlock()
+			return e, true
+		}
+	}
+	v.metaMu.RUnlock()
+	return Entry{}, false
+}
+
+func (v *VFS) hasActiveWriteSessions() bool {
+	v.writeMu.RLock()
+	active := len(v.writes) > 0
+	v.writeMu.RUnlock()
+	return active
+}
+
 func (v *VFS) storeDir(rel string, entries []Entry, epoch uint64) {
 	now := time.Now()
 	if v.opts.DirCacheTime > 0 {
@@ -340,7 +377,14 @@ func (v *VFS) storeDir(rel string, entries []Entry, epoch uint64) {
 			v.metaMu.Unlock()
 			return
 		}
-		v.dirs[rel] = dirCacheEntry{entries: cp, expires: expires}
+		exact := make(map[string]int, len(cp))
+		folded := make(map[string][]int, len(cp))
+		for i, e := range cp {
+			exact[e.Name] = i
+			key := strings.ToLower(e.Name)
+			folded[key] = append(folded[key], i)
+		}
+		v.dirs[rel] = dirCacheEntry{entries: cp, expires: expires, exact: exact, folded: folded}
 		if v.opts.AttrTimeout > 0 {
 			for _, e := range entries {
 				if e.IsDir {
@@ -512,6 +556,16 @@ func (v *VFS) lookup(ctx context.Context, rel string) (string, Entry, error) {
 		// range-cache blocks are all keyed by path.
 		var listErr error
 		if parentKnown {
+			if !v.hasActiveWriteSessions() {
+				if candidate, ok := v.cachedDirCandidate(parentActual, base); ok {
+					if candidate.IsDir {
+						candidate.Size = 0
+					}
+					actual := relFromParts(parentActual, candidate.Name)
+					v.rememberEntryAt(actual, candidate, epoch)
+					return lookupResult{actual: actual, entry: candidate}, nil
+				}
+			}
 			entries, derr := v.listDir(ctx, parentActual)
 			if derr == nil {
 				var folded *Entry
@@ -795,6 +849,7 @@ func (v *VFS) acquireWrite(req writeOpenRequest) (*writeSession, error) {
 		actual, fresh, lookupErr := v.lookup(v.ctx, rel)
 		_, sessionExists := v.sessionEntry(rel)
 		var entry Entry
+		missing := false
 		switch {
 		case sessionExists:
 			abandon()
@@ -808,6 +863,7 @@ func (v *VFS) acquireWrite(req writeOpenRequest) (*writeSession, error) {
 				return nil, errWriteOpenStale
 			}
 			entry = req.entry
+			missing = true
 		case lookupErr != nil:
 			abandon()
 			return nil, lookupErr
@@ -834,7 +890,7 @@ func (v *VFS) acquireWrite(req writeOpenRequest) (*writeSession, error) {
 			token = nowToken
 		}
 
-		s, err := v.createWriteSession(rel, entry, req.materialize)
+		s, err := v.createWriteSession(rel, entry, req.materialize, missing)
 
 		v.writeMu.Lock()
 		if v.opening[rel] == p {
@@ -885,7 +941,7 @@ func (v *VFS) acquireWrite(req writeOpenRequest) (*writeSession, error) {
 	return nil, errors.New("mount: file kept changing while opening for write")
 }
 
-func (v *VFS) createWriteSession(rel string, e Entry, materialize bool) (*writeSession, error) {
+func (v *VFS) createWriteSession(rel string, e Entry, materialize, dirty bool) (*writeSession, error) {
 	base := v.opts.CacheDir
 	if base == "" {
 		base = os.TempDir()
@@ -910,7 +966,7 @@ func (v *VFS) createWriteSession(rel string, e Entry, materialize bool) (*writeS
 			return cleanup(err)
 		}
 	}
-	s := &writeSession{v: v, rel: rel, f: f, path: tmpPath, dirty: true, writeSeq: 1}
+	s := &writeSession{v: v, rel: rel, f: f, path: tmpPath, dirty: dirty, writeSeq: 1}
 	s.refs.Store(1)
 	return s, nil
 }

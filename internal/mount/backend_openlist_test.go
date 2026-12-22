@@ -304,6 +304,12 @@ func TestTrimURLPathSlashOnlyTrimsPath(t *testing.T) {
 	if got := trimURLPathSlash("https://host/a%2Fb/"); got != "https://host/a%2Fb" {
 		t.Fatalf("trimURLPathSlash encoded path = %q", got)
 	}
+	if got := trimURLPathSlash("https://host/a%2F"); got != "https://host/a%2F" {
+		t.Fatalf("trimURLPathSlash encoded trailing slash = %q", got)
+	}
+	if got := trimURLPathSlash("https://host/a%2F/"); got != "https://host/a%2F" {
+		t.Fatalf("trimURLPathSlash encoded slash with separator = %q", got)
+	}
 }
 
 func TestOpenListBackendVFSLocalWritesAndRenameReplacement(t *testing.T) {

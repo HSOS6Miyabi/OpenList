@@ -79,6 +79,22 @@ func TestResolveRemoteRootStorageAndSingleEmptyRemote(t *testing.T) {
 	}
 }
 
+func TestResolveRemoteAbsolutePrefersExactCase(t *testing.T) {
+	storages := []model.Storage{{MountPath: "/cloud", Driver: "local"}, {MountPath: "/Cloud", Driver: "local"}}
+	for _, tc := range []struct{ remote, mount, sub string }{
+		{"/Cloud/doc", "/Cloud", "/doc"},
+		{"/cloud/doc", "/cloud", "/doc"},
+	} {
+		got, err := ResolveRemote(tc.remote, storages)
+		if err != nil {
+			t.Fatalf("ResolveRemote(%q): %v", tc.remote, err)
+		}
+		if got.Storage.MountPath != tc.mount || got.SubPath != tc.sub {
+			t.Fatalf("ResolveRemote(%q) = %q %q, want %q %q", tc.remote, got.Storage.MountPath, got.SubPath, tc.mount, tc.sub)
+		}
+	}
+}
+
 func TestResolveRemoteDisabledAndHints(t *testing.T) {
 	storages := []model.Storage{{MountPath: "/disabled", Driver: "local", Disabled: true}, {MountPath: "/live", Driver: "local"}}
 	_, err := ResolveRemote("disabled:", storages)

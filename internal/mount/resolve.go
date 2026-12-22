@@ -89,6 +89,7 @@ func ResolveRemote(remote string, storages []model.Storage) (*ResolvedRemote, er
 	var best *model.Storage
 	bestLen := -1
 	bestSub := "/"
+	bestExact := false
 	for i := range storages {
 		mp := utils.FixAndCleanPath(storages[i].MountPath)
 		if mp == "/" {
@@ -96,11 +97,17 @@ func ResolveRemote(remote string, storages []model.Storage) (*ResolvedRemote, er
 				best = &storages[i]
 				bestLen = len(mp)
 				bestSub = want
+				bestExact = true
 			}
 			continue
 		}
 		trimmed := strings.TrimSuffix(mp, "/")
-		if len(want) < len(trimmed) || !strings.EqualFold(want[:len(trimmed)], trimmed) {
+		if len(want) < len(trimmed) {
+			continue
+		}
+		prefix := want[:len(trimmed)]
+		exact := prefix == trimmed
+		if !exact && !strings.EqualFold(prefix, trimmed) {
 			continue
 		}
 		var sub string
@@ -112,10 +119,11 @@ func ResolveRemote(remote string, storages []model.Storage) (*ResolvedRemote, er
 		default:
 			continue
 		}
-		if len(mp) > bestLen {
+		if len(mp) > bestLen || (len(mp) == bestLen && exact && !bestExact) {
 			best = &storages[i]
 			bestLen = len(mp)
 			bestSub = sub
+			bestExact = exact
 		}
 	}
 	if best == nil {

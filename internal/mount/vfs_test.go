@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -1967,7 +1968,7 @@ func TestVFSOpenCreateTruncMeetsConcurrentCreatedSession(t *testing.T) {
 	// open has already observed the path as missing. A regular OpenFile or
 	// acquireWrite would join the same in-flight Stat via singleflight and
 	// block.
-	session, err := v.createWriteSession("race-trunc.txt", Entry{Name: "race-trunc.txt"}, false)
+	session, err := v.createWriteSession("race-trunc.txt", Entry{Name: "race-trunc.txt"}, false, true)
 	if err != nil {
 		close(db.release)
 		t.Fatal(err)
@@ -2004,6 +2005,96 @@ func TestVFSOpenCreateTruncMeetsConcurrentCreatedSession(t *testing.T) {
 	mb.mu.Unlock()
 	if final != "A" {
 		t.Fatalf("backend after O_CREATE|O_TRUNC race = %q, want A", final)
+	}
+}
+
+type countingCreateBackend struct {
+	*memBackend
+	creates atomic.Int32
+}
+
+func (b *countingCreateBackend) Create(ctx context.Context, rel string, r io.Reader, size int64, modTime time.Time, overwrite bool) error {
+	b.creates.Add(1)
+	return b.memBackend.Create(ctx, rel, r, size, modTime, overwrite)
+}
+
+func TestVFSNoOpWriteOpenDoesNotUpload(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["noop.bin"] = []byte("payload")
+	cb := &countingCreateBackend{memBackend: mb}
+	v, err := NewVFS(cb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	// Opening O_RDWR and reading without modifying must not upload the file back.
+	f, err := v.OpenFile("/noop.bin", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 3)
+	if _, err := f.ReadAt(buf, 0); err != nil || string(buf) != "pay" {
+		t.Fatalf("read before close = %q, %v", buf, err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := cb.creates.Load(); got != 0 {
+		t.Fatalf("untouched O_RDWR open uploaded file: creates=%d", got)
+	}
+	mb.mu.Lock()
+	if got := string(mb.files["noop.bin"]); got != "payload" {
+		mb.mu.Unlock()
+		t.Fatalf("content changed after no-op open: %q", got)
+	}
+	mb.mu.Unlock()
+	// A real write still uploads; O_TRUNC and new-file creation also upload.
+	f, _ = v.OpenFile("/noop.bin", os.O_RDWR, 0)
+	if _, err := f.WriteAt([]byte("P"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil || cb.creates.Load() != 1 {
+		t.Fatalf("write upload: creates=%d err=%v", cb.creates.Load(), err)
+	}
+	f, _ = v.OpenFile("/noop.bin", os.O_RDWR|os.O_TRUNC, 0)
+	if err := f.Close(); err != nil || cb.creates.Load() != 2 {
+		t.Fatalf("truncate upload: creates=%d err=%v", cb.creates.Load(), err)
+	}
+	f, _ = v.OpenFile("/noop.bin", os.O_WRONLY|os.O_APPEND, 0)
+	if _, err := f.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil || cb.creates.Load() != 3 {
+		t.Fatalf("append upload: creates=%d err=%v", cb.creates.Load(), err)
+	}
+	nf, _ := v.OpenFile("/new-empty.bin", os.O_CREATE|os.O_RDWR, 0o666)
+	if err := nf.Close(); err != nil || cb.creates.Load() != 4 {
+		t.Fatalf("new-file upload: creates=%d err=%v", cb.creates.Load(), err)
+	}
+}
+
+func TestVFSCachedDirCandidateIndex(t *testing.T) {
+	v, b := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
+	b.dirs["docs"] = true
+	b.files["docs/Alpha.txt"] = []byte("a")
+	b.files["docs/alpha.txt"] = []byte("b")
+	if _, err := v.listDir(v.ctx, "docs"); err != nil {
+		t.Fatal(err)
+	}
+	if e, ok := v.cachedDirCandidate("docs", "Alpha.txt"); !ok || e.Name != "Alpha.txt" {
+		t.Fatalf("exact candidate = %v, %v", e, ok)
+	}
+	if e, ok := v.cachedDirCandidate("docs", "alpha.txt"); !ok || e.Name != "alpha.txt" {
+		t.Fatalf("folded candidate = %v, %v", e, ok)
+	}
+	if _, ok := v.cachedDirCandidate("docs", "missing.txt"); ok {
+		t.Fatal("missing leaf resolved from dir index")
+	}
+	if got := readVFSFile(t, v, "/docs/Alpha.txt"); got != "a" {
+		t.Fatalf("exact read = %q", got)
+	}
+	if got := readVFSFile(t, v, "/docs/alpha.txt"); got != "b" {
+		t.Fatalf("lowercase read = %q", got)
 	}
 }
 
