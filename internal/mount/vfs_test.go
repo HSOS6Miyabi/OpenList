@@ -1342,13 +1342,14 @@ func TestVFSSyncDuringRenameUploadsToNewPath(t *testing.T) {
 
 type blockingCreateBackend struct {
 	*memBackend
-	once    sync.Once
-	started chan struct{}
-	release chan struct{}
+	blockRel string
+	once     sync.Once
+	started  chan struct{}
+	release  chan struct{}
 }
 
 func (b *blockingCreateBackend) Create(ctx context.Context, rel string, r io.Reader, size int64, modTime time.Time, overwrite bool) error {
-	if rel == "upload.bin" {
+	if rel == b.blockRel {
 		b.once.Do(func() {
 			close(b.started)
 			<-b.release
@@ -1360,8 +1361,13 @@ func (b *blockingCreateBackend) Create(ctx context.Context, rel string, r io.Rea
 func TestVFSReadsProceedWhileAnotherUploadIsBlocked(t *testing.T) {
 	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
 	mb.files["other.txt"] = []byte("read me")
-	bb := &blockingCreateBackend{memBackend: mb, started: make(chan struct{}), release: make(chan struct{})}
-	v, err := NewVFS(bb, testEffective(CacheModeOff, t.TempDir()))
+	bb := &blockingCreateBackend{memBackend: mb, blockRel: "upload.bin", started: make(chan struct{}), release: make(chan struct{})}
+	eff := testEffective(CacheModeOff, t.TempDir())
+	// Force cold metadata/listing lookups during the blocked upload. They must
+	// not wait on the uploading session's mutex.
+	eff.AttrTimeout = 0
+	eff.DirCacheTime = 0
+	v, err := NewVFS(bb, eff)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1402,6 +1408,12 @@ func TestVFSReadsProceedWhileAnotherUploadIsBlocked(t *testing.T) {
 			opDone <- fmt.Errorf("read = %q, %v", data, err)
 			return
 		}
+		// Metadata of the uploading file itself stays visible; its session is
+		// not locked for the whole network upload.
+		if st, err := v.Stat("/upload.bin"); err != nil || st.Size() != int64(len("payload")) {
+			opDone <- fmt.Errorf("stat uploading file: %v, %v", st, err)
+			return
+		}
 		opDone <- nil
 	}()
 	blocked := false
@@ -1426,5 +1438,54 @@ func TestVFSReadsProceedWhileAnotherUploadIsBlocked(t *testing.T) {
 	mb.mu.Unlock()
 	if uploaded != "payload" {
 		t.Fatalf("uploaded data = %q", uploaded)
+	}
+}
+
+func TestVFSWritesDuringBlockedUploadRemainDirtyForNextFlush(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["write-during-upload.txt"] = []byte("stale")
+	bb := &blockingCreateBackend{memBackend: mb, blockRel: "write-during-upload.txt", started: make(chan struct{}), release: make(chan struct{})}
+	v, err := NewVFS(bb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	w1, err := v.OpenFile("/write-during-upload.txt", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w2, err := v.OpenFile("/write-during-upload.txt", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w1.WriteAt([]byte("first"), 0); err != nil {
+		t.Fatal(err)
+	}
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- w1.Close() }()
+	select {
+	case <-bb.started:
+	case <-time.After(5 * time.Second):
+		close(bb.release)
+		t.Fatal("first upload did not reach backend")
+	}
+	// A second handle writes a newer version while the first snapshot is
+	// still being uploaded. The session must remain dirty after the first
+	// upload finishes so w2's Close persists the newer bytes.
+	if _, err := w2.WriteAt([]byte("second"), 0); err != nil {
+		t.Fatal(err)
+	}
+	close(bb.release)
+	if err := <-closeDone; err != nil {
+		t.Fatalf("first close: %v", err)
+	}
+	if err := w2.Close(); err != nil {
+		t.Fatalf("second close: %v", err)
+	}
+	mb.mu.Lock()
+	final := string(mb.files["write-during-upload.txt"])
+	mb.mu.Unlock()
+	if final != "second" {
+		t.Fatalf("backend final after write-during-upload = %q, want second", final)
 	}
 }

@@ -146,27 +146,25 @@ func (v *VFS) Close() error {
 		// active write sessions before canceling the backend context.
 		v.writeMu.Lock()
 		for _, s := range v.writes {
+			flushFailed := false
+			if err := s.sync(); err != nil {
+				log.Errorf("mount: flushing %s during close failed: %v", s.rel, err)
+				flushFailed = true
+				if first == nil {
+					first = err
+				}
+			}
 			s.mu.Lock()
 			if s.f != nil {
-				flushFailed := false
-				if s.dirty {
-					if err := s.syncLocked(); err != nil {
-						log.Errorf("mount: flushing %s during close failed: %v", s.rel, err)
-						flushFailed = true
-						if first == nil {
-							first = err
-						}
-					}
-				}
 				_ = s.f.Close()
 				s.f = nil
-				if flushFailed {
-					// Preserve the only copy of the dirty data for manual
-					// recovery instead of deleting the staging file.
-					log.Errorf("mount: staged data for %s retained at %s", s.rel, s.path)
-					s.mu.Unlock()
-					continue
-				}
+			}
+			if flushFailed {
+				// Preserve the only copy of the dirty data for manual
+				// recovery instead of deleting the staging file.
+				log.Errorf("mount: staged data for %s retained at %s", s.rel, s.path)
+				s.mu.Unlock()
+				continue
 			}
 			_ = os.Remove(s.path)
 			s.mu.Unlock()
@@ -576,36 +574,62 @@ type writeSession struct {
 	rel       string
 	f         *os.File
 	path      string
-	refs      int
+	refs      atomic.Int32
 	dirty     bool
 	discarded bool
+	writeSeq  uint64
+	syncedSeq uint64
 	mu        sync.Mutex
+	flushMu   sync.Mutex
 }
 
-func (s *writeSession) syncLocked() error {
+// sync uploads the current staging file snapshot to the backend. It owns
+// flushMu so concurrent Sync/Close calls do not interleave, but only holds
+// s.mu while taking a snapshot or updating flags; network I/O runs without
+// s.mu so metadata lookups and directory listings do not stall behind an
+// upload. Callers must hold writeMu (shared or exclusive) so the session
+// cannot be renamed or discarded while its path is being uploaded.
+func (s *writeSession) sync() error {
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
+	s.mu.Lock()
 	if s.discarded {
+		s.mu.Unlock()
 		return nil
 	}
 	if s.f == nil {
+		s.mu.Unlock()
 		return os.ErrClosed
 	}
 	if !s.dirty {
+		s.mu.Unlock()
 		return nil
 	}
-	if err := s.f.Sync(); err != nil {
+	f := s.f
+	rel := s.rel
+	seq := s.writeSeq
+	s.mu.Unlock()
+	if err := f.Sync(); err != nil {
 		return err
 	}
-	st, err := s.f.Stat()
+	st, err := f.Stat()
 	if err != nil {
 		return err
 	}
 	size := st.Size()
-	reader := io.NewSectionReader(s.f, 0, size)
-	if err := s.v.backend.Create(s.v.ctx, s.rel, reader, size, time.Now(), true); err != nil {
+	reader := io.NewSectionReader(f, 0, size)
+	if err := s.v.backend.Create(s.v.ctx, rel, reader, size, time.Now(), true); err != nil {
 		return mapBackendError(err)
 	}
-	s.dirty = false
-	s.v.afterMutationWrite(s.rel, size)
+	s.mu.Lock()
+	if seq > s.syncedSeq {
+		s.syncedSeq = seq
+	}
+	if s.writeSeq == seq {
+		s.dirty = false
+	}
+	s.mu.Unlock()
+	s.v.afterMutationWrite(rel, size)
 	return nil
 }
 
@@ -637,7 +661,7 @@ func (v *VFS) acquireWrite(rel string, e Entry, materialize bool) (*writeSession
 	v.writeMu.Lock()
 	defer v.writeMu.Unlock()
 	if s := v.writes[rel]; s != nil {
-		s.refs++
+		s.refs.Add(1)
 		return s, nil
 	}
 	base := v.opts.CacheDir
@@ -664,7 +688,8 @@ func (v *VFS) acquireWrite(rel string, e Entry, materialize bool) (*writeSession
 			return cleanup(err)
 		}
 	}
-	s := &writeSession{v: v, rel: rel, f: f, path: tmpPath, refs: 1, dirty: true}
+	s := &writeSession{v: v, rel: rel, f: f, path: tmpPath, dirty: true, writeSeq: 1}
+	s.refs.Store(1)
 	v.writes[rel] = s
 	return s, nil
 }
@@ -932,6 +957,7 @@ func (v *VFS) OpenFile(name string, flag int, perm os.FileMode) (File, error) {
 				return nil, err
 			}
 			s.dirty = true
+			s.writeSeq++
 			s.mu.Unlock()
 		}
 		info := v.infoFor(actual, e)
@@ -968,10 +994,10 @@ func (v *VFS) lookupEntry(rel string) (Entry, error) {
 }
 
 func (v *VFS) retainWriteSession(rel string) *writeSession {
-	v.writeMu.Lock()
-	defer v.writeMu.Unlock()
+	v.writeMu.RLock()
+	defer v.writeMu.RUnlock()
 	if s := v.writes[rel]; s != nil {
-		s.refs++
+		s.refs.Add(1)
 		return s
 	}
 	return nil
@@ -1019,6 +1045,7 @@ func (v *VFS) discardSessionLocked(s *writeSession) {
 
 func (v *VFS) releaseWrite(s *writeSession, upload bool) error {
 	var upErr error
+	var attemptSeq uint64
 	if upload {
 		// Hold only a shared lock during the backend upload so reads and
 		// metadata operations on other paths do not wait for network I/O.
@@ -1026,33 +1053,36 @@ func (v *VFS) releaseWrite(s *writeSession, upload bool) error {
 		// serialize against this upload.
 		v.writeMu.RLock()
 		s.mu.Lock()
-		if !s.discarded {
-			upErr = s.syncLocked()
-		}
+		attemptSeq = s.writeSeq
 		s.mu.Unlock()
+		upErr = s.sync()
 		v.writeMu.RUnlock()
 	}
 	v.writeMu.Lock()
 	defer v.writeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if upload && !s.dirty && s.f != nil {
-		// Another concurrent flush (for example a rename) completed the
-		// upload while we were between the shared and exclusive lock.
+	if upload && upErr != nil && s.syncedSeq >= attemptSeq {
+		// Another flush (for example a rename, VFS.Close, or a concurrent
+		// Sync) persisted the version this attempt was uploading.
 		upErr = nil
 	}
-	s.refs--
+	remaining := s.refs.Add(-1)
 	if s.discarded {
 		return upErr
 	}
-	if s.refs <= 0 {
-		if upload && upErr != nil && s.dirty {
+	if remaining <= 0 {
+		if upload && s.dirty {
 			// Keep the staging file and session (with zero active handles) so
 			// that a later open/Sync can retry the upload. Windows' gofs Close
 			// ignores the error returned here, so dropping the only copy would
 			// silently lose writes.
-			log.Errorf("mount: upload of %s failed; staged data retained at %s for retry: %v", s.rel, s.path, upErr)
-			return upErr
+			flushErr := upErr
+			if flushErr == nil {
+				flushErr = errors.New("staging data changed during flush; upload incomplete")
+			}
+			log.Errorf("mount: upload of %s failed; staged data retained at %s for retry: %v", s.rel, s.path, flushErr)
+			return flushErr
 		}
 		if s.f != nil {
 			_ = s.f.Close()
@@ -1229,6 +1259,7 @@ func (f *vfsFile) writeAtSession(p []byte, off int64, appendMode bool) (int, int
 	n, err := f.session.f.WriteAt(p, off)
 	if n > 0 {
 		f.session.dirty = true
+		f.session.writeSeq++
 	}
 	return n, off, err
 }
@@ -1302,6 +1333,7 @@ func (f *vfsFile) ConstrainedWriteAt(p []byte, off int64) (int, error) {
 	n, err := f.session.f.WriteAt(p, off)
 	if n > 0 {
 		f.session.dirty = true
+		f.session.writeSeq++
 	}
 	return n, err
 }
@@ -1418,10 +1450,7 @@ func (f *vfsFile) Sync() error {
 	// could upload to the old path between the backend move and rebind.
 	f.v.writeMu.RLock()
 	defer f.v.writeMu.RUnlock()
-	s := f.session
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.syncLocked()
+	return f.session.sync()
 }
 
 func (f *vfsFile) Truncate(size int64) error {
@@ -1445,6 +1474,7 @@ func (f *vfsFile) Truncate(size int64) error {
 		return err
 	}
 	f.session.dirty = true
+	f.session.writeSeq++
 	return nil
 }
 
@@ -1581,14 +1611,9 @@ func (v *VFS) Rename(source, target string) error {
 	defer v.writeMu.Unlock()
 	sourceSessions := v.sessionsUnderLocked(oldActual)
 	for _, session := range sourceSessions {
-		session.s.mu.Lock()
-		if !session.s.discarded && session.s.dirty {
-			if err := session.s.syncLocked(); err != nil {
-				session.s.mu.Unlock()
-				return mapBackendError(err)
-			}
+		if err := session.s.sync(); err != nil {
+			return mapBackendError(err)
 		}
-		session.s.mu.Unlock()
 	}
 	targetSessions := v.sessionsUnderLocked(targetActual)
 	if targetActual != newRel {
