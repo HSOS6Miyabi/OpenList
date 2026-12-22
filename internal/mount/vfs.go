@@ -94,6 +94,7 @@ type VFS struct {
 	writeMu     sync.RWMutex
 	writes      map[string]*writeSession
 	opening     map[string]*pendingWriteOpen
+	writeView   atomic.Pointer[map[string]*writeSession]
 	readMu      sync.Mutex
 	readHandles map[*vfsFile]struct{}
 	// lifeMu excludes VFS.Close from in-flight file mutations (Write/Truncate)
@@ -126,6 +127,7 @@ func NewVFS(backend Backend, opts EffectiveOptions) (*VFS, error) {
 		opening:        make(map[string]*pendingWriteOpen),
 		readHandles:    make(map[*vfsFile]struct{}),
 	}
+	v.publishWriteViewLocked()
 	useReadCache := opts.CacheMode == CacheModeFull
 	if !useReadCache && (opts.CacheMode == CacheModeMinimal || opts.CacheMode == CacheModeWrites) {
 		// These modes bypass the read cache on backends with normal range
@@ -194,6 +196,7 @@ func (v *VFS) Close() error {
 			s.mu.Unlock()
 		}
 		v.writes = make(map[string]*writeSession)
+		v.publishWriteViewLocked()
 		v.writeMu.Unlock()
 		v.cancel()
 		if v.rangeCache != nil {
@@ -373,10 +376,24 @@ func (v *VFS) cachedDirCandidate(rel, base string) (Entry, bool) {
 }
 
 func (v *VFS) hasActiveWriteSessions() bool {
-	v.writeMu.RLock()
-	active := len(v.writes) > 0
-	v.writeMu.RUnlock()
-	return active
+	return len(v.writeSnapshot()) > 0
+}
+
+// publishWriteViewLocked replaces the immutable read-side view of writes.
+// The caller must hold writeMu (or be initializing the VFS before publication).
+func (v *VFS) publishWriteViewLocked() {
+	snapshot := make(map[string]*writeSession, len(v.writes))
+	for rel, s := range v.writes {
+		snapshot[rel] = s
+	}
+	v.writeView.Store(&snapshot)
+}
+
+func (v *VFS) writeSnapshot() map[string]*writeSession {
+	if p := v.writeView.Load(); p != nil {
+		return *p
+	}
+	return nil
 }
 
 func (v *VFS) storeDir(rel string, entries []Entry, epoch uint64) {
@@ -440,10 +457,8 @@ func (v *VFS) listDir(ctx context.Context, rel string) ([]Entry, error) {
 // writes must be visible even before WinFsp dispatches the final Close callback
 // that uploads them to the backend.
 func (v *VFS) sessionEntry(rel string) (Entry, bool) {
-	v.writeMu.RLock()
-	s := v.writes[rel]
+	s := v.writeSnapshot()[rel]
 	if s == nil {
-		v.writeMu.RUnlock()
 		return Entry{}, false
 	}
 	s.mu.Lock()
@@ -453,7 +468,6 @@ func (v *VFS) sessionEntry(rel string) (Entry, bool) {
 		st, err = s.f.Stat()
 	}
 	s.mu.Unlock()
-	v.writeMu.RUnlock()
 	if err != nil || st == nil {
 		return Entry{}, false
 	}
@@ -464,14 +478,13 @@ func (v *VFS) sessionEntry(rel string) (Entry, bool) {
 // backend listing may be shared from the metadata cache, so the overlay always
 // allocates a fresh slice.
 func (v *VFS) overlayActiveWrites(rel string, entries []Entry) []Entry {
-	v.writeMu.RLock()
-	if len(v.writes) == 0 {
-		v.writeMu.RUnlock()
+	writes := v.writeSnapshot()
+	if len(writes) == 0 {
 		return entries
 	}
 	out := append([]Entry(nil), entries...)
 	changed := false
-	for p, s := range v.writes {
+	for p, s := range writes {
 		if stdpath.Dir(p) != rel {
 			continue
 		}
@@ -499,7 +512,6 @@ func (v *VFS) overlayActiveWrites(rel string, entries []Entry) []Entry {
 		}
 		changed = true
 	}
-	v.writeMu.RUnlock()
 	if changed {
 		sort.Slice(out, func(i, j int) bool { return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name) })
 	}
@@ -952,6 +964,7 @@ func (v *VFS) acquireWrite(req writeOpenRequest) (*writeSession, error) {
 					return nil, err
 				}
 				v.writes[rel] = s
+				v.publishWriteViewLocked()
 			}
 		}
 		close(p.done)
@@ -1398,13 +1411,17 @@ func (v *VFS) lookupEntry(rel string) (Entry, error) {
 }
 
 func (v *VFS) retainWriteSession(rel string) *writeSession {
-	v.writeMu.RLock()
-	defer v.writeMu.RUnlock()
-	if s := v.writes[rel]; s != nil {
-		s.refs.Add(1)
-		return s
+	s := v.writeSnapshot()[rel]
+	if s == nil {
+		return nil
 	}
-	return nil
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.discarded || s.f == nil {
+		return nil
+	}
+	s.refs.Add(1)
+	return s
 }
 
 func (v *VFS) trackFileHandle(f *vfsFile) *vfsFile {
@@ -1535,6 +1552,7 @@ func (v *VFS) releaseWrite(s *writeSession, upload bool) error {
 		_ = os.Remove(s.path)
 		if v.writes[s.rel] == s {
 			delete(v.writes, s.rel)
+			v.publishWriteViewLocked()
 		}
 	}
 	return upErr
@@ -2045,6 +2063,9 @@ func (v *VFS) Remove(name string) error {
 	for _, session := range sessions {
 		v.discardSessionLocked(session.s)
 	}
+	if len(sessions) > 0 {
+		v.publishWriteViewLocked()
+	}
 	v.afterMutation(actual)
 	return nil
 }
@@ -2129,6 +2150,7 @@ func (v *VFS) Rename(source, target string) error {
 		discarded[session.s] = true
 		v.discardSessionLocked(session.s)
 	}
+	v.publishWriteViewLocked()
 	v.invalidateSubtree(oldActual)
 	v.invalidateSubtree(newRel)
 	if targetActual != newRel {

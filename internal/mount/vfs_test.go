@@ -1360,6 +1360,160 @@ type blockingCreateBackend struct {
 	release  chan struct{}
 }
 
+type blockingRemoveBackend struct {
+	*memBackend
+	once     sync.Once
+	blockRel string
+	started  chan struct{}
+	release  chan struct{}
+}
+
+func (b *blockingRemoveBackend) Remove(ctx context.Context, rel string) error {
+	err := b.memBackend.Remove(ctx, rel)
+	if err == nil && rel == b.blockRel {
+		b.once.Do(func() {
+			close(b.started)
+			<-b.release
+		})
+	}
+	return err
+}
+
+func TestVFSMetadataOperationsProceedDuringBlockedMutations(t *testing.T) {
+	checkUnrelated := func(t *testing.T, v *VFS, w File, started, release chan struct{}) {
+		t.Helper()
+		var held File
+		done := make(chan error, 1)
+		go func() {
+			if _, err := v.Stat("/other.txt"); err != nil {
+				done <- fmt.Errorf("Stat(other): %w", err)
+				return
+			}
+			rf, err := v.OpenFile("/other.txt", os.O_RDONLY, 0)
+			if err != nil {
+				done <- fmt.Errorf("Open(other): %w", err)
+				return
+			}
+			buf := make([]byte, 5)
+			_, err = rf.ReadAt(buf, 0)
+			_ = rf.Close()
+			if err != nil || string(buf) != "hello" {
+				done <- fmt.Errorf("Read(other)=%q,%v", buf, err)
+				return
+			}
+			st, err := v.Stat("/live.txt")
+			if err != nil || st.Size() != 4 {
+				done <- fmt.Errorf("Stat(live)=%v,%v", st, err)
+				return
+			}
+			lf, err := v.OpenFile("/live.txt", os.O_RDONLY, 0)
+			if err != nil {
+				done <- fmt.Errorf("Open(live): %w", err)
+				return
+			}
+			lbuf := make([]byte, 4)
+			_, err = lf.ReadAt(lbuf, 0)
+			if err != nil || string(lbuf) != "LIVE" {
+				done <- fmt.Errorf("Read(live)=%q,%v", lbuf, err)
+				return
+			}
+			// Closing a handle attached to an active writer takes writeMu;
+			// hold it until the mutation releases the lock.
+			held = lf
+			entries, err := v.listDir(v.ctx, ".")
+			if err != nil {
+				done <- fmt.Errorf("listDir(root): %w", err)
+				return
+			}
+			foundLive := false
+			for _, e := range entries {
+				if e.Name == "live.txt" {
+					foundLive = true
+				}
+			}
+			if !foundLive {
+				done <- errors.New("listDir(root) missing active staged live.txt")
+				return
+			}
+			done <- nil
+		}()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("unrelated metadata/read operations blocked by in-flight mutation")
+		}
+		close(release)
+		if held != nil {
+			_ = held.Close()
+		}
+	}
+
+	t.Run("remove", func(t *testing.T) {
+		mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+		mb.files["victim.txt"] = []byte("gone")
+		mb.files["other.txt"] = []byte("hello")
+		bb := &blockingRemoveBackend{memBackend: mb, blockRel: "victim.txt", started: make(chan struct{}), release: make(chan struct{})}
+		v, err := NewVFS(bb, testEffective(CacheModeOff, t.TempDir()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer v.Close()
+		w, err := v.OpenFile("/live.txt", os.O_CREATE|os.O_RDWR, 0o666)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte("LIVE")); err != nil {
+			t.Fatal(err)
+		}
+		defer w.Close()
+		removeDone := make(chan error, 1)
+		go func() { removeDone <- v.Remove("/victim.txt") }()
+		select {
+		case <-bb.started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("remove did not reach backend")
+		}
+		checkUnrelated(t, v, w, bb.started, bb.release)
+		if err := <-removeDone; err != nil {
+			t.Fatalf("remove: %v", err)
+		}
+	})
+
+	t.Run("rename", func(t *testing.T) {
+		mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+		mb.files["victim.txt"] = []byte("gone")
+		mb.files["other.txt"] = []byte("hello")
+		bb := &blockingRenameBackend{memBackend: mb, started: make(chan struct{}), release: make(chan struct{})}
+		v, err := NewVFS(bb, testEffective(CacheModeOff, t.TempDir()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer v.Close()
+		w, err := v.OpenFile("/live.txt", os.O_CREATE|os.O_RDWR, 0o666)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte("LIVE")); err != nil {
+			t.Fatal(err)
+		}
+		defer w.Close()
+		renameDone := make(chan error, 1)
+		go func() { renameDone <- v.Rename("/victim.txt", "/renamed.txt") }()
+		select {
+		case <-bb.started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("rename did not reach backend")
+		}
+		checkUnrelated(t, v, w, bb.started, bb.release)
+		if err := <-renameDone; err != nil {
+			t.Fatalf("rename: %v", err)
+		}
+	})
+}
+
 func (b *blockingCreateBackend) Create(ctx context.Context, rel string, r io.Reader, size int64, modTime time.Time, overwrite bool) error {
 	if rel == b.blockRel {
 		b.once.Do(func() {
