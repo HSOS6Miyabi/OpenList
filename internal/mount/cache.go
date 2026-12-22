@@ -389,6 +389,16 @@ func (c *rangeCache) Invalidate(key string) {
 	c.removePaths(paths)
 }
 
+// HasKey reports whether the cache currently has a key state for key. It is
+// used by the VFS to prune its path bookkeeping after cache eviction/expiry.
+func (c *rangeCache) HasKey(key string) bool {
+	hash := rangeCacheKeyHash(key)
+	c.mu.Lock()
+	_, ok := c.keys[hash]
+	c.mu.Unlock()
+	return ok
+}
+
 // Close stops the cache. It cancels all outstanding fetches and prefetch
 // work, waits for prefetch workers, in-flight fetches and active ReadAt calls
 // to finish, and removes the session's own directory. It does not remove the

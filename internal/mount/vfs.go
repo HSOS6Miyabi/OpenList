@@ -74,7 +74,8 @@ type VFS struct {
 	// cacheKeys tracks paths seen by the disk range cache so directory
 	// removal/rename can invalidate every cached child, not just the
 	// directory's own (unused) key.
-	cacheKeys map[string]struct{}
+	cacheKeys       map[string]struct{}
+	cacheKeyPruneAt int
 	// namespaceEpoch changes on namespace mutations (mkdir/remove/rename);
 	// fileEpoch changes per path when an upload replaces file content. They
 	// let a write-open that materializes outside the session lock detect
@@ -141,6 +142,7 @@ func NewVFS(backend Backend, opts EffectiveOptions) (*VFS, error) {
 			return nil, fmt.Errorf("mount: initialize VFS cache: %w", err)
 		}
 		v.rangeCache = rc
+		v.cacheKeyPruneAt = 64
 	}
 	return v, nil
 }
@@ -964,10 +966,11 @@ func (v *VFS) rangeRead(ctx context.Context, rel string, size, off int64, p []by
 		if readAhead < 0 {
 			readAhead = 0
 		}
-		v.metaMu.Lock()
-		v.cacheKeys[rel] = struct{}{}
-		v.metaMu.Unlock()
+		v.noteRangeCacheKey(rel)
 		n, err := v.rangeCache.ReadAt(v.ctx, rel, size, off, p, fetch, readAhead)
+		// Re-add/prune after the read as well: a concurrent prune can drop a
+		// key while this read is in flight before its block is admitted.
+		v.noteRangeCacheKey(rel)
 		if err != nil && errors.Is(err, io.EOF) && n == len(p) {
 			err = nil
 		}
@@ -1051,6 +1054,35 @@ func (v *VFS) fetchDirect(rel string, size, off int64, p []byte, direct *directR
 		return n, io.EOF
 	}
 	return n, nil
+}
+
+// noteRangeCacheKey records rel for subtree invalidation and periodically
+// drops paths whose range-cache key state has been evicted or expired. This
+// keeps the path map bounded on long-lived read-only mounts.
+func (v *VFS) noteRangeCacheKey(rel string) {
+	if v.rangeCache == nil {
+		return
+	}
+	v.metaMu.Lock()
+	v.cacheKeys[rel] = struct{}{}
+	if v.cacheKeyPruneAt < 64 {
+		v.cacheKeyPruneAt = 64
+	}
+	if len(v.cacheKeys) >= v.cacheKeyPruneAt {
+		for key := range v.cacheKeys {
+			if key == rel {
+				continue
+			}
+			if !v.rangeCache.HasKey(key) {
+				delete(v.cacheKeys, key)
+			}
+		}
+		v.cacheKeyPruneAt = len(v.cacheKeys) * 2
+		if v.cacheKeyPruneAt < 64 {
+			v.cacheKeyPruneAt = 64
+		}
+	}
+	v.metaMu.Unlock()
 }
 
 func (v *VFS) readAt(ctx context.Context, rel string, e Entry, off int64, p []byte, direct *directReadBuf) (int, error) {

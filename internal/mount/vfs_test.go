@@ -1737,6 +1737,49 @@ func TestVFSBufferSizeZeroUsesReadChunkSize(t *testing.T) {
 	}
 }
 
+func TestVFSCachePathBookkeepingPrunesEvictedKeys(t *testing.T) {
+	b := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	for i := 0; i < 100; i++ {
+		b.files[fmt.Sprintf("prune-%03d.bin", i)] = bytes.Repeat([]byte{byte(i)}, 16)
+	}
+	eff := testEffective(CacheModeFull, t.TempDir())
+	eff.ReadChunkSize = 16
+	eff.CacheMaxSize = 16
+	eff.CacheMaxAge = 0
+	eff.ReadAhead = 0
+	eff.BufferSize = 0
+	v, err := NewVFS(b, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	for i := 0; i < 100; i++ {
+		name := fmt.Sprintf("/prune-%03d.bin", i)
+		if got := readVFSFile(t, v, name); len(got) != 16 {
+			t.Fatalf("read %s length = %d", name, len(got))
+		}
+	}
+	last := fmt.Sprintf("prune-%03d.bin", 99)
+	if !v.rangeCache.HasKey(last) {
+		v.rangeCache.mu.Lock()
+		keyStateCount, entries, total := len(v.rangeCache.keys), 0, v.rangeCache.totalSize
+		for _, ks := range v.rangeCache.keys {
+			entries += len(ks.blocks)
+		}
+		v.rangeCache.mu.Unlock()
+		v.metaMu.RLock()
+		vfsKeys := len(v.cacheKeys)
+		v.metaMu.RUnlock()
+		t.Fatalf("last read block is not cached under the tiny budget (cache keys=%d entries=%d total=%d vfsKeys=%d)", keyStateCount, entries, total, vfsKeys)
+	}
+	v.metaMu.RLock()
+	keyCount := len(v.cacheKeys)
+	v.metaMu.RUnlock()
+	if keyCount >= 64 {
+		t.Fatalf("VFS.cacheKeys retained %d paths for %d one-block files; pruning did not run", keyCount, 100)
+	}
+}
+
 func TestVFSOpenExclusiveConcurrentCreates(t *testing.T) {
 	v, _ := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
 	const n = 8
