@@ -344,8 +344,11 @@ func reapStaleRangeCacheSessions(dir string) {
 		for _, path := range paths {
 			_ = os.RemoveAll(path)
 		}
+		removesFile := lease.releaseRemovesFile()
 		_ = lease.release()
-		_ = os.Remove(leasePath)
+		if !removesFile {
+			_ = os.Remove(leasePath)
+		}
 	}
 	for _, entry := range entries {
 		name := entry.Name()
@@ -360,8 +363,11 @@ func reapStaleRangeCacheSessions(dir string) {
 		if err != nil {
 			continue
 		}
+		removesFile := lease.releaseRemovesFile()
 		_ = lease.release()
-		_ = os.Remove(leasePath)
+		if !removesFile {
+			_ = os.Remove(leasePath)
+		}
 	}
 }
 
@@ -625,12 +631,15 @@ func (c *rangeCache) Close() error {
 		c.retainedFiles = 0
 		c.mu.Unlock()
 		if c.lease != nil {
+			removesFile := c.lease.releaseRemovesFile()
 			_ = c.lease.release()
 			c.lease = nil
-		}
-		if c.leasePath != "" {
-			_ = os.Remove(c.leasePath)
-			c.leasePath = ""
+			if c.leasePath != "" {
+				if !removesFile {
+					_ = os.Remove(c.leasePath)
+				}
+				c.leasePath = ""
+			}
 		}
 		c.closeErr = c.removeSessionDir()
 	})

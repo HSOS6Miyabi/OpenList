@@ -35,3 +35,5 @@ func (l *cacheSessionLease) release() error {
 	l.f = nil
 	return err
 }
+
+func (l *cacheSessionLease) releaseRemovesFile() bool { return false }
