@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	stdpath "path"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -839,7 +840,7 @@ func scanStatusText(msg string) int {
 			bestPos, bestCode = pos, code
 		}
 	}
-	for _, prefix := range []string{"status:", "status=", "status ", "status code ", "statuscode:", "statuscode=", "code:", "code="} {
+	for _, prefix := range []string{"status:", "status=", "status ", "status code ", "statuscode:", "statuscode=", "status_code:", "status_code=", "status-code:", "status-code=", "code:", "code="} {
 		pos, code := scanStatusPrefix(msg, prefix)
 		consider(pos, code)
 	}
@@ -1008,16 +1009,32 @@ func scanStatusPrefix(msg, prefix string) (int, int) {
 }
 
 func scanStatusPhrase(msg string, code int, phrase string) (int, int) {
-	needle := fmt.Sprintf("%d %s", code, phrase)
+	needle := strconv.Itoa(code)
 	for search := 0; search < len(msg); {
 		i := strings.Index(msg[search:], needle)
 		if i < 0 {
 			return -1, 0
 		}
 		i += search
-		end := i + len(needle)
-		if (i == 0 || isStatusPhraseLeftBoundary(msg[i-1])) &&
-			isStatusPhraseRightBoundary(msg, end) {
+		if i > 0 && !isStatusPhraseLeftBoundary(msg[i-1]) {
+			search = i + 1
+			continue
+		}
+		j := i + len(needle)
+		if j < len(msg) && (msg[j] == ':' || msg[j] == '-') {
+			j++
+		}
+		spaces := 0
+		for j < len(msg) && msg[j] == ' ' {
+			j++
+			spaces++
+		}
+		if spaces == 0 || j+len(phrase) > len(msg) || msg[j:j+len(phrase)] != phrase {
+			search = i + 1
+			continue
+		}
+		end := j + len(phrase)
+		if isStatusPhraseRightBoundary(msg, end) {
 			return i, code
 		}
 		search = i + 1
