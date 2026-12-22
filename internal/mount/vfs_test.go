@@ -3230,6 +3230,28 @@ func TestFileInfoFileIDUsesFNV1a(t *testing.T) {
 	}
 }
 
+func TestCachedObservationIdentityRequiresUnchangedMetadata(t *testing.T) {
+	old := Entry{ID: "a", Name: "a", Size: 3, ModTime: time.Unix(1700000000, 0)}
+	newOccupant := Entry{ID: "a", Name: "a", Size: 5, ModTime: time.Unix(1700000100, 0)}
+	if !sameObservedEntry(old, newOccupant) {
+		t.Fatal("same non-empty ID should be authoritative for live-entry comparison")
+	}
+	if sameCachedObservation(old, newOccupant) {
+		t.Fatal("cached observation matched despite changed size/modtime")
+	}
+	recreatedSameMetadata := Entry{ID: "a", Name: "a", Size: 3, ModTime: time.Unix(1700000000, 0)}
+	if !sameCachedObservation(old, recreatedSameMetadata) {
+		t.Fatal("identical cached metadata should match")
+	}
+	noID := Entry{Name: "a", Size: 3, ModTime: time.Unix(1700000000, 0)}
+	if !sameCachedObservation(noID, Entry{Name: "a", Size: 3, ModTime: time.Unix(1700000000, 0)}) {
+		t.Fatal("identical metadata without IDs should match")
+	}
+	if sameCachedObservation(noID, Entry{Name: "a", Size: 4, ModTime: time.Unix(1700000000, 0)}) {
+		t.Fatal("different size without IDs should not match")
+	}
+}
+
 func TestVFSOpenExclusiveConcurrentCreates(t *testing.T) {
 	v, _ := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
 	const n = 8
