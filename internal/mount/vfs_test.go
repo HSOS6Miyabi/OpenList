@@ -2917,6 +2917,35 @@ func TestVFSFreshNewOccupantRemovedBeforeRegistrationStays(t *testing.T) {
 	}
 }
 
+func TestVFSFreshOldRenameStartedAfterPreSeqStillFollows(t *testing.T) {
+	v, b := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
+	defer v.Close()
+	b.files["a"] = []byte("OLD")
+	preSeq := v.renameSeq.Load()
+	lookupEpoch := v.metaEpochValue()
+	actual, e, err := v.lookup(v.ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &vfsFile{v: v, rel: actual, entry: e, info: v.infoFor(actual, e), allowRead: true,
+		metaEpoch: v.metaEpochValue(), metaRefreshDeadline: v.attrExpiry(actual)}
+	if err := v.Rename("/a", "/b"); err != nil {
+		t.Fatal(err)
+	}
+	observedSeq := v.renameSeq.Load()
+	// The rename started after preSeq was sampled, but the fresh observation
+	// materialized at the rename's sequence while holding the old object.
+	v.trackFileHandle(f, lookupEpoch, preSeq, observedSeq, observedSeq, true, false, false)
+	defer f.Close()
+	if f.rel != "b" {
+		t.Fatalf("fresh old observation with late preSeq rel = %q, want b", f.rel)
+	}
+	buf := make([]byte, 3)
+	if _, err := f.ReadAt(buf, 0); err != nil || string(buf) != "OLD" {
+		t.Fatalf("fresh old observation with late preSeq content = %q err=%v; want OLD", buf, err)
+	}
+}
+
 func TestVFSRenameAliasHistoryIsBounded(t *testing.T) {
 	v, _ := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
 	defer v.Close()
