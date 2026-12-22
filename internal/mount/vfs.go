@@ -318,6 +318,16 @@ func (v *VFS) cachedAttr(rel string) (Entry, bool) {
 	return a.entry, true
 }
 
+func (v *VFS) attrExpiry(rel string) time.Time {
+	v.metaMu.RLock()
+	a, ok := v.attrs[rel]
+	v.metaMu.RUnlock()
+	if !ok {
+		return time.Time{}
+	}
+	return a.expires
+}
+
 func (v *VFS) cachedDir(rel string) ([]Entry, bool) {
 	if v.opts.DirCacheTime <= 0 {
 		return nil, false
@@ -1211,12 +1221,13 @@ type vfsFile struct {
 	off    int64
 	closed bool
 
-	allowRead  bool
-	allowWrite bool
-	appendMode bool
-	session    *writeSession
-	direct     directReadBuf
-	metaEpoch  uint64
+	allowRead           bool
+	allowWrite          bool
+	appendMode          bool
+	session             *writeSession
+	direct              directReadBuf
+	metaEpoch           uint64
+	metaRefreshDeadline time.Time
 }
 
 func (f *vfsFile) failClosed() error {
@@ -1350,7 +1361,8 @@ func (v *VFS) openFileRel(rel string, flag int, perm os.FileMode) (File, error) 
 		}
 		_ = v.releaseWrite(s, false)
 	}
-	return &vfsFile{v: v, rel: actual, entry: e, info: info, allowRead: allowRead, allowWrite: false, metaEpoch: v.metaEpochValue()}, nil
+	return &vfsFile{v: v, rel: actual, entry: e, info: info, allowRead: allowRead, allowWrite: false,
+		metaEpoch: v.metaEpochValue(), metaRefreshDeadline: v.attrExpiry(actual)}, nil
 }
 
 func (v *VFS) lookupEntry(rel string) (Entry, error) {
@@ -1545,6 +1557,15 @@ func (f *vfsFile) refreshReadMetadataLocked() {
 	if f.session != nil || f.dir {
 		return
 	}
+	if f.v.opts.AttrTimeout > 0 && time.Now().Before(f.metaRefreshDeadline) &&
+		f.v.metaEpochValue() == f.metaEpoch {
+		// Common cached-read fast path: metadata is still within its TTL and
+		// no mutation happened since the last lookup. Still attach if another
+		// handle opened a write session for this path.
+		if _, active := f.v.sessionEntry(f.rel); !active {
+			return
+		}
+	}
 	epochBefore := f.v.metaEpochValue()
 	actual, e, err := f.v.lookup(f.v.ctx, f.rel)
 	if err != nil || e.IsDir {
@@ -1575,6 +1596,7 @@ func (f *vfsFile) refreshReadMetadataLocked() {
 			f.session = s
 			f.direct = directReadBuf{}
 			f.metaEpoch = f.v.metaEpochValue()
+			f.metaRefreshDeadline = time.Time{}
 			return
 		}
 		_ = f.v.releaseWrite(s, false)
@@ -1586,6 +1608,7 @@ func (f *vfsFile) refreshReadMetadataLocked() {
 	f.entry = e
 	f.info = f.v.infoFor(actual, e)
 	f.metaEpoch = epochAfter
+	f.metaRefreshDeadline = f.v.attrExpiry(actual)
 	if changed {
 		f.direct = directReadBuf{}
 	}

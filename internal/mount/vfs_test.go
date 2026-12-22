@@ -2098,6 +2098,37 @@ func TestVFSCachedDirCandidateIndex(t *testing.T) {
 	}
 }
 
+func TestVFSReadMetadataFastPathHonorsTTL(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["ttl.bin"] = []byte("abcd")
+	eff := testEffective(CacheModeOff, t.TempDir())
+	eff.AttrTimeout = 40 * time.Millisecond
+	eff.DirCacheTime = 40 * time.Millisecond
+	v, err := NewVFS(mb, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	reader, err := v.OpenFile("/ttl.bin", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	buf := make([]byte, 4)
+	if _, err := reader.ReadAt(buf, 0); err != nil || string(buf) != "abcd" {
+		t.Fatalf("initial read = %q, %v", buf, err)
+	}
+	// External same-path update while all caches are still within TTL.
+	mb.mu.Lock()
+	mb.files["ttl.bin"] = []byte("abcdefgh")
+	mb.mu.Unlock()
+	time.Sleep(60 * time.Millisecond)
+	tail := make([]byte, 4)
+	if n, err := reader.ReadAt(tail, 4); err != nil || n != 4 || string(tail) != "efgh" {
+		t.Fatalf("read after metadata TTL = %q, n=%d, err=%v", tail, n, err)
+	}
+}
+
 func TestVFSOpenExclusiveConcurrentCreates(t *testing.T) {
 	v, _ := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
 	const n = 8
