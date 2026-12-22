@@ -1899,6 +1899,57 @@ func TestVFSNamespaceOpsAfterCloseDoNotMutate(t *testing.T) {
 			}
 		})
 	}
+	t.Run("mkdir", func(t *testing.T) {
+		mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+		v, err := NewVFS(mb, testEffective(CacheModeOff, t.TempDir()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Hold renameMu so Mkdir pauses before its writeMu acquisition; Close
+		// can finish while the operation is pending, then the closed recheck
+		// must abort it.
+		v.renameMu.Lock()
+		started := make(chan struct{})
+		mkdirDone := make(chan error, 1)
+		go func() {
+			close(started)
+			mkdirDone <- v.Mkdir("/new", 0o777)
+		}()
+		<-started
+		if err := v.Close(); err != nil {
+			v.renameMu.Unlock()
+			t.Fatalf("Close: %v", err)
+		}
+		v.renameMu.Unlock()
+		if err := <-mkdirDone; !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("Mkdir after Close = %v, want os.ErrClosed", err)
+		}
+		mb.mu.Lock()
+		created := mb.dirs["new"]
+		mb.mu.Unlock()
+		if created {
+			t.Fatal("Mkdir after Close created backend directory")
+		}
+	})
+}
+
+func TestVFSCloseCleanIdleWriterHandleCloseSucceeds(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["clean.txt"] = []byte("data")
+	v, err := NewVFS(mb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer, err := v.OpenFile("/clean.txt", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Close(); err != nil {
+		t.Fatalf("VFS.Close: %v", err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("closing idle writer after VFS.Close = %v, want nil", err)
+	}
 }
 
 type blockingCreateBackend struct {

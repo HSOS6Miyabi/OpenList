@@ -2101,6 +2101,11 @@ func (v *VFS) releaseWrite(s *writeSession, upload bool) error {
 	defer v.writeMu.Unlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if !s.dirty && s.f == nil && !s.discarded {
+		// VFS.Close retired an already-clean session and closed its staging
+		// file; a late handle Close is a successful no-op, not an upload error.
+		upErr = nil
+	}
 	if upload && upErr != nil && s.syncedSeq >= attemptSeq {
 		// Another flush (for example a rename, VFS.Close, or a concurrent
 		// Sync) persisted the version this attempt was uploading.
