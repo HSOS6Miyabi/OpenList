@@ -309,6 +309,9 @@ func runMount(cmd *cobra.Command, args []string) error {
 	if err := mount.ValidateMountSettings(settings); err != nil {
 		return err
 	}
+	if err := validateMountCacheOverlap(opts.MountPoint, effective, caps); err != nil {
+		return err
+	}
 	if _, err := backend.Stat(ctx, "."); err != nil {
 		return fmt.Errorf("remote path %s:%s is not accessible: %w", mount.StorageRemoteName(&resolved.Storage), resolved.SubPath, err)
 	}
@@ -448,6 +451,77 @@ func validateMountWriteStaging(path string) error {
 		return fmt.Errorf("write staging: %w", err)
 	}
 	return nil
+}
+
+// validateMountCacheOverlap rejects cache/staging paths inside a directory
+// mount point: NewVFS creates them before mounting, which can turn the mount
+// point itself into an already-existing directory or stage writes through the
+// mounted filesystem recursively.
+func validateMountCacheOverlap(mountPoint string, effective mount.EffectiveOptions, caps mount.Capabilities) error {
+	if effective.NetworkMode || !mountCacheDirNeeded(effective.CacheMode, effective.ReadOnly, caps.StreamingOnly, caps.RangeReads) {
+		return nil
+	}
+	cacheRoot := strings.TrimSpace(effective.CacheDir)
+	if cacheRoot == "" {
+		return nil
+	}
+	mountPath, err := canonicalLocalPath(mountPoint)
+	if err != nil {
+		return nil
+	}
+	paths := []struct {
+		label string
+		path  string
+	}{{"cache directory", cacheRoot}}
+	if !effective.ReadOnly {
+		paths = append(paths, struct {
+			label string
+			path  string
+		}{"write staging directory", filepath.Join(cacheRoot, "openlist-vfs-writes")})
+	}
+	for _, candidate := range paths {
+		target, cerr := canonicalLocalPath(candidate.path)
+		if cerr != nil || target == "" {
+			continue
+		}
+		if localPathWithin(mountPath, target) {
+			return fmt.Errorf("--vfs-cache-dir %s (%s) must not be the directory mount point or inside it (%s); choose a cache directory outside the mount point", candidate.path, candidate.label, mountPoint)
+		}
+	}
+	return nil
+}
+
+func canonicalLocalPath(path string) (string, error) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return "", nil
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	abs = filepath.Clean(abs)
+	if resolved, rerr := filepath.EvalSymlinks(abs); rerr == nil {
+		return resolved, nil
+	}
+	if parent := filepath.Dir(abs); parent != abs {
+		if resolved, rerr := filepath.EvalSymlinks(parent); rerr == nil {
+			return filepath.Join(resolved, filepath.Base(abs)), nil
+		}
+	}
+	return abs, nil
+}
+
+func localPathWithin(parent, target string) bool {
+	if runtime.GOOS == "windows" {
+		parent = strings.ToLower(parent)
+		target = strings.ToLower(target)
+	}
+	rel, err := filepath.Rel(parent, target)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
 func parseMountSize(s string) (int64, error) {

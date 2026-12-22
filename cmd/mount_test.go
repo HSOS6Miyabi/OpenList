@@ -238,6 +238,43 @@ func TestValidateMountWriteStaging(t *testing.T) {
 	}
 }
 
+func TestValidateMountCacheOverlap(t *testing.T) {
+	root := t.TempDir()
+	mountPoint := filepath.Join(root, "mnt")
+	caps := mount.Capabilities{RangeReads: true, RandomWrites: true}
+	eff := mount.EffectiveOptions{
+		CacheMode:   mount.CacheModeOff,
+		CacheDir:    mountPoint,
+		NetworkMode: false,
+	}
+	if err := validateMountCacheOverlap(mountPoint, eff, caps); err == nil {
+		t.Fatal("cache dir equal to mount point accepted")
+	}
+	eff.CacheDir = filepath.Join(mountPoint, "cache")
+	if err := validateMountCacheOverlap(mountPoint, eff, caps); err == nil {
+		t.Fatal("cache dir inside mount point accepted")
+	}
+	eff.CacheDir = filepath.Join(root, "cache")
+	if err := validateMountCacheOverlap(mountPoint, eff, caps); err != nil {
+		t.Fatalf("sibling cache dir rejected: %v", err)
+	}
+	eff.CacheDir = mountPoint
+	eff.NetworkMode = true
+	if err := validateMountCacheOverlap(mountPoint, eff, caps); err != nil {
+		t.Fatalf("network mode should not reject local-looking cache path: %v", err)
+	}
+	eff.NetworkMode = false
+	eff.CacheMode = mount.CacheModeFull
+	eff.ReadOnly = true
+	if err := validateMountCacheOverlap(mountPoint, eff, caps); err == nil {
+		t.Fatal("read-only full cache dir inside mount point accepted")
+	}
+	eff.CacheMode = mount.CacheModeOff
+	if err := validateMountCacheOverlap(mountPoint, eff, caps); err != nil {
+		t.Fatalf("read-only off unused cache path rejected: %v", err)
+	}
+}
+
 func TestMountOptionsValidatedBeforeRemoteAccess(t *testing.T) {
 	o := mount.DefaultOptions()
 	o.Explicit = map[string]bool{"vfs-read-chunk-size": true, "vfs-read-chunk-size-limit": true}

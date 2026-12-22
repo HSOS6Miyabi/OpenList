@@ -203,17 +203,19 @@ func mountWinFSP(fs *VFS, settings MountSettings) (*winFSPHandle, error) {
 		return nil, winFSPMountFailure(err, mountPoint, prefix, settings.NetworkMode)
 	}
 
+	h := &winFSPHandle{fs: fspFS, mountPoint: mountPoint, isDrive: isDrive}
 	// gofs has no constructor option for an initial volume label. Its
 	// BehaviourSetVolumeLabel implementation only writes the in-memory label,
 	// so call it once with the freshly created FileSystemRef. This is what
 	// Windows reports as VolumeName / DriveInfo.VolumeLabel.
 	if label := winFSPVolumeLabel(settings.VolumeName); label != "" {
 		if setter, ok := behaviour.(winfsp.BehaviourSetVolumeLabel); ok {
-			_ = setter.SetVolumeLabel(&fspFS.FileSystemRef, label, &winfsp.FSP_FSCTL_VOLUME_INFO{})
+			if err := setter.SetVolumeLabel(&fspFS.FileSystemRef, label, &winfsp.FSP_FSCTL_VOLUME_INFO{}); err != nil {
+				_ = h.Unmount()
+				return nil, fmt.Errorf("mount: set WinFsp volume label %q: %w", label, err)
+			}
 		}
 	}
-
-	h := &winFSPHandle{fs: fspFS, mountPoint: mountPoint, isDrive: isDrive}
 	if err := waitForWinFSPReady(mountPoint, winFSPReadyTimeout); err != nil {
 		readyErr := fmt.Errorf("mount: WinFsp mounted %q but it did not become accessible: %w", mountPoint, err)
 		if unmountErr := h.Unmount(); unmountErr != nil {
