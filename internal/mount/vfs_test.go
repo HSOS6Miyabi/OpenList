@@ -3758,6 +3758,93 @@ func (b *delayedStatBackend) Stat(ctx context.Context, rel string) (Entry, error
 	return b.memBackend.Stat(ctx, rel)
 }
 
+type snapshotDelayedStatBackend struct {
+	*memBackend
+	mu       sync.Mutex
+	blockRel string
+	blocked  bool
+	started  chan struct{}
+	release  chan struct{}
+	entry    Entry
+	err      error
+}
+
+func (b *snapshotDelayedStatBackend) List(ctx context.Context, rel string) ([]Entry, error) {
+	if rel == "." {
+		// Force leaf lookup through the fallback backend.Stat path.
+		return nil, nil
+	}
+	return b.memBackend.List(ctx, rel)
+}
+
+func (b *snapshotDelayedStatBackend) Stat(ctx context.Context, rel string) (Entry, error) {
+	if rel == b.blockRel {
+		b.mu.Lock()
+		if !b.blocked {
+			b.blocked = true
+			e, err := b.memBackend.Stat(ctx, rel)
+			b.entry, b.err = e, err
+			b.mu.Unlock()
+			close(b.started)
+			<-b.release
+			return b.entry, b.err
+		}
+		b.mu.Unlock()
+	}
+	return b.memBackend.Stat(ctx, rel)
+}
+
+func TestVFSFreshLookupOldEntryAcrossRenameResultSeq(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["a"] = []byte("OLD")
+	bb := &snapshotDelayedStatBackend{memBackend: mb, blockRel: "a", started: make(chan struct{}), release: make(chan struct{})}
+	eff := testEffective(CacheModeOff, t.TempDir())
+	eff.AttrTimeout = time.Hour
+	eff.DirCacheTime = time.Hour
+	v, err := NewVFS(bb, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	type openResult struct {
+		f   File
+		err error
+	}
+	opened := make(chan openResult, 1)
+	go func() {
+		f, err := v.OpenFile("/a", os.O_RDONLY, 0)
+		opened <- openResult{f: f, err: err}
+	}()
+	select {
+	case <-bb.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("open did not block in fallback Stat")
+	}
+	oldEntry, err := mb.Stat(v.ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Let Rename resolve the old source from cache while the open still holds
+	// its pre-rename Stat snapshot.
+	v.rememberEntryAt("a", oldEntry, v.metaEpochValue())
+	if err := v.Rename("/a", "/b"); err != nil {
+		t.Fatalf("rename while open Stat blocked: %v", err)
+	}
+	close(bb.release)
+	res := <-opened
+	if res.err != nil {
+		t.Fatalf("open after blocked Stat: %v", res.err)
+	}
+	defer res.f.Close()
+	if res.f.(*vfsFile).rel != "b" {
+		t.Fatalf("handle rel = %q, want b", res.f.(*vfsFile).rel)
+	}
+	buf := make([]byte, 3)
+	if _, err := res.f.ReadAt(buf, 0); err != nil || string(buf) != "OLD" {
+		t.Fatalf("handle content = %q err=%v; want OLD", buf, err)
+	}
+}
+
 func TestVFSOpenCreateTruncMeetsConcurrentCreatedSession(t *testing.T) {
 	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
 	db := &delayedStatBackend{memBackend: mb, blockRel: "race-trunc.txt", started: make(chan struct{}), release: make(chan struct{})}

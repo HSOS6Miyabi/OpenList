@@ -261,7 +261,8 @@ IEC 后缀均按 1024 进制），也接受小数和 `off`。与 rclone 的 `Siz
   标志确定（后端新查或 session 不算旧快照；写会话活跃时目录缓存命中仍算
   旧快照），lookup 前后 rename 代次变化
   也算进行中重叠；
-  新鲜观测以 lookup 结果物化时的 rename 代次为起点，已完成的 rename 不会被
+  新鲜观测以元数据实际读取时的 rename 代次为起点（backend.Stat 调用前、目录
+  列表返回时采样），已完成的 rename 不会被
   再次应用；lookup 期间完成多次 rename 时从 lookup 前的代次重放完整别名链；新占用
   对象保持原路径，旧快照或已移动对象跟随原重命名目标。目录句柄的
   `Stat`/`Readdir` 同样跟随更新。

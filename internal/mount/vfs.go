@@ -462,32 +462,35 @@ func lookupFlightKey(epoch uint64, rel string) string {
 }
 
 func (v *VFS) listDir(ctx context.Context, rel string) ([]Entry, error) {
-	entries, _, err := v.listDirSourced(ctx, rel)
+	entries, _, _, err := v.listDirSourced(ctx, rel)
 	return entries, err
 }
 
 // listDirSourced also reports whether the directory entries came from the
-// metadata cache (rather than a fresh backend listing).
-func (v *VFS) listDirSourced(ctx context.Context, rel string) ([]Entry, bool, error) {
+// metadata cache (rather than a fresh backend listing), and the rename
+// sequence observed when the listing was materialized.
+func (v *VFS) listDirSourced(ctx context.Context, rel string) ([]Entry, bool, uint64, error) {
 	if v.closed.Load() {
-		return nil, false, os.ErrClosed
+		return nil, false, 0, os.ErrClosed
 	}
 	var last []Entry
 	lastCached := false
+	var lastSeq uint64
 	for attempt := 0; attempt < 3; attempt++ {
 		epoch := v.metaEpochValue()
 		if entries, ok := v.cachedDir(rel); ok {
 			out := v.overlayActiveWrites(rel, entries)
 			if v.metaEpochValue() == epoch {
-				return out, true, nil
+				return out, true, v.renameSeq.Load(), nil
 			}
 			last = out
 			lastCached = true
+			lastSeq = v.renameSeq.Load()
 			continue
 		}
 		res, err, _ := v.dirGroup.Do(lookupFlightKey(epoch, rel), func() (dirListResult, error) {
 			if entries, ok := v.cachedDir(rel); ok {
-				return dirListResult{entries: entries, cached: true}, nil
+				return dirListResult{entries: entries, cached: true, seq: v.renameSeq.Load()}, nil
 			}
 			listEpoch := v.metaEpochValue()
 			entries, err := v.backend.List(ctx, rel)
@@ -495,19 +498,20 @@ func (v *VFS) listDirSourced(ctx context.Context, rel string) ([]Entry, bool, er
 				return dirListResult{}, mapBackendError(err)
 			}
 			v.storeDir(rel, entries, listEpoch)
-			return dirListResult{entries: entries, cached: false}, nil
+			return dirListResult{entries: entries, cached: false, seq: v.renameSeq.Load()}, nil
 		})
 		if err != nil {
-			return nil, false, err
+			return nil, false, 0, err
 		}
 		out := v.overlayActiveWrites(rel, res.entries)
 		if v.metaEpochValue() == epoch {
-			return out, res.cached, nil
+			return out, res.cached, res.seq, nil
 		}
 		last = out
 		lastCached = res.cached
+		lastSeq = res.seq
 	}
-	return last, lastCached, nil
+	return last, lastCached, lastSeq, nil
 }
 
 // sessionEntry returns the live metadata of a staged writable file. Pending
@@ -591,6 +595,7 @@ type lookupResult struct {
 type dirListResult struct {
 	entries []Entry
 	cached  bool
+	seq     uint64
 }
 
 // lookup resolves rel case-insensitively and returns the remote spelling.
@@ -638,8 +643,11 @@ func (v *VFS) lookupSourced(ctx context.Context, rel string) (string, Entry, boo
 	}
 	flightEpoch := v.metaEpochValue()
 	res, err, _ := v.statGroup.Do(lookupFlightKey(flightEpoch, rel), func() (lookupResult, error) {
+		resultAt := func(actual string, entry Entry, cached bool, seq uint64) lookupResult {
+			return lookupResult{actual: actual, entry: entry, cached: cached, seq: seq}
+		}
 		result := func(actual string, entry Entry, cached bool) lookupResult {
-			return lookupResult{actual: actual, entry: entry, cached: cached, seq: v.renameSeq.Load()}
+			return resultAt(actual, entry, cached, v.renameSeq.Load())
 		}
 		if e, ok := v.sessionEntry(rel); ok {
 			return result(rel, e, false), nil
@@ -687,7 +695,7 @@ func (v *VFS) lookupSourced(ctx context.Context, rel string) (string, Entry, boo
 					return result(actual, candidate, true), nil
 				}
 			}
-			entries, listCached, derr := v.listDirSourced(ctx, parentActual)
+			entries, listCached, listSeq, derr := v.listDirSourced(ctx, parentActual)
 			if derr == nil {
 				var folded *Entry
 				for _, candidate := range entries {
@@ -703,7 +711,7 @@ func (v *VFS) lookupSourced(ctx context.Context, rel string) (string, Entry, boo
 					}
 					actual := relFromParts(parentActual, candidate.Name)
 					v.rememberEntryAt(actual, candidate, epoch)
-					return result(actual, candidate, listCached), nil
+					return resultAt(actual, candidate, listCached, listSeq), nil
 				}
 				if folded != nil {
 					if folded.IsDir {
@@ -711,7 +719,7 @@ func (v *VFS) lookupSourced(ctx context.Context, rel string) (string, Entry, boo
 					}
 					actual := relFromParts(parentActual, folded.Name)
 					v.rememberEntryAt(actual, *folded, epoch)
-					return result(actual, *folded, listCached), nil
+					return resultAt(actual, *folded, listCached, listSeq), nil
 				}
 			} else {
 				listErr = derr
@@ -721,6 +729,7 @@ func (v *VFS) lookupSourced(ctx context.Context, rel string) (string, Entry, boo
 		// Fallback for drivers that can stat an object not returned by their
 		// parent listing (or whose listing failed). Use the entry's own name
 		// when it carries a different spelling.
+		statSeq := v.renameSeq.Load()
 		e, serr := v.backend.Stat(ctx, rel)
 		if serr == nil {
 			if e.IsDir {
@@ -731,7 +740,7 @@ func (v *VFS) lookupSourced(ctx context.Context, rel string) (string, Entry, boo
 				actual = relFromParts(parentActual, e.Name)
 			}
 			v.rememberEntryAt(actual, e, epoch)
-			return result(actual, e, false), nil
+			return resultAt(actual, e, false, statSeq), nil
 		}
 		if !errors.Is(serr, os.ErrNotExist) {
 			return lookupResult{}, mapBackendError(serr)
