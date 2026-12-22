@@ -2746,6 +2746,10 @@ func (v *VFS) Mkdir(name string, perm os.FileMode) error {
 	if v.closed.Load() {
 		return os.ErrClosed
 	}
+	// Serialize with rename so cached parent metadata cannot be used after
+	// the backend move but before the old subtree is invalidated.
+	v.renameMu.Lock()
+	defer v.renameMu.Unlock()
 	rel, err := cleanRel(name)
 	if err != nil {
 		return err

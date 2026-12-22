@@ -1661,6 +1661,50 @@ func TestVFSSyncDuringRenameUploadsToNewPath(t *testing.T) {
 	}
 }
 
+func TestVFSMkdirDuringBlockedRenameWaitsForInvalidation(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.dirs["a"] = true
+	bb := &blockingRenameBackend{memBackend: mb, started: make(chan struct{}), release: make(chan struct{})}
+	eff := testEffective(CacheModeOff, t.TempDir())
+	eff.AttrTimeout = time.Hour
+	eff.DirCacheTime = time.Hour
+	v, err := NewVFS(bb, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	renameDone := make(chan error, 1)
+	go func() { renameDone <- v.Rename("/a", "/b") }()
+	select {
+	case <-bb.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("rename did not reach backend")
+	}
+	mkdirDone := make(chan error, 1)
+	go func() { mkdirDone <- v.Mkdir("/a/new", 0o777) }()
+	select {
+	case err := <-mkdirDone:
+		close(bb.release)
+		t.Fatalf("Mkdir completed while rename was blocked after backend move: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(bb.release)
+	if err := <-renameDone; err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	if err := <-mkdirDone; !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Mkdir old parent after rename = %v, want os.ErrNotExist", err)
+	}
+	mb.mu.Lock()
+	oldParent := mb.dirs["a"]
+	newParent := mb.dirs["b"]
+	orphan := mb.dirs["a/new"]
+	mb.mu.Unlock()
+	if oldParent || !newParent || orphan {
+		t.Fatalf("directory state after blocked rename + Mkdir: a=%v b=%v a/new=%v; want false/true/false", oldParent, newParent, orphan)
+	}
+}
+
 type blockingCreateBackend struct {
 	*memBackend
 	blockRel string
