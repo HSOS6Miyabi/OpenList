@@ -398,7 +398,7 @@ func validateMountCacheDir(path string) error {
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
-			return nil
+			return fmt.Errorf("--vfs-cache-dir %q: root %q does not exist", path, cur)
 		}
 		cur = parent
 	}

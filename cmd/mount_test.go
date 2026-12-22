@@ -1,8 +1,10 @@
 package cmd
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -116,6 +118,26 @@ func TestValidateMountCacheDirSymlinks(t *testing.T) {
 	}
 	if err := validateMountCacheDir(fileLink); err == nil {
 		t.Fatal("symlink to a file was accepted as cache directory")
+	}
+}
+
+func TestValidateMountCacheDirMissingVolumeRoot(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("volume-root absence is Windows-specific")
+	}
+	missing := ""
+	for drive := 'Z'; drive >= 'D'; drive-- {
+		root := string(drive) + `:\`
+		if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
+			missing = root
+			break
+		}
+	}
+	if missing == "" {
+		t.Skip("no absent drive letter available")
+	}
+	if err := validateMountCacheDir(filepath.Join(missing, "cache")); err == nil {
+		t.Fatalf("cache path under missing volume root %q was accepted", missing)
 	}
 }
 
