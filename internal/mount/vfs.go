@@ -391,20 +391,6 @@ func (v *VFS) hasActiveWriteSessions() bool {
 	return snap != nil && len(snap.byRel) > 0
 }
 
-func (v *VFS) cachedEntrySnapshot(rel string) (Entry, bool) {
-	if e, ok := v.cachedAttr(rel); ok {
-		return e, true
-	}
-	if rel == "." {
-		return Entry{}, false
-	}
-	parent := stdpath.Dir(rel)
-	if parent == "/" {
-		parent = "."
-	}
-	return v.cachedDirCandidate(parent, stdpath.Base(rel))
-}
-
 type writeDirSession struct {
 	rel string
 	s   *writeSession
@@ -588,19 +574,27 @@ func (v *VFS) overlayActiveWrites(rel string, entries []Entry) []Entry {
 type lookupResult struct {
 	actual string
 	entry  Entry
+	cached bool
 }
 
 // lookup resolves rel case-insensitively and returns the remote spelling.
 func (v *VFS) lookup(ctx context.Context, rel string) (string, Entry, error) {
+	actual, e, _, err := v.lookupSourced(ctx, rel)
+	return actual, e, err
+}
+
+// lookupSourced also reports whether the returned metadata came from the
+// metadata cache (rather than a fresh session/backend observation).
+func (v *VFS) lookupSourced(ctx context.Context, rel string) (string, Entry, bool, error) {
 	if v.closed.Load() {
-		return "", Entry{}, os.ErrClosed
+		return "", Entry{}, false, os.ErrClosed
 	}
 	if rel == "." {
 		if e, ok := v.cachedAttr("."); ok {
 			e.Name = ""
 			e.Size = 0
 			e.IsDir = true
-			return ".", e, nil
+			return ".", e, true, nil
 		}
 		epoch := v.metaEpochValue()
 		res, err, _ := v.statGroup.Do(lookupFlightKey(epoch, "."), func() (lookupResult, error) {
@@ -615,23 +609,23 @@ func (v *VFS) lookup(ctx context.Context, rel string) (string, Entry, error) {
 			return lookupResult{actual: ".", entry: e}, nil
 		})
 		if err != nil {
-			return "", Entry{}, err
+			return "", Entry{}, false, err
 		}
-		return ".", res.entry, nil
+		return ".", res.entry, res.cached, nil
 	}
 	if e, ok := v.sessionEntry(rel); ok {
-		return rel, e, nil
+		return rel, e, false, nil
 	}
 	if e, ok := v.cachedAttr(rel); ok {
-		return rel, e, nil
+		return rel, e, true, nil
 	}
 	flightEpoch := v.metaEpochValue()
 	res, err, _ := v.statGroup.Do(lookupFlightKey(flightEpoch, rel), func() (lookupResult, error) {
 		if e, ok := v.sessionEntry(rel); ok {
-			return lookupResult{actual: rel, entry: e}, nil
+			return lookupResult{actual: rel, entry: e, cached: false}, nil
 		}
 		if e, ok := v.cachedAttr(rel); ok {
-			return lookupResult{actual: rel, entry: e}, nil
+			return lookupResult{actual: rel, entry: e, cached: true}, nil
 		}
 		epoch := v.metaEpochValue()
 		parent := stdpath.Dir(rel)
@@ -670,7 +664,7 @@ func (v *VFS) lookup(ctx context.Context, rel string) (string, Entry, error) {
 					}
 					actual := relFromParts(parentActual, candidate.Name)
 					v.rememberEntryAt(actual, candidate, epoch)
-					return lookupResult{actual: actual, entry: candidate}, nil
+					return lookupResult{actual: actual, entry: candidate, cached: true}, nil
 				}
 			}
 			entries, derr := v.listDir(ctx, parentActual)
@@ -728,9 +722,9 @@ func (v *VFS) lookup(ctx context.Context, rel string) (string, Entry, error) {
 		return lookupResult{}, os.ErrNotExist
 	})
 	if err != nil {
-		return "", Entry{}, err
+		return "", Entry{}, false, err
 	}
-	return res.actual, res.entry, nil
+	return res.actual, res.entry, res.cached, nil
 }
 
 type fileInfo struct {
@@ -1161,7 +1155,17 @@ func isRangeNotSatisfiable(err error) bool {
 // scanUnknownSize reads an unknown-size object to backend EOF, optionally
 // invoking write for each chunk, and returns the number of bytes observed.
 func (v *VFS) scanUnknownSize(rel string, write func(off int64, p []byte) error) (int64, error) {
-	buf := make([]byte, 1<<20)
+	scanSize := int64(1 << 20)
+	if v.opts.ReadChunkSize > scanSize {
+		scanSize = v.opts.ReadChunkSize
+	}
+	if v.opts.ReadAhead > 0 {
+		scanSize += v.opts.ReadAhead
+	}
+	if max := int64(32 << 20); scanSize > max {
+		scanSize = max
+	}
+	buf := make([]byte, scanSize)
 	var off int64
 	for {
 		rc, err := v.backend.OpenRange(v.ctx, rel, off, int64(len(buf)))
@@ -1416,10 +1420,13 @@ func (v *VFS) noteUnknownRangeIdentity(rel string, e Entry) {
 	old, seen := v.unknownRangeIdent[rel]
 	changed := seen && old != ident
 	v.unknownRangeIdent[rel] = ident
-	v.cacheKeyMu.Unlock()
 	if changed {
-		v.invalidateRangeCachePath(rel)
+		if v.cacheKeyActive[rel] == 0 {
+			delete(v.cacheKeys, rel)
+		}
+		v.rangeCache.Invalidate(rel)
 	}
+	v.cacheKeyMu.Unlock()
 }
 
 func (v *VFS) readAt(ctx context.Context, rel string, e Entry, off int64, p []byte, direct *directReadBuf) (int, error) {
@@ -1428,9 +1435,6 @@ func (v *VFS) readAt(ctx context.Context, rel string, e Entry, off int64, p []by
 	}
 	size := e.Size
 	unknownSize := size < 0
-	if unknownSize {
-		v.noteUnknownRangeIdentity(rel, e)
-	}
 	if size < 0 {
 		size = math.MaxInt64
 	}
@@ -1504,12 +1508,11 @@ func (v *VFS) openFileRel(rel string, flag int, perm os.FileMode) (File, error) 
 		preSeq = state.seq
 		preSeqActive = state.active
 	}
-	preCachedEntry, preCached := v.cachedEntrySnapshot(rel)
 	wasRenameActive := preSeqActive
-	actual, e, err := v.lookup(v.ctx, rel)
+	actual, e, cacheHit, err := v.lookupSourced(v.ctx, rel)
 	observedSeq := v.renameSeq.Load()
 	observedInFlight := wasRenameActive || v.renameActive.Load() || observedSeq != preSeq
-	observedCached := err == nil && preCached && sameCachedObservation(e, preCachedEntry)
+	observedCached := err == nil && cacheHit
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
@@ -2036,7 +2039,7 @@ func (f *vfsFile) refreshReadMetadataLocked() {
 		}
 	}
 	epochBefore := f.v.metaEpochValue()
-	actual, e, err := f.v.lookup(f.v.ctx, f.rel)
+	actual, e, cacheHit, err := f.v.lookupSourced(f.v.ctx, f.rel)
 	if err != nil || e.IsDir {
 		return
 	}
@@ -2104,10 +2107,16 @@ func (f *vfsFile) refreshReadMetadataLocked() {
 	if changed {
 		f.direct = directReadBuf{}
 	}
-	if identityChanged {
-		// An unknown-size object has no declared size to change the range
-		// cache key; identity changes must invalidate old blocks explicitly.
+	if identityChanged && e.Size >= 0 {
+		// Known-size identity changes may keep the same declared size, so
+		// stale blocks must be invalidated explicitly too.
 		f.v.invalidateRangeCachePath(actual)
+	}
+	if e.Size < 0 && !cacheHit {
+		// Unknown-size cache blocks are keyed by MaxInt64; record the freshest
+		// observed identity and invalidate only when it changed. Reads from a
+		// stale handle must not overwrite this newer observation.
+		f.v.noteUnknownRangeIdentity(actual, e)
 	}
 }
 
@@ -2696,6 +2705,11 @@ func (v *VFS) invalidateSubtree(rel string) {
 			if v.cacheKeyActive[key] == 0 {
 				delete(v.cacheKeys, key)
 			}
+		}
+	}
+	for key := range v.unknownRangeIdent {
+		if key == rel || strings.HasPrefix(key, prefix) {
+			delete(v.unknownRangeIdent, key)
 		}
 	}
 	v.cacheKeyMu.Unlock()

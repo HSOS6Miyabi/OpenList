@@ -3416,6 +3416,25 @@ func TestVFSUnknownSizeReadAheadDoesNotProbePastEOF(t *testing.T) {
 	}
 }
 
+func TestVFSInvalidateSubtreeDropsUnknownRangeIdentity(t *testing.T) {
+	v, _ := newTestVFS(t, CacheModeFull, Capabilities{RangeReads: true, RandomWrites: true})
+	defer v.Close()
+	entry := Entry{Name: "file", ID: "id", Size: -1, ModTime: time.Unix(1700000000, 0)}
+	v.noteUnknownRangeIdentity("dir/file", entry)
+	v.noteUnknownRangeIdentity("keep/file", entry)
+	v.invalidateSubtree("dir")
+	v.cacheKeyMu.Lock()
+	_, removed := v.unknownRangeIdent["dir/file"]
+	_, kept := v.unknownRangeIdent["keep/file"]
+	v.cacheKeyMu.Unlock()
+	if removed {
+		t.Fatal("unknown range identity for removed subtree survived invalidation")
+	}
+	if !kept {
+		t.Fatal("unknown range identity for unrelated path was dropped")
+	}
+}
+
 func (b *delayedStatBackend) Stat(ctx context.Context, rel string) (Entry, error) {
 	if rel == b.blockRel {
 		b.mu.Lock()
@@ -3763,6 +3782,22 @@ func TestCachedObservationIdentityRequiresUnchangedMetadata(t *testing.T) {
 	}
 	if sameCachedObservation(noID, Entry{Name: "a", Size: 4, ModTime: time.Unix(1700000000, 0)}) {
 		t.Fatal("different size without IDs should not match")
+	}
+}
+
+func TestVFSLookupSourcedReportsCacheOrigin(t *testing.T) {
+	v, b := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
+	defer v.Close()
+	b.files["origin.txt"] = []byte("abc")
+	if _, _, hit, err := v.lookupSourced(v.ctx, "origin.txt"); err != nil || hit {
+		t.Fatalf("initial lookupSourced = hit=%v err=%v; want fresh miss", hit, err)
+	}
+	if _, _, hit, err := v.lookupSourced(v.ctx, "origin.txt"); err != nil || !hit {
+		t.Fatalf("second lookupSourced = hit=%v err=%v; want cache hit", hit, err)
+	}
+	v.clearMeta()
+	if _, _, hit, err := v.lookupSourced(v.ctx, "origin.txt"); err != nil || hit {
+		t.Fatalf("post-invalidation lookupSourced = hit=%v err=%v; want fresh miss", hit, err)
 	}
 }
 
