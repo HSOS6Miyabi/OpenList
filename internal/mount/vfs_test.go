@@ -1916,6 +1916,97 @@ func TestVFSFileTruncateAndConstrainedWrite(t *testing.T) {
 	_ = ro.Close()
 }
 
+type delayedStatBackend struct {
+	*memBackend
+	mu       sync.Mutex
+	blockRel string
+	blocked  bool
+	started  chan struct{}
+	release  chan struct{}
+}
+
+func (b *delayedStatBackend) Stat(ctx context.Context, rel string) (Entry, error) {
+	if rel == b.blockRel {
+		b.mu.Lock()
+		if !b.blocked {
+			b.blocked = true
+			b.mu.Unlock()
+			close(b.started)
+			<-b.release
+			return b.memBackend.Stat(ctx, rel)
+		}
+		b.mu.Unlock()
+	}
+	return b.memBackend.Stat(ctx, rel)
+}
+
+func TestVFSOpenCreateTruncMeetsConcurrentCreatedSession(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	db := &delayedStatBackend{memBackend: mb, blockRel: "race-trunc.txt", started: make(chan struct{}), release: make(chan struct{})}
+	v, err := NewVFS(db, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	type openResult struct {
+		f   File
+		err error
+	}
+	truncOpen := make(chan openResult, 1)
+	go func() {
+		f, err := v.OpenFile("/race-trunc.txt", os.O_CREATE|os.O_TRUNC|os.O_RDWR, 0o666)
+		truncOpen <- openResult{f: f, err: err}
+	}()
+	select {
+	case <-db.started:
+	case <-time.After(5 * time.Second):
+		close(db.release)
+		t.Fatal("initial lookup did not reach delayed Stat")
+	}
+	// Create a staging session directly (not yet uploaded) while the O_TRUNC
+	// open has already observed the path as missing. A regular OpenFile or
+	// acquireWrite would join the same in-flight Stat via singleflight and
+	// block.
+	session, err := v.createWriteSession("race-trunc.txt", Entry{Name: "race-trunc.txt"}, false)
+	if err != nil {
+		close(db.release)
+		t.Fatal(err)
+	}
+	v.writeMu.Lock()
+	v.writes["race-trunc.txt"] = session
+	v.writeMu.Unlock()
+	session.mu.Lock()
+	_, err = session.f.Write([]byte("old"))
+	session.mu.Unlock()
+	if err != nil {
+		close(db.release)
+		t.Fatal(err)
+	}
+	close(db.release)
+	res := <-truncOpen
+	if res.err != nil {
+		t.Fatalf("O_CREATE|O_TRUNC open: %v", res.err)
+	}
+	if st, err := res.f.Stat(); err != nil || st.Size() != 0 {
+		t.Fatalf("O_CREATE|O_TRUNC race open size = %v, %v; want 0", st, err)
+	}
+	if _, err := res.f.WriteAt([]byte("A"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := res.f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.releaseWrite(session, true); err != nil {
+		t.Fatal(err)
+	}
+	mb.mu.Lock()
+	final := string(mb.files["race-trunc.txt"])
+	mb.mu.Unlock()
+	if final != "A" {
+		t.Fatalf("backend after O_CREATE|O_TRUNC race = %q, want A", final)
+	}
+}
+
 func TestVFSOpenExclusiveConcurrentCreates(t *testing.T) {
 	v, _ := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
 	const n = 8

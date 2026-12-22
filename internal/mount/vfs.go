@@ -1241,7 +1241,7 @@ func (v *VFS) openFileRel(rel string, flag int, perm os.FileMode) (File, error) 
 		s, aerr := v.acquireWrite(writeOpenRequest{
 			rel:         actual,
 			entry:       e,
-			materialize: !(exists && flag&os.O_TRUNC != 0),
+			materialize: flag&os.O_TRUNC == 0,
 			namespace:   openNamespace,
 			exclusive:   creating && flag&os.O_EXCL != 0,
 			create:      creating,
@@ -1249,7 +1249,7 @@ func (v *VFS) openFileRel(rel string, flag int, perm os.FileMode) (File, error) 
 		if aerr != nil {
 			return nil, aerr
 		}
-		if exists && flag&os.O_TRUNC != 0 {
+		if flag&os.O_TRUNC != 0 {
 			v.lifeMu.RLock()
 			s.mu.Lock()
 			var err error

@@ -879,6 +879,7 @@ func (c *rangeCache) unpinEntry(e *rangeBlockEntry) {
 	c.mu.Unlock()
 	if path != "" {
 		c.removePaths([]string{path})
+		c.enforceBudget()
 	}
 }
 

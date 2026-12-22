@@ -122,7 +122,9 @@ func loadMountStorage(ctx context.Context, target storageModel.Storage, enabled 
 			}
 			// A previous initialization failed before cleanup. Reuse the
 			// mount path only after dropping the failed driver's timers.
-			_ = existing.Drop(context.Background())
+			if err := existing.Drop(context.Background()); err != nil {
+				return fmt.Errorf("drop failed driver for storage %q: %w", mp, err)
+			}
 		}
 		if visiting[mp] {
 			return fmt.Errorf("reference cycle at storage %q", mp)

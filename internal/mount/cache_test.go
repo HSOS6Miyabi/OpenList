@@ -1920,6 +1920,50 @@ func TestRangeCacheFailedDeletionKeepsBudgetAccountingAndRetries(t *testing.T) {
 	}
 }
 
+func TestRangeCacheUnpinFailureEnforcesBudget(t *testing.T) {
+	const block = int64(16)
+	content := rcTestContent(2 * int(block))
+	c, _ := newRCTestCache(t, block, block, time.Minute)
+	clock := newRCTestClock()
+	c.now = clock.Now
+	src := newRCTestSource(content)
+	rcTestMustRead(t, c, "A", block, 0, int(block), src.fetch, 0)
+	c.mu.Lock()
+	entryA := c.keys[rangeCacheKeyHash("A")].blocks[0]
+	entryA.pins++
+	pathA := entryA.path
+	c.mu.Unlock()
+	// Expire the pinned block while another block fills the budget.
+	clock.Advance(2 * time.Minute)
+	rcTestMustRead(t, c, "B", block, 0, int(block), src.fetch, 0)
+	fail := &atomic.Bool{}
+	fail.Store(true)
+	origRemove := c.removeFile
+	c.removeFile = func(p string) error {
+		if p == pathA && fail.Load() {
+			return errors.New("injected pinned delete failure")
+		}
+		return origRemove(p)
+	}
+	// Unpinning triggers deferred deletion; it fails and must evict B so
+	// totalSize+orphanSize stays within maxSize.
+	c.unpinEntry(entryA)
+	c.mu.Lock()
+	total, orphan, entries := c.totalSize, c.orphanSize, 0
+	for _, ks := range c.keys {
+		entries += len(ks.blocks)
+	}
+	c.mu.Unlock()
+	if total != 0 || orphan != block || entries != 0 {
+		t.Fatalf("after failed deferred delete: total=%d orphan=%d entries=%d; want 0/%d/0", total, orphan, entries, block)
+	}
+	fail.Store(false)
+	c.retryOrphans()
+	if _, err := os.Stat(pathA); !os.IsNotExist(err) {
+		t.Fatalf("pinned orphan still exists after retry: %v", err)
+	}
+}
+
 func TestRangeCacheDiscardUnadmittedTracksDeleteFailure(t *testing.T) {
 	const block = int64(16)
 	c, _ := newRCTestCache(t, block, block, 0)

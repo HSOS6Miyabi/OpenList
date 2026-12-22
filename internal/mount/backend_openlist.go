@@ -228,12 +228,28 @@ func (b *OpenListBackend) OpenRange(ctx context.Context, rel string, offset, len
 
 func apiBaseURL(ctx context.Context) string {
 	if v := conf.GetApiUrl(ctx); v != "" {
-		return v
+		return trimURLPathSlash(v)
 	}
 	if conf.Conf == nil {
 		return ""
 	}
-	return strings.TrimRight(conf.Conf.SiteURL, "/")
+	return trimURLPathSlash(conf.Conf.SiteURL)
+}
+
+func trimURLPathSlash(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return strings.TrimRight(raw, "/")
+	}
+	u.Path = strings.TrimRight(u.Path, "/")
+	if u.RawPath != "" {
+		u.RawPath = strings.TrimRight(u.RawPath, "/")
+	}
+	return u.String()
 }
 
 func resolveLinkURL(raw, base string) (string, error) {
@@ -267,7 +283,10 @@ func resolveLinkURL(raw, base string) (string, error) {
 		}
 	}
 	rel := *u
-	if strings.HasPrefix(rel.Path, "/") {
+	// Only a literal leading slash is root-relative. An encoded "%2Fapi"
+	// segment decodes to a leading Path slash but must stay a relative segment
+	// so the site_url path prefix is preserved.
+	if strings.HasPrefix(u.EscapedPath(), "/") {
 		rel.Path = strings.TrimPrefix(rel.Path, "/")
 		if rel.RawPath != "" {
 			rel.RawPath = strings.TrimPrefix(rel.RawPath, "/")
@@ -347,25 +366,46 @@ func (b *OpenListBackend) Rename(ctx context.Context, oldRel, newRel string) err
 	newDir, newBase := stdpath.Split(newFull)
 	oldDir = utils.FixAndCleanPath(oldDir)
 	newDir = utils.FixAndCleanPath(newDir)
+	// Compensation/cleanup must still run if the caller's context is canceled
+	// midway through a slow rename or deadline expiry.
+	rollbackCtx, cancelRollback := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancelRollback()
 	// Probe for source and destination existence before mutating anything.
 	// On case-insensitive backends (notably Local on Windows), Stat of a
 	// case-variant destination resolves to the source itself; removing that
 	// "target" first would delete the file we are about to rename.
-	if _, err := op.Get(ctx, b.storage, oldFull, true); err != nil {
+	oldObj, err := op.Get(ctx, b.storage, oldFull, true)
+	if err != nil {
 		return mapBackendError(err)
 	}
 	targetExists := false
-	if _, err := op.Get(ctx, b.storage, newFull, true); err == nil {
+	var targetObj model.Obj
+	if obj, err := op.Get(ctx, b.storage, newFull, true); err == nil {
+		targetObj = obj
 		targetExists = true
 	} else if !errs.IsObjectNotFound(err) {
 		return mapBackendError(err)
 	}
-	caseOnly := oldFull != newFull && strings.EqualFold(oldFull, newFull)
+	// Case differences are only an alias on a case-insensitive namespace.
+	// On a case-sensitive backend "/A/x" -> "/a/y" may move between distinct
+	// directories, and "/dir/a" -> "/dir/A" may replace a distinct file.
+	caseOnly := oldFull != newFull && strings.EqualFold(oldFull, newFull) && sameStorageObject(oldObj, targetObj)
 	// Paths differing only by case refer to the same directory on
 	// case-insensitive backends (notably Local on Windows). Treat them as a
 	// same-directory rename instead of going through the cross-directory
 	// backup flow, which would mistake the source for a basename collision.
-	sameDir := oldDir == newDir || strings.EqualFold(oldDir, newDir)
+	sameDir := oldDir == newDir
+	if !sameDir && strings.EqualFold(oldDir, newDir) {
+		// On a case-insensitive namespace, newDir/oldBase is the source itself.
+		// On a case-sensitive namespace it is a distinct object (or missing),
+		// in which case this is a genuine cross-directory move.
+		collisionObj, gerr := op.Get(ctx, b.storage, stdpath.Join(newDir, oldBase), true)
+		if gerr == nil {
+			sameDir = sameStorageObject(oldObj, collisionObj)
+		} else if !errs.IsObjectNotFound(gerr) {
+			return mapBackendError(gerr)
+		}
+	}
 	if sameDir {
 		// Try the driver's rename directly first. Most drivers replace an
 		// existing target atomically; for those that refuse a collision we
@@ -387,13 +427,13 @@ func (b *OpenListBackend) Rename(ctx context.Context, oldRel, newRel string) err
 			return fmt.Errorf("rename %s -> %s: %w (backup target: %v)", oldFull, newFull, mapBackendError(firstErr), mapBackendError(err))
 		}
 		if err := op.Rename(ctx, b.storage, oldFull, newBase); err != nil {
-			restoreErr := op.Rename(ctx, b.storage, backupFull, newBase)
+			restoreErr := op.Rename(rollbackCtx, b.storage, backupFull, newBase)
 			if restoreErr != nil {
 				return fmt.Errorf("rename %s -> %s: %w (restore target failed; original target backup retained at %s: %v)", oldFull, newFull, mapBackendError(err), backupFull, mapBackendError(restoreErr))
 			}
 			return mapBackendError(err)
 		}
-		if err := op.Remove(ctx, b.storage, backupFull); err != nil {
+		if err := op.Remove(rollbackCtx, b.storage, backupFull); err != nil {
 			return &renameCleanupError{Err: fmt.Errorf("rename succeeded but removing backup %s failed: %w", backupFull, err)}
 		}
 		return nil
@@ -423,7 +463,7 @@ func (b *OpenListBackend) Rename(ctx context.Context, oldRel, newRel string) err
 					continue
 				}
 			}
-			if err := op.Rename(ctx, b.storage, bk.backup, stdpath.Base(bk.original)); err != nil {
+			if err := op.Rename(rollbackCtx, b.storage, bk.backup, stdpath.Base(bk.original)); err != nil {
 				restoreErrs = append(restoreErrs, fmt.Errorf("restore backup %s (retained at %s): %w", bk.original, bk.backup, mapBackendError(err)))
 			}
 		}
@@ -476,7 +516,7 @@ func (b *OpenListBackend) Rename(ctx context.Context, oldRel, newRel string) err
 			finalErr := mapBackendError(err)
 			var errsList []error
 			errsList = append(errsList, fmt.Errorf("rename %s -> %s: %w", collisionFull, newFull, finalErr))
-			backErr := op.Move(ctx, b.storage, collisionFull, oldDir)
+			backErr := op.Move(rollbackCtx, b.storage, collisionFull, oldDir)
 			if backErr != nil {
 				errsList = append(errsList, fmt.Errorf("restore source: %w", mapBackendError(backErr)))
 			}
@@ -492,14 +532,14 @@ func (b *OpenListBackend) Rename(ctx context.Context, oldRel, newRel string) err
 			// The backup was an unrelated file occupying the moved source's
 			// old basename; put it back now that the moved source has been
 			// renamed to its requested final name.
-			if err := op.Rename(ctx, b.storage, bk.backup, stdpath.Base(bk.original)); err != nil {
+			if err := op.Rename(rollbackCtx, b.storage, bk.backup, stdpath.Base(bk.original)); err != nil {
 				// One immediate retry; a transient backend error should not
 				// leave the unrelated file stranded under the backup name.
-				if retryErr := op.Rename(ctx, b.storage, bk.backup, stdpath.Base(bk.original)); retryErr != nil {
+				if retryErr := op.Rename(rollbackCtx, b.storage, bk.backup, stdpath.Base(bk.original)); retryErr != nil {
 					cleanupErrs = append(cleanupErrs, fmt.Errorf("rename succeeded but restoring unrelated file %s from %s failed: %w", bk.original, bk.backup, err))
 				}
 			}
-		} else if err := op.Remove(ctx, b.storage, bk.backup); err != nil {
+		} else if err := op.Remove(rollbackCtx, b.storage, bk.backup); err != nil {
 			cleanupErrs = append(cleanupErrs, fmt.Errorf("rename succeeded but removing replaced target backup %s failed: %w", bk.backup, err))
 		}
 	}
@@ -527,6 +567,22 @@ func (b *OpenListBackend) pathExists(ctx context.Context, full string) (bool, er
 	} else {
 		return false, mapBackendError(err)
 	}
+}
+
+// sameStorageObject reports whether a and b identify the same backend object.
+// Some drivers expose unique IDs; for drivers without IDs (such as Local) the
+// canonical object name, type, size and modification time distinguish a
+// case-insensitive alias from two genuinely distinct case-variant entries.
+func sameStorageObject(a, b model.Obj) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	aid, bid := a.GetID(), b.GetID()
+	if aid != "" || bid != "" {
+		return aid != "" && aid == bid
+	}
+	return a.GetName() == b.GetName() && a.IsDir() == b.IsDir() &&
+		a.GetSize() == b.GetSize() && a.ModTime().Equal(b.ModTime())
 }
 
 func (b *OpenListBackend) uniqueTemporarySibling(ctx context.Context, full string) (string, error) {

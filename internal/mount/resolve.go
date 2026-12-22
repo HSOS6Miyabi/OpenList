@@ -88,24 +88,40 @@ func ResolveRemote(remote string, storages []model.Storage) (*ResolvedRemote, er
 	want := utils.FixAndCleanPath(remote)
 	var best *model.Storage
 	bestLen := -1
+	bestSub := "/"
 	for i := range storages {
 		mp := utils.FixAndCleanPath(storages[i].MountPath)
-		if want == mp || mp == "/" || strings.HasPrefix(want, strings.TrimSuffix(mp, "/")+"/") {
+		if mp == "/" {
 			if len(mp) > bestLen {
 				best = &storages[i]
 				bestLen = len(mp)
+				bestSub = want
 			}
+			continue
+		}
+		trimmed := strings.TrimSuffix(mp, "/")
+		if len(want) < len(trimmed) || !strings.EqualFold(want[:len(trimmed)], trimmed) {
+			continue
+		}
+		var sub string
+		switch {
+		case len(want) == len(trimmed):
+			sub = "/"
+		case want[len(trimmed)] == '/':
+			sub = want[len(trimmed):]
+		default:
+			continue
+		}
+		if len(mp) > bestLen {
+			best = &storages[i]
+			bestLen = len(mp)
+			bestSub = sub
 		}
 	}
 	if best == nil {
 		return nil, fmt.Errorf("no enabled storage covers path %q (available: %s)", remote, remoteNames(storages))
 	}
-	mp := strings.TrimSuffix(utils.FixAndCleanPath(best.MountPath), "/")
-	sub := strings.TrimPrefix(want, mp)
-	if sub == "" {
-		sub = "/"
-	}
-	return resolved(best, sub, remote)
+	return resolved(best, bestSub, remote)
 }
 
 func resolved(st *model.Storage, sub, original string) (*ResolvedRemote, error) {

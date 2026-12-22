@@ -280,6 +280,7 @@ func TestResolveLinkURL(t *testing.T) {
 		{"api/raw", "https://openlist.example/openlist", "https://openlist.example/openlist/api/raw", false},
 		{"api/raw", "https://openlist.example", "https://openlist.example/api/raw", false},
 		{"/p/file", "https://openlist.example/a%2Fb", "https://openlist.example/a%2Fb/p/file", false},
+		{"%2Fapi", "https://openlist.example/openlist", "https://openlist.example/openlist/%2Fapi", false},
 		{"/api/raw", "/openlist", "", true},
 		{"/api/raw", "", "", true},
 		{"/api/raw", "not a url", "", true},
@@ -293,6 +294,15 @@ func TestResolveLinkURL(t *testing.T) {
 		if err == nil && got != tt.want {
 			t.Errorf("resolveLinkURL(%q,%q)=%q want %q", tt.raw, tt.base, got, tt.want)
 		}
+	}
+}
+
+func TestTrimURLPathSlashOnlyTrimsPath(t *testing.T) {
+	if got := trimURLPathSlash("https://host/openlist/?next=/"); got != "https://host/openlist?next=/" {
+		t.Fatalf("trimURLPathSlash kept/trimmed wrong slash: %q", got)
+	}
+	if got := trimURLPathSlash("https://host/a%2Fb/"); got != "https://host/a%2Fb" {
+		t.Fatalf("trimURLPathSlash encoded path = %q", got)
 	}
 }
 
