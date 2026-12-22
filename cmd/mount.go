@@ -467,7 +467,7 @@ func validateMountCacheOverlap(mountPoint string, effective mount.EffectiveOptio
 	}
 	mountPath, err := canonicalLocalPath(mountPoint)
 	if err != nil {
-		return nil
+		return fmt.Errorf("resolve mount point %q for cache overlap check: %w", mountPoint, err)
 	}
 	paths := []struct {
 		label string
@@ -481,7 +481,10 @@ func validateMountCacheOverlap(mountPoint string, effective mount.EffectiveOptio
 	}
 	for _, candidate := range paths {
 		target, cerr := canonicalLocalPath(candidate.path)
-		if cerr != nil || target == "" {
+		if cerr != nil {
+			return fmt.Errorf("resolve --vfs-cache-dir %s (%s) for overlap check: %w", candidate.path, candidate.label, cerr)
+		}
+		if target == "" {
 			continue
 		}
 		if localPathWithin(mountPath, target) {
@@ -497,11 +500,7 @@ func canonicalLocalPath(path string) (string, error) {
 		return "", nil
 	}
 	if runtime.GOOS == "windows" {
-		if strings.HasPrefix(path, `\\?\UNC\`) {
-			path = `\\` + path[len(`\\?\UNC\`):]
-		} else if strings.HasPrefix(path, `\\?\`) || strings.HasPrefix(path, `\\.\`) {
-			path = path[4:]
-		}
+		path = normalizeWindowsInputPath(path)
 	}
 	abs, err := filepath.Abs(path)
 	if err != nil {
@@ -529,9 +528,32 @@ func canonicalLocalPath(path string) (string, error) {
 		if parent == cur {
 			return abs, nil
 		}
-		tail = append(tail, filepath.Base(cur))
+		part := filepath.Base(cur)
+		if runtime.GOOS == "windows" && part != "." && part != ".." {
+			part = strings.TrimRight(part, " .")
+		}
+		tail = append(tail, part)
 		cur = parent
 	}
+}
+
+// normalizeWindowsInputPath strips only drive-letter extended prefixes and
+// \\?\UNC\ aliases. Volume-GUID paths must retain their \\?\ prefix for
+// filepath.Abs and Win32 handle APIs to treat them as absolute.
+func normalizeWindowsInputPath(path string) string {
+	lower := strings.ToLower(path)
+	if strings.HasPrefix(lower, `\\?\unc\`) {
+		return `\\` + path[len(`\\?\UNC\`):]
+	}
+	for _, prefix := range []string{`\\?\`, `\\.\`} {
+		if strings.HasPrefix(path, prefix) {
+			rest := path[len(prefix):]
+			if len(rest) >= 2 && rest[1] == ':' {
+				return rest
+			}
+		}
+	}
+	return path
 }
 
 func localPathWithin(parent, target string) bool {

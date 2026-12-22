@@ -290,6 +290,14 @@ func TestValidateMountCacheOverlap(t *testing.T) {
 		if err := validateMountCacheOverlap(mountPoint, eff, caps); err == nil {
 			t.Fatal("extended-length cache path overlap accepted")
 		}
+		eff.CacheDir = mountPoint + "."
+		if err := validateMountCacheOverlap(mountPoint, eff, caps); err == nil {
+			t.Fatal("trailing-dot alias overlap accepted")
+		}
+		eff.CacheDir = filepath.Join(mountPoint+".", "cache")
+		if err := validateMountCacheOverlap(mountPoint, eff, caps); err == nil {
+			t.Fatal("trailing-dot ancestor overlap accepted")
+		}
 	}
 }
 
