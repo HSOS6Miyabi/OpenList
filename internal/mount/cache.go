@@ -11,6 +11,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -94,6 +95,8 @@ type rangeCache struct {
 	closeCleanupMu sync.Mutex
 	closeErr       error
 	removeDir      func(string) error
+	lease          *cacheSessionLease
+	leasePath      string
 
 	fileSeq atomic.Uint64
 
@@ -243,13 +246,32 @@ func newRangeCache(dir string, blockSize, maxSize int64, maxAge time.Duration) (
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("mount: range cache: create cache root: %w", err)
 	}
-	root, err := os.MkdirTemp(dir, "rangecache-")
-	if err != nil {
-		return nil, fmt.Errorf("mount: range cache: create session directory: %w", err)
+	reapStaleRangeCacheSessions(dir)
+	var err error
+	var root string
+	var lease *cacheSessionLease
+	var leasePath string
+	for attempt := 0; attempt < 3; attempt++ {
+		root, err = os.MkdirTemp(dir, "rangecache-")
+		if err != nil {
+			return nil, fmt.Errorf("mount: range cache: create session directory: %w", err)
+		}
+		leasePath = filepath.Join(dir, ".rangecache-lease-"+strings.TrimPrefix(filepath.Base(root), "rangecache-"))
+		lease, err = acquireCacheSessionLease(leasePath)
+		if err == nil {
+			break
+		}
+		_ = os.RemoveAll(root)
+		root = ""
+	}
+	if root == "" || lease == nil {
+		return nil, fmt.Errorf("mount: range cache: lease session directory: %w", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &rangeCache{
 		dir:           root,
+		lease:         lease,
+		leasePath:     leasePath,
 		blockSize:     blockSize,
 		maxSize:       maxSize,
 		maxAge:        maxAge,
@@ -273,6 +295,31 @@ func newRangeCache(dir string, blockSize, maxSize int64, maxAge time.Duration) (
 		go c.prefetchWorker()
 	}
 	return c, nil
+}
+
+// reapStaleRangeCacheSessions removes sibling rangecache-* directories whose
+// per-session lease can be acquired, proving their owner is gone. A live
+// session holds an exclusive lock on its sibling .rangecache-lease-* file for
+// its lifetime.
+func reapStaleRangeCacheSessions(dir string) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "rangecache-") {
+			continue
+		}
+		path := filepath.Join(dir, entry.Name())
+		leasePath := filepath.Join(dir, ".rangecache-lease-"+strings.TrimPrefix(entry.Name(), "rangecache-"))
+		lease, err := acquireCacheSessionLease(leasePath)
+		if err != nil {
+			continue
+		}
+		_ = lease.release()
+		_ = os.Remove(leasePath)
+		_ = os.RemoveAll(path)
+	}
 }
 
 // rangeCacheKeyHash returns the lower-case hex SHA-256 of an opaque caller
@@ -534,6 +581,14 @@ func (c *rangeCache) Close() error {
 		}
 		c.retainedFiles = 0
 		c.mu.Unlock()
+		if c.lease != nil {
+			_ = c.lease.release()
+			c.lease = nil
+		}
+		if c.leasePath != "" {
+			_ = os.Remove(c.leasePath)
+			c.leasePath = ""
+		}
 		c.closeErr = c.removeSessionDir()
 	})
 	c.closeCleanupMu.Lock()

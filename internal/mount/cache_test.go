@@ -2788,17 +2788,18 @@ func TestRangeCacheHashedKeysAndInstanceIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read root: %v", err)
 	}
-	if len(rootEntries) != 2 {
-		names := make([]string, len(rootEntries))
-		for i, ent := range rootEntries {
-			names[i] = ent.Name()
-		}
-		t.Fatalf("cache root contains %d entries (%v), want 2 session dirs", len(rootEntries), names)
-	}
+	sessionDirs := 0
 	for _, ent := range rootEntries {
+		if !ent.IsDir() && strings.HasPrefix(ent.Name(), ".rangecache-lease-") {
+			continue
+		}
 		if !ent.IsDir() || !strings.HasPrefix(ent.Name(), "rangecache-") {
 			t.Fatalf("unexpected entry %q in cache root", ent.Name())
 		}
+		sessionDirs++
+	}
+	if sessionDirs != 2 {
+		t.Fatalf("cache root contains %d session dirs, want 2", sessionDirs)
 	}
 
 	// Closing c1 removes only c1's directory; c2 keeps working and its hits
@@ -3059,5 +3060,35 @@ func TestRangeCacheCloseRetriesSessionDirectoryCleanup(t *testing.T) {
 	}
 	if err := c.Close(); err != nil {
 		t.Fatalf("idempotent Close after retry success: %v", err)
+	}
+}
+
+func TestRangeCacheStartupReapsStaleSessionsButKeepsLive(t *testing.T) {
+	root := t.TempDir()
+	live, err := newRangeCache(root, 16, 64, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer live.Close()
+	stale := filepath.Join(root, "rangecache-stale")
+	if err := os.Mkdir(stale, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stale, "old.blk"), []byte("stale"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	other, err := newRangeCache(root, 16, 64, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale session directory after startup reaping: %v; want not exist", err)
+	}
+	if _, err := os.Stat(live.dir); err != nil {
+		t.Fatalf("live sibling session directory was removed: %v", err)
+	}
+	if _, err := os.Stat(other.dir); err != nil {
+		t.Fatalf("new session directory missing: %v", err)
 	}
 }
