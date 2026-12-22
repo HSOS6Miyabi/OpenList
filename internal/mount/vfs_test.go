@@ -663,6 +663,34 @@ func TestVFSAppendAdvancesHandleOffset(t *testing.T) {
 	}
 }
 
+func TestVFSMetadataCachesSweepExpiredEntries(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	eff := testEffective(CacheModeOff, t.TempDir())
+	eff.AttrTimeout = time.Hour
+	eff.DirCacheTime = time.Hour
+	v, err := NewVFS(mb, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	v.metaMu.Lock()
+	past := time.Now().Add(-time.Minute)
+	for i := 0; i < 1100; i++ {
+		v.attrs[fmt.Sprintf("old-a-%d", i)] = attrCacheEntry{expires: past}
+	}
+	for i := 0; i < 300; i++ {
+		v.dirs[fmt.Sprintf("old-d-%d", i)] = dirCacheEntry{expires: past}
+	}
+	v.metaMu.Unlock()
+	v.rememberEntry("fresh", Entry{Name: "fresh"})
+	v.metaMu.RLock()
+	attrs, dirs := len(v.attrs), len(v.dirs)
+	v.metaMu.RUnlock()
+	if attrs != 1 || dirs != 0 {
+		t.Fatalf("after sweep attrs=%d dirs=%d, want 1/0", attrs, dirs)
+	}
+}
+
 func TestVFSReadAtEOFWithNearMaxOffset(t *testing.T) {
 	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
 	mb.files["huge"] = []byte("x")

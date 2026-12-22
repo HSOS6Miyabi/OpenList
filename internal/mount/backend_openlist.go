@@ -772,7 +772,8 @@ func mapBackendError(err error) error {
 	if errors.Is(err, os.ErrInvalid) {
 		return invalidOperation("%v", err)
 	}
-	if strings.Contains(strings.ToLower(err.Error()), "no such file or directory") {
+	trimmed := strings.TrimSpace(strings.ToLower(err.Error()))
+	if strings.HasSuffix(trimmed, "no such file or directory") {
 		return os.ErrNotExist
 	}
 	return err
@@ -823,7 +824,8 @@ func mapHTTPStatusError(code int, err error) error {
 // The earliest status-shaped token wins so an outer status is not overridden
 // by an upstream/body token later in the message.
 func httpStatusFromErrorText(text string) int {
-	msg := strings.ToLower(stripURLSpans(text))
+	msg := strings.ToLower(text)
+	msg = strings.ReplaceAll(stripURLSpans(msg), "|", " ")
 	bestPos, bestCode := len(msg)+1, 0
 	consider := func(pos, code int) {
 		if pos >= 0 && code >= 100 && code <= 599 && pos < bestPos {
@@ -849,8 +851,10 @@ func httpStatusFromErrorText(text string) int {
 		{http.StatusConflict, "conflict"},
 		{http.StatusGone, "gone"},
 		{http.StatusRequestEntityTooLarge, "payload too large"},
+		{http.StatusRequestEntityTooLarge, "request entity too large"},
 		{http.StatusUnsupportedMediaType, "unsupported media type"},
 		{http.StatusRequestedRangeNotSatisfiable, "range not satisfiable"},
+		{http.StatusRequestedRangeNotSatisfiable, "requested range not satisfiable"},
 		{http.StatusUnprocessableEntity, "unprocessable entity"},
 		{http.StatusTooManyRequests, "too many requests"},
 		{http.StatusInternalServerError, "internal server error"},
@@ -883,13 +887,20 @@ func stripURLSpans(text string) string {
 		out.WriteString(text[i:next])
 		j := next
 		for j < len(text) {
-			switch text[j] {
-			case ' ', '\t', '\n', '\r', ']', ')', '"', '\'':
-				goto urlDone
+			c := text[j]
+			if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+				break
+			}
+			if (c == ']' || c == '>' || c == '"' || c == '\'') &&
+				(j+1 == len(text) || text[j+1] == ' ' || text[j+1] == '\t' || text[j+1] == '\n' || text[j+1] == '\r') {
+				j++
+				break
+			}
+			if c == ',' && (strings.HasPrefix(text[j+1:], "status") || strings.HasPrefix(text[j+1:], "code")) {
+				break
 			}
 			j++
 		}
-	urlDone:
 		out.WriteByte(' ')
 		i = j
 	}
@@ -898,6 +909,19 @@ func stripURLSpans(text string) string {
 
 func isStatusWordBoundary(ch byte) bool {
 	return !((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_')
+}
+
+func isStatusPrefixRightBoundary(msg string, k int) bool {
+	if k >= len(msg) {
+		return true
+	}
+	switch msg[k] {
+	case ' ', '\t', '\n', '\r', ',', ';', ')', ']', '}', ':', '|', '"', '\'', '>':
+		return true
+	case '.':
+		return k+1 == len(msg) || msg[k+1] == ' ' || msg[k+1] == '\t' || msg[k+1] == '\n' || msg[k+1] == '\r'
+	}
+	return false
 }
 
 func scanStatusPrefix(msg, prefix string) (int, int) {
@@ -921,7 +945,7 @@ func scanStatusPrefix(msg, prefix string) (int, int) {
 			continue
 		}
 		k := j + 3
-		if k < len(msg) && !isStatusWordBoundary(msg[k]) {
+		if k < len(msg) && !isStatusPrefixRightBoundary(msg, k) {
 			search = i + 1
 			continue
 		}
@@ -950,7 +974,7 @@ func scanStatusPhrase(msg string, code int, phrase string) (int, int) {
 
 func isStatusPhraseLeftBoundary(ch byte) bool {
 	switch ch {
-	case ' ', '\t', '\n', ':', '=', '(', '[', '|', ';', ',':
+	case ' ', '\t', '\n', '\r', ':', '=', '(', '[', '|', ';', ',', '"', '\'', '<':
 		return true
 	}
 	return false
@@ -961,10 +985,10 @@ func isStatusPhraseRightBoundary(msg string, end int) bool {
 		return true
 	}
 	switch msg[end] {
-	case ' ', '\t', '\n', ',', ';', ')', ']', '}', ':', '|', '"', '\'':
+	case ' ', '\t', '\n', '\r', ',', ';', ')', ']', '}', ':', '|', '"', '\'', '>':
 		return true
 	case '.':
-		return end+1 == len(msg) || msg[end+1] == ' ' || msg[end+1] == '\t' || msg[end+1] == '\n'
+		return end+1 == len(msg) || msg[end+1] == ' ' || msg[end+1] == '\t' || msg[end+1] == '\n' || msg[end+1] == '\r'
 	}
 	return false
 }

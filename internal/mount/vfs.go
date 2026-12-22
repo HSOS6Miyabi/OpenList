@@ -91,6 +91,9 @@ type VFS struct {
 	metaMu sync.RWMutex
 	attrs  map[string]attrCacheEntry
 	dirs   map[string]dirCacheEntry
+	// lastMetaSweep rate-limits opportunistic eviction of expired metadata so
+	// long-lived mounts do not retain every path ever visited.
+	lastMetaSweep time.Time
 	// metaEpoch increases on every metadata mutation. Loads capture it before
 	// contacting the backend and refuse to repopulate the caches if a
 	// concurrent Remove/Rename/upload completed in the meantime.
@@ -359,10 +362,35 @@ func (v *VFS) rememberEntryAt(rel string, e Entry, epoch uint64) {
 			if state := v.renameState.Load(); state != nil {
 				activeRename = state.active && state.moving
 			}
-			v.attrs[rel] = attrCacheEntry{entry: e, expires: time.Now().Add(v.opts.AttrTimeout), activeRename: activeRename}
+			now := time.Now()
+			v.attrs[rel] = attrCacheEntry{entry: e, expires: now.Add(v.opts.AttrTimeout), activeRename: activeRename}
+			v.sweepExpiredMetaLocked(now)
 		}
 		v.metaMu.Unlock()
 	}
+}
+
+func (v *VFS) sweepExpiredMetaLocked(now time.Time) {
+	const attrThreshold = 1024
+	const dirThreshold = 256
+	const sweepInterval = 30 * time.Second
+	if len(v.attrs) < attrThreshold && len(v.dirs) < dirThreshold {
+		return
+	}
+	if !v.lastMetaSweep.IsZero() && now.Sub(v.lastMetaSweep) < sweepInterval {
+		return
+	}
+	for rel, a := range v.attrs {
+		if now.After(a.expires) {
+			delete(v.attrs, rel)
+		}
+	}
+	for rel, d := range v.dirs {
+		if now.After(d.expires) {
+			delete(v.dirs, rel)
+		}
+	}
+	v.lastMetaSweep = now
 }
 
 func (v *VFS) cachedAttr(rel string) (Entry, bool) {
@@ -512,6 +540,7 @@ func (v *VFS) storeDir(rel string, entries []Entry, epoch uint64) {
 				v.attrs[relFromParts(rel, e.Name)] = attrCacheEntry{entry: e, expires: now.Add(v.opts.AttrTimeout), activeRename: activeRename}
 			}
 		}
+		v.sweepExpiredMetaLocked(now)
 		v.metaMu.Unlock()
 	}
 }
@@ -1302,8 +1331,8 @@ func (v *VFS) materializeUnknownSize(rel string, dst *os.File) error {
 
 func isRangeNotSatisfiable(err error) bool {
 	var statusErr olnet.HttpStatusCodeError
-	if errors.As(err, &statusErr) && statusErr == http.StatusRequestedRangeNotSatisfiable {
-		return true
+	if errors.As(err, &statusErr) {
+		return statusErr == http.StatusRequestedRangeNotSatisfiable
 	}
 	return err != nil && httpStatusFromErrorText(err.Error()) == http.StatusRequestedRangeNotSatisfiable
 }

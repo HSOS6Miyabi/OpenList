@@ -1211,6 +1211,11 @@ func (c *rangeCache) commitBlock(fl *rangeBlockFlight, data []byte) {
 	}
 	c.mu.Unlock()
 
+	if c.maxSize > 0 && dataLen > c.maxSize {
+		// The block can never be admitted; pass it through from flight memory
+		// without writing and immediately deleting a temp/cache file.
+		return
+	}
 	tmp, werr := c.writeTemp(data)
 	if werr != nil {
 		return
