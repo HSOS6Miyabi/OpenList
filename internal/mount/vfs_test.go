@@ -2419,18 +2419,24 @@ func TestVFSCloseFlushTimeoutSharedRetryBudget(t *testing.T) {
 		handles = append(handles, f)
 	}
 	start := time.Now()
-	if err := v.Close(); err == nil {
-		t.Fatal("first Close should time out")
+	if err := v.Close(); err == nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("first Close = %v, want deadline error", err)
 	}
 	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
 		t.Fatalf("first Close took %s, want one shared 120ms timeout budget", elapsed)
 	}
+	if got := bb.attempts.Load(); got != 6 {
+		t.Fatalf("first Close backend attempts = %d, want 6", got)
+	}
 	start = time.Now()
-	if err := v.Close(); err == nil {
-		t.Fatal("second Close should time out too")
+	if err := v.Close(); err == nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("second Close retry = %v, want deadline error", err)
 	}
 	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
-		t.Fatalf("second Close took %s, want one shared 120ms retry budget", elapsed)
+		t.Fatalf("second Close retry took %s, want one shared 120ms retry budget", elapsed)
+	}
+	if got := bb.attempts.Load(); got != 12 {
+		t.Fatalf("second Close retry backend attempts = %d, want 12", got)
 	}
 	bb.block.Store(false)
 	if err := v.Close(); err != nil {
@@ -3213,10 +3219,12 @@ func (b *closeAndUploadFailBackend) Close() error {
 
 type ctxBlockingBackend struct {
 	*memBackend
-	block atomic.Bool
+	block    atomic.Bool
+	attempts atomic.Int64
 }
 
 func (b *ctxBlockingBackend) Create(ctx context.Context, rel string, r io.Reader, size int64, modTime time.Time, overwrite bool) error {
+	b.attempts.Add(1)
 	if b.block.Load() {
 		<-ctx.Done()
 		return ctx.Err()
