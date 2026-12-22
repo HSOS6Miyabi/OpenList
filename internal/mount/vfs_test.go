@@ -2293,6 +2293,12 @@ func TestVFSCloseAggregatesBaseErrors(t *testing.T) {
 	if strings.Count(msg, "upload failure") < 2 {
 		t.Fatalf("first Close error did not retain both flush failures: %v", firstErr)
 	}
+	b.mu.Lock()
+	firstUploads := b.uploads
+	b.mu.Unlock()
+	if firstUploads != 2 {
+		t.Fatalf("first Close upload attempts = %d, want 2 (no immediate retry)", firstUploads)
+	}
 	b.setFailUpload(false)
 	secondErr := v.Close()
 	if !errors.Is(secondErr, errCloseBackend) {

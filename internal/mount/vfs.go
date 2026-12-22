@@ -308,7 +308,7 @@ func (v *VFS) Close() error {
 	return retryErr
 }
 
-func (v *VFS) retryClosePendingFlush(skipTimedOut bool) error {
+func (v *VFS) retryClosePendingFlush(deferPending bool) error {
 	v.lifeMu.Lock()
 	defer v.lifeMu.Unlock()
 	v.closeFlushMu.Lock()
@@ -320,14 +320,20 @@ func (v *VFS) retryClosePendingFlush(skipTimedOut bool) error {
 		}
 		return v.closeBackendErr
 	}
+	if deferPending {
+		// The initial Close pass already spent its shared flush budget.
+		// Report those failures and leave retries to the next Close call
+		// so a single Close remains bounded by one timeout.
+		var errs []error
+		for s, err := range v.closePendingFlush {
+			errs = append(errs, fmt.Errorf("flush staged %s: %w", s.rel, err))
+		}
+		return errors.Join(errs...)
+	}
 	v.writeMu.Lock()
 	defer v.writeMu.Unlock()
 	var errs []error
 	for s := range v.closePendingFlush {
-		if skipTimedOut && errors.Is(v.closePendingFlush[s], context.DeadlineExceeded) {
-			errs = append(errs, fmt.Errorf("flush staged %s: %w", s.rel, v.closePendingFlush[s]))
-			continue
-		}
 		s.mu.Lock()
 		if s.f == nil && s.dirty && s.path != "" {
 			f, openErr := os.OpenFile(s.path, os.O_RDWR, 0o600)
