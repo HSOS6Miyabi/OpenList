@@ -9,7 +9,8 @@ func TestParseMountSize(t *testing.T) {
 	good := map[string]int64{
 		"0":      0,
 		"off":    0,
-		"512":    512,
+		"512":    512 << 10,
+		"512B":   512,
 		"1K":     1024,
 		"1Ki":    1024,
 		"1.5Mi":  1572864,

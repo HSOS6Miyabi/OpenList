@@ -269,9 +269,11 @@ func parseMountSize(s string) (int64, error) {
 	}
 	mult := float64(1)
 	switch suffix {
-	case "", "b", "byte", "bytes":
-	case "k", "kb", "ki", "kib":
+	case "", "k", "kb", "ki", "kib":
+		// rclone's SizeSuffix treats a bare number as KiB.
 		mult = 1 << 10
+	case "b", "byte", "bytes":
+		mult = 1
 	case "m", "mb", "mi", "mib":
 		mult = 1 << 20
 	case "g", "gb", "gi", "gib":
