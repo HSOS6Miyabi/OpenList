@@ -139,17 +139,18 @@ type rangeKeyState struct {
 }
 
 type rangeBlockEntry struct {
-	ks       *rangeKeyState
-	block    int64
-	path     string
-	length   int64
-	cachedAt time.Time
-	lastUsed time.Time
-	pins     int
-	removed  bool
-	file     *os.File
-	lruElem  *list.Element
-	expElem  *list.Element
+	ks              *rangeKeyState
+	block           int64
+	path            string
+	length          int64
+	cachedAt        time.Time
+	lastUsed        time.Time
+	forceRevalidate bool
+	pins            int
+	removed         bool
+	file            *os.File
+	lruElem         *list.Element
+	expElem         *list.Element
 }
 
 type rangeFlightID struct {
@@ -205,6 +206,9 @@ const (
 	// unknown-size terminal marker may satisfy EOF reads before re-probing
 	// the backend for in-place growth.
 	rangeCacheUnknownEOFRevalidate = 200 * time.Millisecond
+	// rangeCacheUnknownFullBlockRevalidate is the longer TTL for full cached
+	// blocks of unknown-size objects before revalidating possible truncation.
+	rangeCacheUnknownFullBlockRevalidate = time.Second
 )
 
 var errRangeCacheClosed = errors.New("mount: range cache is closed")
@@ -459,8 +463,16 @@ func (c *rangeCache) TrimBlocksToSize(key string, size int64) {
 			if p := c.removeEntryLocked(e); p != "" {
 				paths = append(paths, p)
 			}
+		} else {
+			// Retaining a length-compatible block is only an optimization;
+			// content may have been rewritten in place. Revalidate on next hit.
+			e.forceRevalidate = true
+			e.cachedAt = time.Time{}
 		}
 	}
+	// Reject any pre-trim in-flight flights/prefetch tasks for this key.
+	ks.gen = c.nextGen
+	c.nextGen++
 	if len(ks.blocks) == 0 {
 		c.maybePruneEmptyKeyLocked(ks)
 	}
@@ -933,9 +945,18 @@ func (c *rangeCache) readBlock(ctx context.Context, hash string, size, blockIdx 
 			return 0, err
 		}
 		if entry != nil {
+			if entry.forceRevalidate {
+				c.mu.Lock()
+				p := c.removeEntryLocked(entry)
+				c.maybePruneEmptyKeyLocked(entry.ks)
+				c.mu.Unlock()
+				c.removePaths([]string{p})
+				c.unpinEntry(entry)
+				continue
+			}
 			// For unknown-size reads any cached full block may outlive an
 			// in-place truncation. Revalidate aged blocks on the same window.
-			if size == math.MaxInt64 && entry.length == want && c.now().Sub(entry.cachedAt) >= rangeCacheUnknownEOFRevalidate {
+			if size == math.MaxInt64 && entry.length == want && c.now().Sub(entry.cachedAt) >= rangeCacheUnknownFullBlockRevalidate {
 				c.mu.Lock()
 				p := c.removeEntryLocked(entry)
 				c.maybePruneEmptyKeyLocked(entry.ks)
@@ -945,18 +966,16 @@ func (c *rangeCache) readBlock(ctx context.Context, hash string, size, blockIdx 
 				continue
 			}
 			// A cached unknown-size terminal block is only a point-in-time EOF
-			// observation. If this read reaches or crosses its cached end,
-			// refetch after the revalidation window to detect in-place growth.
-			if entry.length < want && entry.length-int64(blockOff) <= int64(len(dst)) {
-				if c.now().Sub(entry.cachedAt) >= rangeCacheUnknownEOFRevalidate {
-					c.mu.Lock()
-					p := c.removeEntryLocked(entry)
-					c.maybePruneEmptyKeyLocked(entry.ks)
-					c.mu.Unlock()
-					c.removePaths([]string{p})
-					c.unpinEntry(entry)
-					continue
-				}
+			// observation; any aged read revalidates it to detect in-place
+			// growth, truncation or same-size rewrites.
+			if entry.length < want && c.now().Sub(entry.cachedAt) >= rangeCacheUnknownEOFRevalidate {
+				c.mu.Lock()
+				p := c.removeEntryLocked(entry)
+				c.maybePruneEmptyKeyLocked(entry.ks)
+				c.mu.Unlock()
+				c.removePaths([]string{p})
+				c.unpinEntry(entry)
+				continue
 			}
 			// A cached unknown-size terminal block can be shorter than the
 			// nominal block length; serve its available prefix and report EOF.

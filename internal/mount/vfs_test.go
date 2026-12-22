@@ -3767,6 +3767,45 @@ func TestVFSUnknownSizeCacheReusedAcrossHandles(t *testing.T) {
 	}
 }
 
+func TestVFSUnknownSizeFullBlockReusesWithinLongTTL(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["long-ttl.bin"] = []byte("01234567")
+	cb := &countingRangeBackend{Backend: &stableUnknownSizeBackend{memBackend: mb}}
+	eff := testEffective(CacheModeFull, t.TempDir())
+	eff.ReadChunkSize = 4
+	eff.ReadAhead = 0
+	eff.AttrTimeout = 0
+	eff.DirCacheTime = 0
+	v, err := NewVFS(cb, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	f, err := v.OpenFile("/long-ttl.bin", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	buf := make([]byte, 4)
+	if _, err := f.ReadAt(buf, 0); err != nil || string(buf) != "0123" {
+		t.Fatalf("initial read = %q, %v", buf, err)
+	}
+	v.rangeCache.mu.Lock()
+	for _, ks := range v.rangeCache.keys {
+		for _, e := range ks.blocks {
+			e.cachedAt = time.Now().Add(-500 * time.Millisecond)
+		}
+	}
+	v.rangeCache.mu.Unlock()
+	before := cb.fetchCount()
+	if _, err := f.ReadAt(buf, 0); err != nil || string(buf) != "0123" {
+		t.Fatalf("aged read = %q, %v", buf, err)
+	}
+	if after := cb.fetchCount(); after != before {
+		t.Fatalf("full block was revalidated inside 1s TTL: fetches before=%d after=%d", before, after)
+	}
+}
+
 func TestVFSUnknownSizeReadAheadDoesNotProbePastEOF(t *testing.T) {
 	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
 	mb.files["short.bin"] = []byte("ABCDEF")
@@ -4125,7 +4164,7 @@ func TestVFSUnknownSizeFirstStatAfterCachedReadsShrink(t *testing.T) {
 	}
 }
 
-func TestVFSUnknownSizeFirstStatKeepsCompatibleCacheBlocks(t *testing.T) {
+func TestVFSUnknownSizeFirstStatRevalidatesCompatibleCacheBlocks(t *testing.T) {
 	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
 	mb.files["first-stat-keep.bin"] = []byte("01234567")
 	cb := &countingRangeBackend{Backend: &stableUnknownSizeBackend{memBackend: mb}}
@@ -4158,8 +4197,15 @@ func TestVFSUnknownSizeFirstStatKeepsCompatibleCacheBlocks(t *testing.T) {
 	if _, err := f.ReadAt(buf, 0); err != nil || string(buf) != "0123" {
 		t.Fatalf("read after first Stat = %q, %v", buf, err)
 	}
-	if after := cb.fetchCount(); after != before {
-		t.Fatalf("first Stat discarded compatible cached block: fetches before=%d after=%d", before, after)
+	afterFirst := cb.fetchCount()
+	if afterFirst != before+1 {
+		t.Fatalf("first read after scan should revalidate retained block once: before=%d after=%d", before, afterFirst)
+	}
+	if _, err := f.ReadAt(buf, 0); err != nil || string(buf) != "0123" {
+		t.Fatalf("repeat read after revalidation = %q, %v", buf, err)
+	}
+	if after := cb.fetchCount(); after != afterFirst {
+		t.Fatalf("retained block was not reusable after one revalidation: before=%d after=%d", afterFirst, after)
 	}
 }
 
@@ -4194,6 +4240,70 @@ func TestVFSUnknownSizeShortTerminalExactTailRevalidatesShrink(t *testing.T) {
 	}
 	if n, rerr := f.ReadAt(buf[:1], 9); n != 0 || !errors.Is(rerr, io.EOF) {
 		t.Fatalf("exact tail read after shrink = %q n=%d err=%v; want 0/EOF", buf[:1], n, rerr)
+	}
+}
+
+func TestVFSUnknownSizeFirstStatRevalidatesSameSizeRewrite(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["rewrite.bin"] = []byte("abc")
+	eff := testEffective(CacheModeFull, t.TempDir())
+	eff.ReadChunkSize = 4
+	eff.ReadAhead = 0
+	eff.AttrTimeout = 0
+	eff.DirCacheTime = 0
+	v, err := NewVFS(&stableUnknownSizeBackend{memBackend: mb}, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	f, err := v.OpenFile("/rewrite.bin", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	buf := make([]byte, 1)
+	if _, err := f.ReadAt(buf, 0); err != nil || string(buf) != "a" {
+		t.Fatalf("initial read = %q, %v", buf, err)
+	}
+	mb.mu.Lock()
+	mb.files["rewrite.bin"] = []byte("xyz")
+	mb.mu.Unlock()
+	if st, err := f.Stat(); err != nil || st.Size() != 3 {
+		t.Fatalf("first Stat = %v, %v; want 3", st, err)
+	}
+	if _, err := f.ReadAt(buf, 0); err != nil || string(buf) != "x" {
+		t.Fatalf("read after same-size rewrite + Stat = %q, %v; want x", buf, err)
+	}
+}
+
+func TestVFSUnknownSizeAgedTerminalRevalidatesSameSizeRewrite(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["rewrite-aged.bin"] = []byte("abc")
+	eff := testEffective(CacheModeFull, t.TempDir())
+	eff.ReadChunkSize = 4
+	eff.ReadAhead = 0
+	eff.AttrTimeout = 0
+	eff.DirCacheTime = 0
+	v, err := NewVFS(&stableUnknownSizeBackend{memBackend: mb}, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	f, err := v.OpenFile("/rewrite-aged.bin", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	buf := make([]byte, 1)
+	if _, err := f.ReadAt(buf, 0); err != nil || string(buf) != "a" {
+		t.Fatalf("initial read = %q, %v", buf, err)
+	}
+	mb.mu.Lock()
+	mb.files["rewrite-aged.bin"] = []byte("xyz")
+	mb.mu.Unlock()
+	expireRangeCacheEOFMarkers(v)
+	if _, err := f.ReadAt(buf, 0); err != nil || string(buf) != "x" {
+		t.Fatalf("aged terminal read after same-size rewrite = %q, %v; want x", buf, err)
 	}
 }
 
@@ -4335,7 +4445,7 @@ func expireRangeCacheEOFMarkers(v *VFS) {
 	v.rangeCache.mu.Lock()
 	for _, ks := range v.rangeCache.keys {
 		for _, e := range ks.blocks {
-			e.cachedAt = time.Now().Add(-time.Second)
+			e.cachedAt = time.Now().Add(-5 * time.Second)
 		}
 	}
 	v.rangeCache.mu.Unlock()

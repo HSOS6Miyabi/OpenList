@@ -2849,3 +2849,55 @@ func TestRangeCachePinnedInvalidatedBlockCountsBudget(t *testing.T) {
 		t.Fatalf("block files after unpin = %d, want 0", len(files))
 	}
 }
+
+func TestRangeCacheTrimBlocksRejectsPreTrimFlight(t *testing.T) {
+	const key = "trim-flight"
+	c, _ := newRCTestCache(t, 4, 0, 0)
+	var mu sync.Mutex
+	current := []byte("0123456789ab")
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	fetch := func(_ context.Context, off, length int64) (io.ReadCloser, error) {
+		mu.Lock()
+		data := append([]byte(nil), current...)
+		mu.Unlock()
+		if off >= int64(len(data)) {
+			return io.NopCloser(bytes.NewReader(nil)), nil
+		}
+		end := off + length
+		if end > int64(len(data)) {
+			end = int64(len(data))
+		}
+		chunk := data[off:end]
+		if off == 4 {
+			blocking := false
+			once.Do(func() {
+				blocking = true
+				close(started)
+			})
+			if blocking {
+				<-release
+			}
+		}
+		return io.NopCloser(bytes.NewReader(chunk)), nil
+	}
+	first := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 4)
+		_, err := c.ReadAt(context.Background(), key, math.MaxInt64, 4, buf, fetch, 0)
+		first <- err
+	}()
+	<-started
+	c.TrimBlocksToSize(key, 5)
+	mu.Lock()
+	current = []byte("01234")
+	mu.Unlock()
+	close(release)
+	<-first
+	buf := make([]byte, 4)
+	n, err := c.ReadAt(context.Background(), key, math.MaxInt64, 4, buf, fetch, 0)
+	if n != 1 || !errors.Is(err, io.EOF) || string(buf[:n]) != "4" {
+		t.Fatalf("read after trim + old flight = %q n=%d err=%v; want 4/EOF", buf[:n], n, err)
+	}
+}
