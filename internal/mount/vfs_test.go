@@ -3933,6 +3933,85 @@ func TestVFSUnknownSizeStatRevalidatesOnTTL(t *testing.T) {
 	}
 }
 
+func TestVFSUnknownSizeCachedFullBlocksInvalidatedOnTTLShrink(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["shrink-cache.bin"] = []byte("0123456789ab")
+	eff := testEffective(CacheModeFull, t.TempDir())
+	eff.ReadChunkSize = 4
+	eff.ReadAhead = 0
+	eff.AttrTimeout = 0
+	eff.DirCacheTime = 0
+	v, err := NewVFS(&stableUnknownSizeBackend{memBackend: mb}, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	opened, err := v.OpenFile("/shrink-cache.bin", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer opened.Close()
+	f := opened.(*vfsFile)
+	if st, err := f.Stat(); err != nil || st.Size() != 12 {
+		t.Fatalf("initial Stat = %v, %v; want 12", st, err)
+	}
+	buf := make([]byte, 4)
+	if _, err := f.ReadAt(buf, 0); err != nil || string(buf) != "0123" {
+		t.Fatalf("initial block0 = %q, %v", buf, err)
+	}
+	if _, err := f.ReadAt(buf, 4); err != nil || string(buf) != "4567" {
+		t.Fatalf("initial block1 = %q, %v", buf, err)
+	}
+	if n, rerr := f.ReadAt(buf, 12); n != 0 || !errors.Is(rerr, io.EOF) {
+		t.Fatalf("initial EOF probe = n=%d err=%v; want 0/EOF", n, rerr)
+	}
+	mb.mu.Lock()
+	mb.files["shrink-cache.bin"] = []byte("01234")
+	mb.mu.Unlock()
+	if st, err := f.Stat(); err != nil || st.Size() != 5 {
+		t.Fatalf("Stat after shrink = %v, %v; want 5", st, err)
+	}
+	n, rerr := f.ReadAt(buf, 4)
+	if n != 1 || !errors.Is(rerr, io.EOF) || string(buf[:n]) != "4" {
+		t.Fatalf("tail read after cached-block invalidation = %q n=%d err=%v; want 4/EOF", buf[:n], n, rerr)
+	}
+}
+
+func TestVFSUnknownSizeCachedFullBlockTailRevalidatesShrink(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["shrink-tail.bin"] = []byte("0123456789ab")
+	eff := testEffective(CacheModeFull, t.TempDir())
+	eff.ReadChunkSize = 4
+	eff.ReadAhead = 0
+	eff.AttrTimeout = 0
+	eff.DirCacheTime = 0
+	v, err := NewVFS(&stableUnknownSizeBackend{memBackend: mb}, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	f, err := v.OpenFile("/shrink-tail.bin", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	buf := make([]byte, 4)
+	if _, err := f.ReadAt(buf, 0); err != nil || string(buf) != "0123" {
+		t.Fatalf("initial block0 = %q, %v", buf, err)
+	}
+	if _, err := f.ReadAt(buf, 4); err != nil || string(buf) != "4567" {
+		t.Fatalf("initial block1 = %q, %v", buf, err)
+	}
+	mb.mu.Lock()
+	mb.files["shrink-tail.bin"] = []byte("01234")
+	mb.mu.Unlock()
+	expireRangeCacheEOFMarkers(v)
+	n, rerr := f.ReadAt(buf, 4)
+	if n != 1 || !errors.Is(rerr, io.EOF) || string(buf[:n]) != "4" {
+		t.Fatalf("tail revalidation after full-block shrink = %q n=%d err=%v; want 4/EOF", buf[:n], n, rerr)
+	}
+}
+
 type stableUnknownSizeBackend struct {
 	*memBackend
 }

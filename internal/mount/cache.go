@@ -899,6 +899,31 @@ func (c *rangeCache) readBlock(ctx context.Context, hash string, size, blockIdx 
 			return 0, err
 		}
 		if entry != nil {
+			// For unknown-size reads, the highest cached block may hide an
+			// in-place truncation. Revalidate it after the same window used
+			// for terminal EOF markers.
+			if size == math.MaxInt64 && entry.length == want && c.now().Sub(entry.cachedAt) >= rangeCacheUnknownEOFRevalidate {
+				highest := true
+				if ks := entry.ks; ks != nil {
+					c.mu.Lock()
+					for idx := range ks.blocks {
+						if idx > entry.block {
+							highest = false
+							break
+						}
+					}
+					c.mu.Unlock()
+				}
+				if highest {
+					c.mu.Lock()
+					p := c.removeEntryLocked(entry)
+					c.maybePruneEmptyKeyLocked(entry.ks)
+					c.mu.Unlock()
+					c.removePaths([]string{p})
+					c.unpinEntry(entry)
+					continue
+				}
+			}
 			// A cached unknown-size terminal block is only a point-in-time EOF
 			// observation. If this read reaches or crosses its cached end,
 			// refetch after the revalidation window to detect in-place growth.

@@ -479,6 +479,26 @@ func (v *VFS) storeDir(rel string, entries []Entry, epoch uint64) {
 	}
 }
 
+// clearRenameMoveCacheFlags retires the moving-phase provenance bit from
+// cached metadata once a rename finishes. Entries for the renamed paths are
+// invalidated separately; unrelated paths must not stay marked fresh forever.
+func (v *VFS) clearRenameMoveCacheFlags() {
+	v.metaMu.Lock()
+	for key, a := range v.attrs {
+		if a.activeRename {
+			a.activeRename = false
+			v.attrs[key] = a
+		}
+	}
+	for key, d := range v.dirs {
+		if d.activeRename {
+			d.activeRename = false
+			v.dirs[key] = d
+		}
+	}
+	v.metaMu.Unlock()
+}
+
 // lookupFlightKey scopes single-flight groups by metadata epoch so an open
 // started after a namespace mutation cannot join a pre-mutation flight and
 // receive stale metadata.
@@ -1552,6 +1572,9 @@ type vfsFile struct {
 	discoveredName       string
 	discoveredModTime    time.Time
 	sizeDiscoveredAt     time.Time
+	sizeRevalidateDelay  time.Duration
+	lastScannedSize      int64
+	hasScannedSize       bool
 }
 
 func (f *vfsFile) failClosed() error {
@@ -2183,6 +2206,7 @@ func (f *vfsFile) refreshReadMetadataLocked() {
 		// unknown-size identity must not be reused if metadata becomes
 		// unknown again for a different object.
 		f.sizeDiscovered = false
+		f.hasScannedSize = false
 	} else if f.sizeDiscovered && f.entry.Size >= 0 {
 		// Keep a size discovered by statLocked only while the observed
 		// identity is unchanged; a new object (growth/replacement) must be
@@ -2491,14 +2515,18 @@ func (f *vfsFile) statLocked() (os.FileInfo, error) {
 	}
 	f.refreshReadMetadataLocked()
 	rescanSize := f.entry.Size < 0
-	if f.sizeDiscovered && time.Since(f.sizeDiscoveredAt) >= rangeCacheUnknownEOFRevalidate {
+	revalidateDelay := f.sizeRevalidateDelay
+	if revalidateDelay < rangeCacheUnknownEOFRevalidate {
+		revalidateDelay = rangeCacheUnknownEOFRevalidate
+	}
+	if f.sizeDiscovered && time.Since(f.sizeDiscoveredAt) >= revalidateDelay {
 		// Revalidate a stat-discovered length periodically; backend metadata
 		// still reports unknown, so only a fresh scan sees in-place growth or
 		// truncation with unchanged identity.
 		rescanSize = true
 	}
 	if rescanSize {
-		oldSize := f.entry.Size
+		scanStarted := time.Now()
 		size, err := f.v.scanUnknownSize(f.rel, nil)
 		if err != nil {
 			return nil, err
@@ -2508,11 +2536,22 @@ func (f *vfsFile) statLocked() (os.FileInfo, error) {
 		f.discoveredName = f.entry.Name
 		f.discoveredModTime = f.entry.ModTime
 		f.entry.Size = size
+		previousScanned := f.lastScannedSize
+		hadScanned := f.hasScannedSize
+		f.lastScannedSize = size
+		f.hasScannedSize = true
 		f.sizeDiscoveredAt = time.Now()
+		f.sizeRevalidateDelay = 2 * time.Since(scanStarted)
+		if f.sizeRevalidateDelay < rangeCacheUnknownEOFRevalidate {
+			f.sizeRevalidateDelay = rangeCacheUnknownEOFRevalidate
+		}
+		if f.sizeRevalidateDelay > 5*time.Minute {
+			f.sizeRevalidateDelay = 5 * time.Minute
+		}
 		f.info = f.v.infoFor(f.rel, f.entry)
-		if oldSize >= 0 && size < oldSize {
-			// A shrunk unknown-size object may still have full old blocks
-			// cached; drop them so stale bytes beyond the new EOF disappear.
+		if hadScanned && size != previousScanned {
+			// The object size changed (growth or truncation). Drop cached
+			// blocks so stale full/tail blocks beyond the new end disappear.
 			f.v.invalidateRangeCachePath(f.rel)
 		}
 		if f.v.opts.AttrTimeout > 0 {
@@ -2726,6 +2765,7 @@ func (v *VFS) Rename(source, target string) error {
 		v.renameTarget.Store(nil)
 		v.renameState.Store(&renameState{seq: renameGen, active: false})
 		v.renameActive.Store(false)
+		v.clearRenameMoveCacheFlags()
 	}()
 	oldRel, err := cleanRel(source)
 	if err != nil {
