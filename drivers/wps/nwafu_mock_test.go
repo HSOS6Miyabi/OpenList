@@ -9,10 +9,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -68,6 +70,33 @@ type nwafuMock struct {
 	lastVerifyForm   url.Values
 	lastCSRF         string
 	groupsCalls      int
+
+	// Slider-captcha protocol state. Zero values preserve the original mock
+	// behavior; the only always-on addition is checkNeedCaptcha returning
+	// {"isNeed":false} instead of 404.
+	captchaNeed              bool
+	captchaPasswordRequired  bool
+	captchaAfterFailure      bool
+	captchaCheckFailStatus   int
+	captchaFailMessage       string
+	captchaVerifyRejectFirst int // >0: reject that many; -1: reject forever
+	captchaPassed            bool
+	captchaExec              string
+	captchaSalt              string
+	captchaRotation          int
+	captchaToSliderCalls     int
+	captchaChallenges        int
+	captchaVerifies          int
+	captchaChecks            int
+	captchaPasswordTokens    []string
+	captchaLastCase          string
+	captchaLastPayload       string
+	captchaPayloads          []string
+	captchaPayloadCases      []string
+	captchaAcceptedExecution string
+	captchaAcceptedSalt      string
+	captchaAcceptedTokens    []string
+	passwordRejectWithForm   bool
 }
 
 func newNWAFUMock(t *testing.T) *nwafuMock {
@@ -111,6 +140,16 @@ func (m *nwafuMock) hasCall(key string) bool {
 func (m *nwafuMock) validSession(r *http.Request) bool {
 	c, err := r.Cookie("wps_sid")
 	return err == nil && c.Value == nwafuMockWPSID
+}
+
+func (m *nwafuMock) captchaFlowActiveLocked() bool {
+	return m.captchaNeed || m.captchaPasswordRequired || m.captchaAfterFailure || m.captchaCheckFailStatus != 0
+}
+
+func (m *nwafuMock) rotateCaptchaTokensLocked() {
+	m.captchaRotation++
+	m.captchaExec = fmt.Sprintf("e%ds%d", 1+m.captchaRotation, 1+m.captchaRotation)
+	m.captchaSalt = fmt.Sprintf("salt%012d", m.captchaRotation)
 }
 
 func mockWriteJSON(w http.ResponseWriter, status int, body interface{}) {
@@ -179,6 +218,25 @@ func (m *nwafuMock) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		loginURL := "https://authserver.nwafu.edu.cn/authserver/login?service=" + url.QueryEscape(nwafuMockService)
 		mockWriteJSON(w, http.StatusOK, map[string]string{"result": "ok", "url": loginURL})
 
+	case host == "authserver.nwafu.edu.cn" && path == "/authserver/checkNeedCaptcha.htl" && r.Method == http.MethodGet:
+		m.mu.Lock()
+		m.captchaChecks++
+		status := m.captchaCheckFailStatus
+		needed := m.captchaNeed
+		m.mu.Unlock()
+		if r.Header.Get("X-Requested-With") != "XMLHttpRequest" || r.URL.Query().Get("username") != nwafuMockUsername ||
+			r.URL.Query().Get("_") == "" {
+			mockWriteJSON(w, http.StatusBadRequest, map[string]bool{"isNeed": false})
+			return
+		}
+		if status > 0 {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(status)
+			_, _ = io.WriteString(w, `<html><body>gateway unavailable</body></html>`)
+			return
+		}
+		mockWriteJSON(w, http.StatusOK, map[string]bool{"isNeed": needed})
+
 	case host == "authserver.nwafu.edu.cn" && path == "/authserver/login" && r.Method == http.MethodGet:
 		m.mu.Lock()
 		done := false
@@ -202,32 +260,185 @@ func (m *nwafuMock) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			m.casSessions = make(map[string]string)
 		}
 		m.casSessions[sid] = "pending"
+		pageHTML := nwafuMockCASLoginHTML
+		if m.captchaFlowActiveLocked() {
+			m.captchaPassed = false
+			m.captchaRotation = 0
+			m.captchaExec = "e1s1"
+			m.captchaSalt = nwafuMockSalt
+			if m.captchaAfterFailure {
+				m.captchaNeed = false
+			}
+			pageHTML = nwafuMockCASLoginHTMLWithTokens(m.captchaExec, m.captchaSalt, "")
+		}
 		m.mu.Unlock()
 		mockAddCookies(w, "CASTGC="+sid+"; Path=/; HttpOnly; Secure", "route=mock-cas-route; Path=/; Secure")
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = io.WriteString(w, nwafuMockCASLoginHTML)
+		_, _ = io.WriteString(w, pageHTML)
+
+	case host == "authserver.nwafu.edu.cn" && path == "/authserver/common/toSliderCaptcha.htl" && r.Method == http.MethodGet:
+		m.mu.Lock()
+		m.captchaToSliderCalls++
+		m.mu.Unlock()
+		if r.Header.Get("X-Requested-With") != "XMLHttpRequest" || !strings.Contains(r.Header.Get("Referer"), "/authserver/login") {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = io.WriteString(w, `<div id="sliderDiv" style="width:280px;height:155px"></div><script src="/authserver/js/longbow.slidercaptcha.js"></script>`)
+
+	case host == "authserver.nwafu.edu.cn" && path == "/authserver/common/openSliderCaptcha.htl" && r.Method == http.MethodGet:
+		if r.Header.Get("X-Requested-With") != "XMLHttpRequest" || !strings.Contains(r.Header.Get("Referer"), "/common/toSliderCaptcha.htl") {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		m.mu.Lock()
+		m.captchaChallenges++
+		caseName := []string{"case1", "case2", "case3"}[(m.captchaChallenges-1)%3]
+		m.captchaLastCase = caseName
+		m.mu.Unlock()
+		bigData, err := nwafuCaptchaFixtureBytes(caseName, "bigImage.jpg")
+		if err != nil {
+			http.Error(w, "missing fixture bigImage", http.StatusInternalServerError)
+			return
+		}
+		smallData, err := nwafuCaptchaFixtureBytes(caseName, "smallImage.png")
+		if err != nil {
+			http.Error(w, "missing fixture smallImage", http.StatusInternalServerError)
+			return
+		}
+		mockWriteJSON(w, http.StatusOK, map[string]interface{}{
+			"bigImage":   base64.StdEncoding.EncodeToString(bigData),
+			"smallImage": base64.StdEncoding.EncodeToString(smallData),
+			"tagWidth":   93,
+			"yHeight":    0,
+		})
+
+	case host == "authserver.nwafu.edu.cn" && path == "/authserver/common/verifySliderCaptcha.htl" && r.Method == http.MethodPost:
+		_ = r.ParseForm()
+		if r.Header.Get("X-Requested-With") != "XMLHttpRequest" ||
+			!strings.Contains(r.Header.Get("Referer"), "/common/toSliderCaptcha.htl") ||
+			r.Header.Get("Origin") != "https://authserver.nwafu.edu.cn" || r.PostForm.Get("sign") == "" {
+			mockWriteJSON(w, http.StatusOK, map[string]interface{}{"errorCode": 0, "errorMsg": "error"})
+			return
+		}
+		m.mu.Lock()
+		m.captchaVerifies++
+		rejectRemaining := m.captchaVerifyRejectFirst
+		if rejectRemaining > 0 {
+			m.captchaVerifyRejectFirst--
+		}
+		caseName := m.captchaLastCase
+		m.mu.Unlock()
+		smallData, err := nwafuCaptchaFixtureBytes(caseName, "smallImage.png")
+		if err != nil {
+			mockWriteJSON(w, http.StatusOK, map[string]interface{}{"errorCode": 0, "errorMsg": "error"})
+			return
+		}
+		key, err := nwafuSliderSafeSecureKey(smallData)
+		if err != nil {
+			mockWriteJSON(w, http.StatusOK, map[string]interface{}{"errorCode": 0, "errorMsg": "error"})
+			return
+		}
+		plain, err := nwafuDecryptSliderSignRaw(r.PostForm.Get("sign"), key)
+		if err == nil {
+			err = nwafuMockValidateSliderPayload(plain, caseName)
+		}
+		if err != nil {
+			mockWriteJSON(w, http.StatusOK, map[string]interface{}{"errorCode": 0, "errorMsg": "error"})
+			return
+		}
+		m.mu.Lock()
+		m.captchaPayloads = append(m.captchaPayloads, plain)
+		m.captchaPayloadCases = append(m.captchaPayloadCases, caseName)
+		alwaysReject := rejectRemaining == -1
+		reject := alwaysReject || rejectRemaining > 0
+		if !reject {
+			m.captchaPassed = true
+			m.captchaLastPayload = plain
+		}
+		m.mu.Unlock()
+		if reject {
+			mockWriteJSON(w, http.StatusOK, map[string]interface{}{"errorCode": 0, "errorMsg": "error"})
+			return
+		}
+		mockWriteJSON(w, http.StatusOK, map[string]interface{}{"errorCode": 1, "errorMsg": "success"})
 
 	case host == "authserver.nwafu.edu.cn" && path == "/authserver/login" && r.Method == http.MethodPost:
 		_ = r.ParseForm()
 		m.mu.Lock()
 		m.passwordPosts++
 		reject := m.passwordReject
-		m.mu.Unlock()
+		rejectWithForm := m.passwordRejectWithForm
+		captchaActive := m.captchaFlowActiveLocked()
 		form := r.PostForm
-		if reject || form.Get("username") != nwafuMockUsername || form.Get("_eventId") != "submit" ||
+		if captchaActive {
+			m.captchaPasswordTokens = append(m.captchaPasswordTokens, form.Get("execution"))
+		}
+		m.mu.Unlock()
+		if reject {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusUnauthorized)
+			if rejectWithForm {
+				exec, salt := "e1s1", nwafuMockSalt
+				if captchaActive {
+					m.mu.Lock()
+					m.rotateCaptchaTokensLocked()
+					exec, salt = m.captchaExec, m.captchaSalt
+					m.mu.Unlock()
+				}
+				_, _ = io.WriteString(w, nwafuMockCASLoginHTMLWithTokens(exec, salt, "用户名或密码错误"))
+			} else {
+				_, _ = io.WriteString(w, `<html><body><span id="showErrorTip"><span>用户名或密码错误</span></span></body></html>`)
+			}
+			return
+		}
+		wantExec := "e1s1"
+		wantSalt := nwafuMockSalt
+		if captchaActive {
+			m.mu.Lock()
+			requireCaptcha := (m.captchaPasswordRequired || m.captchaAfterFailure) && !m.captchaPassed
+			if requireCaptcha {
+				message := m.captchaFailMessage
+				if message == "" {
+					message = "验证码错误"
+				}
+				if m.captchaAfterFailure {
+					m.captchaNeed = true
+				}
+				m.rotateCaptchaTokensLocked()
+				exec, salt := m.captchaExec, m.captchaSalt
+				m.mu.Unlock()
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = io.WriteString(w, nwafuMockCASLoginHTMLWithTokens(exec, salt, message))
+				return
+			}
+			wantExec = m.captchaExec
+			wantSalt = m.captchaSalt
+			m.mu.Unlock()
+		}
+		if form.Get("username") != nwafuMockUsername || form.Get("_eventId") != "submit" ||
 			form.Get("cllt") != "userNameLogin" || form.Get("dllt") != "generalLogin" ||
-			form.Get("execution") != "e1s1" || form.Get("lt") != "LT-mock-token" {
+			form.Get("execution") != wantExec || form.Get("lt") != "LT-mock-token" {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.WriteHeader(http.StatusUnauthorized)
 			_, _ = io.WriteString(w, `<html><body><span id="showErrorTip"><span>用户名或密码错误</span></span></body></html>`)
 			return
 		}
-		decrypted := nwafuMockDecryptPassword(m.t, form.Get("password"), nwafuMockSalt)
+		decrypted := nwafuMockDecryptPassword(m.t, form.Get("password"), wantSalt)
 		if decrypted != nwafuMockPassword {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.WriteHeader(http.StatusUnauthorized)
 			_, _ = io.WriteString(w, `<html><body><span id="showErrorTip"><span>用户名或密码错误</span></span></body></html>`)
 			return
+		}
+		if captchaActive {
+			m.mu.Lock()
+			m.captchaAcceptedExecution = form.Get("execution")
+			m.captchaAcceptedSalt = wantSalt
+			m.captchaAcceptedTokens = append(m.captchaAcceptedTokens, form.Get("execution"))
+			m.mu.Unlock()
 		}
 		reauthURL := "/authserver/reAuthCheck/reAuthLoginView?isMultifactor=true&reAuthType=8&service=" + url.QueryEscape(nwafuMockService)
 		w.Header().Set("Location", reauthURL)
@@ -458,6 +669,113 @@ const nwafuMockCASLoginHTML = `<!DOCTYPE html>
   <input type="password" name="password" value="" />
 </form>
 </body></html>`
+
+// nwafuMockCASLoginHTMLWithTokens renders the CAS password form with rotated
+// execution/pwdEncryptSalt values and an optional #showErrorTip message. The
+// captcha mock uses it for every 401 that carries a refreshed form.
+func nwafuMockCASLoginHTMLWithTokens(execution, salt, errorMessage string) string {
+	errorHTML := ""
+	if errorMessage != "" {
+		errorHTML = `<div class="form-error"><span id="showErrorTip"><span>` + errorMessage + `</span></span></div>`
+	}
+	return `<!DOCTYPE html>
+<html><head><title>统一身份认证</title></head><body>` + errorHTML + `
+<form method="post" id="pwdFromId" action="/authserver/login">
+  <input type="hidden" name="_eventId" value="submit" />
+  <input type="hidden" id="cllt" name="cllt" value="userNameLogin" />
+  <input type="hidden" id="dllt" name="dllt" value="generalLogin" />
+  <input type="hidden" name="lt" id="lt" value="LT-mock-token" />
+  <input type="hidden" id="pwdEncryptSalt" value="` + salt + `" />
+  <input type="hidden" id="execution" name="execution" value="` + execution + `" />
+  <input type="text" name="username" value="" />
+  <input type="password" name="password" value="" />
+</form>
+</body></html>`
+}
+
+// nwafuMockValidateSliderPayload reproduces the CAS server-side slider check:
+// the decrypted payload must have the fixed 280 px canvas, a moveLength equal
+// to hole_x * 280 / bigImageWidth for the served fixture, and a human-like
+// 19-22 point track ending at the float moveLength.
+func nwafuMockValidateSliderPayload(payloadJSON, caseName string) error {
+	x, bigWidth := 0, 0
+	switch caseName {
+	case "case1":
+		x, bigWidth = 234, 590
+	case "case2":
+		x, bigWidth = 215, 590
+	case "case3":
+		x, bigWidth = 221, 500
+	default:
+		return fmt.Errorf("unknown slider fixture %q", caseName)
+	}
+	var payload struct {
+		CanvasLength int             `json:"canvasLength"`
+		MoveLength   json.RawMessage `json:"moveLength"`
+		Tracks       []struct {
+			A json.RawMessage `json:"a"`
+			B int             `json:"b"`
+			C int64           `json:"c"`
+		} `json:"tracks"`
+	}
+	if err := json.Unmarshal([]byte(payloadJSON), &payload); err != nil {
+		return fmt.Errorf("decode slider payload: %w", err)
+	}
+	if payload.CanvasLength != nwafuSliderCanvasWidth {
+		return fmt.Errorf("canvasLength = %d, want 280", payload.CanvasLength)
+	}
+	moveText := strings.TrimSpace(string(payload.MoveLength))
+	moveLength, err := strconv.ParseFloat(moveText, 64)
+	if err != nil || math.IsNaN(moveLength) || math.IsInf(moveLength, 0) {
+		return fmt.Errorf("invalid moveLength %q", moveText)
+	}
+	if !strings.Contains(moveText, ".") {
+		return fmt.Errorf("moveLength %q is not a float literal", moveText)
+	}
+	wantMove := float64(x) * float64(nwafuSliderCanvasWidth) / float64(bigWidth)
+	if math.Abs(moveLength-wantMove) > 1e-9 {
+		return fmt.Errorf("moveLength = %.15f, want %.15f for %s", moveLength, wantMove, caseName)
+	}
+	n := len(payload.Tracks)
+	if n < 19 || n > 22 {
+		return fmt.Errorf("track count = %d, want 19..22", n)
+	}
+	previous := 0.0
+	var total int64
+	for i, track := range payload.Tracks {
+		aText := strings.TrimSpace(string(track.A))
+		a, err := strconv.ParseFloat(aText, 64)
+		if err != nil {
+			return fmt.Errorf("track %d a = %q: %w", i, aText, err)
+		}
+		if a < previous || a < 0 || a > moveLength+1e-12 {
+			return fmt.Errorf("track %d a = %v after %v (moveLength %v)", i, a, previous, moveLength)
+		}
+		previous = a
+		if i < n-1 && strings.Contains(aText, ".") {
+			return fmt.Errorf("intermediate track %d a = %q, want integer", i, aText)
+		}
+		if i == n-1 {
+			if aText != moveText {
+				return fmt.Errorf("final track a = %q, want moveLength %q", aText, moveText)
+			}
+			if track.B != 0 {
+				return fmt.Errorf("final track b = %d, want 0", track.B)
+			}
+		}
+		if track.B < -1 || track.B > 1 {
+			return fmt.Errorf("track %d b = %d, want -1..1", i, track.B)
+		}
+		if track.C < 28 || track.C > 700 {
+			return fmt.Errorf("track %d c = %d, want 28..700", i, track.C)
+		}
+		total += track.C
+	}
+	if total < 1000 || total > 1900 {
+		return fmt.Errorf("sum(c) = %d, want a human-like wait", total)
+	}
+	return nil
+}
 
 // nwafuMockTransport routes every dial to the httptest TLS server while keeping
 // the original production hostname in the URL/Host header.

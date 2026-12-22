@@ -826,6 +826,7 @@ func nwafuLoginAttempt(ctx context.Context, username, password, totpSecret, mode
 	if loginPage.StatusCode != http.StatusOK {
 		return nil, nwafuStatusError("cas-login-page", loginPage, "fetch CAS login page")
 	}
+	loginPageURL := loginPage.URL
 	formInputs := nwafuExtractFormInputs(string(loginPage.Body), "pwdFromId")
 	if formInputs == nil {
 		return nil, nwafuErrorf("cas-login-page", false, "CAS password form not found; page changed or risk challenge")
@@ -835,59 +836,122 @@ func nwafuLoginAttempt(ctx context.Context, username, password, totpSecret, mode
 	if execution == "" || salt == "" {
 		return nil, nwafuErrorf("cas-login-page", false, "CAS login form is missing execution or pwdEncryptSalt")
 	}
-	cllt := strings.TrimSpace(formInputs["cllt"])
-	if cllt == "" {
-		cllt = "userNameLogin"
-	}
-	dllt := strings.TrimSpace(formInputs["dllt"])
-	if dllt == "" {
-		dllt = "generalLogin"
-	}
-	encryptedPassword, err := nwafuEncryptPassword(password, salt)
-	if err != nil {
-		return nil, nwafuErrorf("cas-encrypt", false, "encrypt password: %v", err)
-	}
 
 	// 4. Submit the encrypted password. A successful password step redirects
-	// to the reAuthLoginView MFA page.
+	// to the reAuthLoginView MFA page. CAS may require a slider captcha first
+	// (captchaSwitch=2): checkNeedCaptcha is a best-effort hint, and a
+	// captcha-worded password rejection with a refreshed form is retried after
+	// solving a fresh slider on the rotated execution/salt. Plain wrong
+	// credentials are never retried, to conserve the bad-credential budget.
+	captchaCfg := nwafuCaptchaConfigFromEnv()
+	forceCaptcha := captchaCfg.Force
+	currentPage := string(loginPage.Body)
 	loginPostURL := authBase + nwafuLoginPath
-	passwordForm := url.Values{}
-	passwordForm.Set("_eventId", "submit")
-	passwordForm.Set("username", username)
-	passwordForm.Set("password", encryptedPassword)
-	passwordForm.Set("captcha", "")
-	passwordForm.Set("cllt", cllt)
-	passwordForm.Set("dllt", dllt)
-	passwordForm.Set("lt", formInputs["lt"])
-	passwordForm.Set("execution", execution)
-	pwResp, err := sess.do(ctx, http.MethodPost, loginPostURL, nwafuRequestOptions{
-		form:    passwordForm,
-		headers: map[string]string{"Referer": loginPage.URL, "Origin": authBase},
-	})
-	if err != nil {
-		return nil, nwafuWrapError("cas-password", true, err)
-	}
-	location := strings.TrimSpace(pwResp.Header.Get("Location"))
-	if pwResp.StatusCode < 300 || pwResp.StatusCode >= 400 || location == "" {
-		retryable := pwResp.StatusCode >= 500
-		detail := nwafuCASErrorMessage(pwResp.Body)
-		if detail == "" {
-			detail = nwafuBodySnippet(pwResp.Body)
-		} else if strings.Contains(detail, "冻结") || strings.Contains(detail, "锁定") ||
-			strings.Contains(detail, "验证码") || strings.Contains(detail, "密码错误") ||
-			strings.Contains(detail, "认证失败") {
-			// Credential/account/captcha errors are not transient; retrying
-			// immediately only burns attempts (or wrong-TOTP counters).
-			retryable = false
+	const maxPasswordAttempts = 3
+	var reauthURL string
+	passwordAccepted := false
+	for attempt := 1; attempt <= maxPasswordAttempts; attempt++ {
+		if attempt > 1 {
+			// A rejected POST returns a refreshed login form with a rotated
+			// execution token and pwdEncryptSalt. Always re-read them.
+			formInputs = nwafuExtractFormInputs(currentPage, "pwdFromId")
+			execution = ""
+			salt = ""
+			if formInputs != nil {
+				execution = strings.TrimSpace(formInputs["execution"])
+				salt = strings.TrimSpace(formInputs["pwdEncryptSalt"])
+			}
+			if execution == "" || salt == "" {
+				return nil, nwafuErrorf("cas-password", false, "refreshed CAS login form is missing execution or pwdEncryptSalt")
+			}
 		}
-		return nil, nwafuErrorf("cas-password", retryable, "CAS password POST was not redirected to MFA: HTTP %d: %s", pwResp.StatusCode, detail)
+		cllt := strings.TrimSpace(formInputs["cllt"])
+		if cllt == "" {
+			cllt = "userNameLogin"
+		}
+		dllt := strings.TrimSpace(formInputs["dllt"])
+		if dllt == "" {
+			dllt = "generalLogin"
+		}
+		encryptedPassword, err := nwafuEncryptPassword(password, salt)
+		if err != nil {
+			return nil, nwafuErrorf("cas-encrypt", false, "encrypt password: %v", err)
+		}
+
+		precheck, precheckErr := nwafuCheckNeedCaptcha(ctx, sess, authBase, username, loginPageURL)
+		precheckFailed := precheckErr != nil
+		needsCaptcha := forceCaptcha || (precheckErr == nil && precheck)
+		if precheckFailed {
+			nwafuCaptchaTracef(captchaCfg, "checkNeedCaptcha unavailable; deferring to login response: %v", precheckErr)
+		}
+		if needsCaptcha {
+			if !captchaCfg.SolveSlider {
+				return nil, nwafuErrorf("cas-captcha", false, "NWAFU CAS requires a slider captcha but automatic solving is disabled (unset NWAFU_CAPTCHA_SLIDER or set it to on)")
+			}
+			if err := nwafuSolveSliderCaptcha(ctx, sess, authBase, captchaCfg, loginPageURL); err != nil {
+				return nil, err
+			}
+		}
+
+		passwordForm := url.Values{}
+		passwordForm.Set("_eventId", "submit")
+		passwordForm.Set("username", username)
+		passwordForm.Set("password", encryptedPassword)
+		passwordForm.Set("captcha", "")
+		passwordForm.Set("cllt", cllt)
+		passwordForm.Set("dllt", dllt)
+		passwordForm.Set("lt", formInputs["lt"])
+		passwordForm.Set("execution", execution)
+		pwResp, err := sess.do(ctx, http.MethodPost, loginPostURL, nwafuRequestOptions{
+			form:    passwordForm,
+			headers: map[string]string{"Referer": loginPageURL, "Origin": authBase},
+		})
+		if err != nil {
+			return nil, nwafuWrapError("cas-password", true, err)
+		}
+		location := strings.TrimSpace(pwResp.Header.Get("Location"))
+		if pwResp.StatusCode < 300 || pwResp.StatusCode >= 400 || location == "" {
+			detail := nwafuCASErrorMessage(pwResp.Body)
+			if detail == "" {
+				detail = nwafuBodySnippet(pwResp.Body)
+			}
+			refreshedPage := string(pwResp.Body)
+			refreshedInputs := nwafuExtractFormInputs(refreshedPage, "pwdFromId")
+			refreshedForm := refreshedInputs != nil &&
+				strings.TrimSpace(refreshedInputs["execution"]) != "" &&
+				strings.TrimSpace(refreshedInputs["pwdEncryptSalt"]) != ""
+			if nwafuShouldRetryPasswordWithCaptcha(attempt, maxPasswordAttempts, refreshedForm, precheckFailed, detail) {
+				if !captchaCfg.SolveSlider {
+					return nil, nwafuErrorf("cas-captcha", false, "NWAFU CAS requires a slider captcha but automatic solving is disabled (unset NWAFU_CAPTCHA_SLIDER or set it to on)")
+				}
+				nwafuCaptchaTracef(captchaCfg, "password POST rejected (%s); retrying on the refreshed form with a forced slider solve", detail)
+				currentPage = refreshedPage
+				forceCaptcha = true
+				continue
+			}
+			retryable := pwResp.StatusCode >= 500
+			if detail != "" && (strings.Contains(detail, "冻结") || strings.Contains(detail, "锁定") ||
+				strings.Contains(detail, "验证码") || strings.Contains(detail, "密码错误") ||
+				strings.Contains(detail, "认证失败")) {
+				// Credential/account/captcha errors are not transient; retrying
+				// immediately only burns attempts (or wrong-TOTP counters).
+				retryable = false
+			}
+			return nil, nwafuErrorf("cas-password", retryable, "CAS password POST was not redirected to MFA: HTTP %d: %s", pwResp.StatusCode, detail)
+		}
+		resolvedURL, err := nwafuResolveURL(pwResp.URL, location)
+		if err != nil {
+			return nil, nwafuErrorf("cas-password", false, "invalid MFA redirect: %v", err)
+		}
+		if !strings.Contains(resolvedURL, nwafuReAuthViewMark) {
+			return nil, nwafuErrorf("cas-password", false, "unexpected redirect after CAS password (not MFA view): %s", nwafuRedactURL(resolvedURL))
+		}
+		reauthURL = resolvedURL
+		passwordAccepted = true
+		break
 	}
-	reauthURL, err := nwafuResolveURL(pwResp.URL, location)
-	if err != nil {
-		return nil, nwafuErrorf("cas-password", false, "invalid MFA redirect: %v", err)
-	}
-	if !strings.Contains(reauthURL, nwafuReAuthViewMark) {
-		return nil, nwafuErrorf("cas-password", false, "unexpected redirect after CAS password (not MFA view): %s", nwafuRedactURL(reauthURL))
+	if !passwordAccepted {
+		return nil, nwafuErrorf("cas-password", false, "CAS password login failed after %d attempt(s)", maxPasswordAttempts)
 	}
 
 	// 5. Load the MFA page and extract reAuthParams.

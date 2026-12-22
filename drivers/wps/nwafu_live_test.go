@@ -130,3 +130,65 @@ func TestNWAFULiveLogin(t *testing.T) {
 		}
 	}
 }
+
+// TestNWAFULiveCaptchaLogin performs exactly one real NWAFU -> WPS login and
+// verifies the resulting session. Run it with NWAFU_CAPTCHA_FORCE=1 to force
+// the built-in pure-Go slider solver even when checkNeedCaptcha says false,
+// which is how the live captcha path was verified without burning a wrong
+// password attempt. NWAFU_CAPTCHA_TRACE=1 logs the detected hole/score,
+// moveLength, wait time and verifySliderCaptcha result (never credentials).
+//
+//	WPS_NWAFU_LIVE_CAPTCHA=1 NWAFU_LIVE_USERNAME=... NWAFU_LIVE_PASSWORD=... \
+//	  NWAFU_LIVE_TOTP_SECRET=... NWAFU_CAPTCHA_FORCE=1 NWAFU_CAPTCHA_TRACE=1 \
+//	  go test ./drivers/wps -run TestNWAFULiveCaptchaLogin -v -count=1 -timeout 5m
+func TestNWAFULiveCaptchaLogin(t *testing.T) {
+	if os.Getenv("WPS_NWAFU_LIVE_CAPTCHA") != "1" {
+		t.Skip("set WPS_NWAFU_LIVE_CAPTCHA=1 and NWAFU_LIVE_USERNAME/NWAFU_LIVE_PASSWORD/NWAFU_LIVE_TOTP_SECRET to run")
+	}
+	username := os.Getenv("NWAFU_LIVE_USERNAME")
+	password := os.Getenv("NWAFU_LIVE_PASSWORD")
+	secret := os.Getenv("NWAFU_LIVE_TOTP_SECRET")
+	if username == "" || password == "" || secret == "" {
+		t.Fatal("NWAFU_LIVE_USERNAME, NWAFU_LIVE_PASSWORD and NWAFU_LIVE_TOTP_SECRET are required")
+	}
+	stubWpsStorageSave(t, func(driver.Driver) {})
+
+	d := &Wps{Addition: Addition{
+		NWAFUUsername:   username,
+		NWAFUPassword:   password,
+		NWAFUTOTPSecret: secret,
+		Mode:            "Business",
+	}}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	delay, err := d.nwafuLogin(ctx)
+	if err != nil {
+		t.Fatalf("nwafuLogin with slider captcha: %v", err)
+	}
+	cookies := cookie.Parse(d.cookieHeader())
+	names := make([]string, 0, len(cookies))
+	values := make(map[string]string, len(cookies))
+	for _, c := range cookies {
+		names = append(names, c.Name)
+		values[c.Name] = c.Value
+	}
+	t.Logf("captcha login succeeded; captured %d cookies: %s; renewal delay=%s", len(cookies), strings.Join(names, ","), delay)
+	if values["wps_sid"] == "" {
+		t.Fatalf("captured session is missing wps_sid (cookies: %s)", strings.Join(names, ","))
+	}
+	if strings.Contains(d.cookieHeader(), "CASTGC") || strings.Contains(d.cookieHeader(), "JSESSIONID") {
+		t.Fatalf("CAS cookies leaked into the WPS cookie header")
+	}
+	// Confirm the captured session is accepted by the WPS account service.
+	d.client = resty.New()
+	d.login = &loginState{}
+	resp, err := d.request(ctx).SetResult(d.login).Get("https://account.wps.cn/api/v3/islogin")
+	if err != nil {
+		t.Fatalf("account.wps.cn islogin request: %v", err)
+	}
+	t.Logf("account.wps.cn islogin after captcha login: HTTP %d %s", resp.StatusCode(), resp.String())
+	if !resp.IsSuccess() || d.login.Result != "ok" {
+		t.Fatalf("captured captcha-login session was not accepted by account.wps.cn: HTTP %d %s", resp.StatusCode(), resp.String())
+	}
+	t.Logf("login state: userid=%d companyid=%d is_company=%v", d.login.UserID, d.login.CompanyID, d.login.IsCompanyAccount)
+}

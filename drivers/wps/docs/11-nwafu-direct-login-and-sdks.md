@@ -29,16 +29,29 @@ NWAFU CAS 生产配置 `captchaSwitch=2` 为滑块拼图验证码（`checkNeedCa
 
 - 流程：`GET common/toSliderCaptcha.htl` → `GET common/openSliderCaptcha.htl`（返回 `bigImage`/`smallImage`/`tagWidth`/`yHeight`）→ 离线定位目标 x 并生成 19–22 点拟人轨迹 → `POST common/verifySliderCaptcha.htl`（`sign=encryptPassword(JSON.stringify({canvasLength,moveLength,tracks}), safeSecure)`，`safeSecure` 为 smallImage base64 解码后末 16 个 atob 字符；AES-128-CBC/PKCS7，随机16字符 IV + 64字符前缀）→ `errorCode:1` 后同会话重新解析轮换后的 `execution`/`pwdEncryptSalt` 再提交正确密码。
 - 算法：alpha 轮廓/白色描边一维相关峰定位，不依赖浏览器、云 API 或模型；`moveLength = x0 * 280 / bigImageNaturalWidth`；等待 `sum(tracks[].c)` 后验证。
-- 分发：`nwafu-captcha.exe`（`--open-json <challenge.json|->` 或 `--big <jpg> --small <png>`，输出 target/moveLength/tracks/payload/sign/waitMs）已随 CloudSync 安装包分发。Go/OpenList 与 Java SDK 当前内置流程尚未自动调用该 CLI/移植该逻辑；CAS 要求滑块时仍可能返回验证码错误，可直接调用此 CLI 或按同一协议移植。
+- 分发：`nwafu-captcha.exe`（`--open-json <challenge.json|->` 或 `--big <jpg> --small <png>`，输出 target/moveLength/tracks/payload/sign/waitMs）已随 CloudSync 安装包分发。OpenList Go 已把同一算法与登录状态机**纯 Go 内置**，CloudSync Java SDK 也已内置纯 Java 实现（`NwafuSliderCaptcha`，JDK17 `ImageIO` + `javax.crypto`）；三端均无需外部 CLI（见下节）。
 - 证据：Python 同协议原型与 Rust SDK 均真实验证 `verifySliderCaptcha` 返回 `{"errorCode":1,"errorMsg":"success"}`；Rust 强制滑块 trace 后继续完成正确密码 + TOTP 登录（`user_id=1662033382`）。3 组真实图片夹具 + 5 项测试通过；仓库只含图片/签名，不含 Cookie/凭据。
 - 边界：`captchaSwitch=1` 的 80×30 字符图形 OCR 尚未实现（当前生产为滑块）；设计参考 `nju-unified-auth`（MIT）的轨迹形状与加密调用顺序，独立实现，NOTICE 见 `CloudSync/sdk/captcha/NOTICE.md`。
+
+## OpenList Go 内置滑块求解（2026-12-22）
+
+- **纯 Go、随单个 OpenList 二进制分发**：`nwafu_captcha.go` 仅用标准库（`image/jpeg`、`image/png`、`crypto/aes`、`crypto/cipher`、`crypto/rand`）解码图片、定位孔洞、生成轨迹、派生 `safeSecure` 并生成 `sign`；无 CGO、无外部 CLI、无 OCR 模型或云 API。
+- 图像定位与 Rust 版同算法：smallImage alpha>128 取拼图块轮廓，bigImage 取 `min(R,G,B)` 亮度，对每个候选 x 计算“轮廓均值 − 外环 2–4px 均值”，取峰值；`moveLength = x*280/bigImageNaturalWidth`（兼容 590×360 与 500×332 等自然尺寸）。
+- 轨迹：19–22 个点，smoothstep 缓动 ±0.4% 抖动，`a` 单调不减、中间为整数、末点为浮点 `moveLength`，`b∈{-1,0,1}`、末点 `b=0`，`c` 为 45–85 / 28–38 / 70–160 / 400–700ms；`verifySliderCaptcha` 前真实等待 `sum(c)`。
+- 登录集成：`nwafu_login.go` 在每次密码 POST 前调用 `checkNeedCaptcha`（失败时降级为不预检，由 401 决定）；`isNeed:true` 时 `toSliderCaptcha → openSliderCaptcha → 求解 → 等待 → verifySliderCaptcha`；若密码 POST 返回带 `pwdFromId` 刷新表单的验证码错误/预检失败后的非凭据歧义错误，则从 401 表单**重新解析轮换后的 `execution`/`pwdEncryptSalt`/`lt`**，强制求解新滑块后重试（最多 3 次密码尝试）。明确“用户名或密码错误/密码有误/密码错误”不重试，避免消耗错误次数额度；`checkNeedCaptcha` 为 true 而关闭自动求解时明确报错。
+- 自动重登：`nwafu_relogin.go` 共用 `nwafuLogin`，因此运行时 401/userNotLogin 自动重登、续期失败重登均自动经过同一滑块求解流程（无需额外代码分支）。
+- 配置（环境变量，见 `nwafu_captcha_login.go`）：默认开启；`NWAFU_CAPTCHA_SLIDER=off|0|false|no|disabled` 关闭；`NWAFU_CAPTCHA_FORCE=1` 强制先解一次滑块自检；`NWAFU_CAPTCHA_TRACE=1` 输出孔洞 x/y、score、尺寸、moveLength、waitMs 与 verify 返回（不含任何凭据/Cookie/签名）；`NWAFU_CAPTCHA_MAX_ATTEMPTS=1..10` 控制每次登录最多尝试的新挑战数（默认 3，失败有界且不再由外层重复放大）。
+- 测试：3 组真实夹具复制于 `drivers/wps/testdata/nwafu_captcha/`（case1 x=234/y=152/piece90；case2 x=215/y=115/piece90；case3 x=221/y=106/piece82，含 500×332 大图），覆盖定位、safeSecure 派生（最后 16 atob 字符按 UTF-8）、AES-CBC/PKCS#7 签名服务端视角解密、随机盲/IV、轨迹形状与 JSON 字段顺序/浮点格式；mock 覆盖强制滑块登录、只在 401 后要求滑块并在刷新 execution/salt 上重试、预检失败降级与歧义错误重试、错误密码不重试、挑战被拒后换新图、尝试次数有界、关闭开关、trace 脱敏、自动重登要求滑块、TOTP 单次窗口等。
+- **Live 证据（2026-12-22 13:05 +08，单次串行强制滑块登录）**：`WPS_NWAFU_LIVE_CAPTCHA=1 NWAFU_CAPTCHA_FORCE=1 NWAFU_CAPTCHA_TRACE=1 go test ./drivers/wps -run '^TestNWAFULiveCaptchaLogin$' -v -count=1` → 第 1 张挑战 `hole x=255 y=199 score=53.9 moveLength=121.017 waitMs=1284` 被 `verifySliderCaptcha` 拒绝（`errorCode:0`）；同一登录内自动换新挑战 `hole x=195 y=152 score=154.3 moveLength=92.542 waitMs=1460` → `{"errorCode":1,"errorMsg":"success"}` → 正确密码 + TOTP 通过 → 捕获 14 个 WPS Cookie（含 `wps_sid`/`kso_sid`/`rtk`/`rtk_p`/`itk`）→ `account.wps.cn/api/v3/islogin` 返回 `result=ok, userid=1662033382, companyid=619603640`。未提交错误密码；未保存 Cookie/凭据。
+- 边界：滑块求解依赖“拼图块 alpha 顶边 = 孔洞顶边”的生成器特性与白色描边峰；live 首张弱峰挑战（score≈54）被拒后由有界换图重试恢复（本次 1 次重试成功），极端低对比/布局变化仍可能全部失败并返回明确 `cas-captcha` 错误；`captchaSwitch=1` 的字符图像 OCR 仍未实现（当前生产为滑块）。
+- **Java SDK 对应实现**：`CloudSync/sdk/java/src/main/java/com/cloudsync/wps/auth/NwafuSliderCaptcha.java`（纯 JDK17，无第三方依赖），接入 `NwafuLoginClient` 直登/自动重登；23 项测试（含夹具/签名/mock 401 重试/强制/关闭/错误密码不重试）通过；2026-12-22 13:05 强制滑块 live：`hole x=341 y=23 score=68.4 → verify errorCode=1 → Signed in userId=1662033382, Spaces=4`。
 
 ## OpenList Go 实现
 
 - `meta.go` 新增 `nwafu_username`、`nwafu_password`(secret)、`nwafu_totp_secret`(secret)；Cookie 可选，未配置 NWAFU 时行为不变。
-- `nwafu_login.go` 纯 Go `net/http` 实现上述全流程（AES/TOTP/CSRF/选账号/login/验证）；`nwafu_cookie.go` 实现按 domain/path/Secure/expiry 的 cookie jar；`nwafu_relogin.go` 实现重登。
+- `nwafu_login.go` 纯 Go `net/http` 实现上述全流程（AES/TOTP/CSRF/选账号/login/验证），内置滑块预检/求解/401 刷新重试；`nwafu_captcha.go` + `nwafu_captcha_login.go` 为纯 Go 求解器与验证流程；`nwafu_cookie.go` 实现按 domain/path/Secure/expiry 的 cookie jar；`nwafu_relogin.go` 实现重登（共享带滑块的 `nwafuLogin`）。
 - `Init`：无 Cookie + NWAFU 凭据→直接登录；Cookie 失效且 grant_token 失败→完整 NWAFU 重登；运行时 401/userNotLogin/TokenInvalid→一次重登+重试；续期失败→完整重登，指数退避有界。
-- 24 个 NWAFU 单测/模拟测试；`go test ./drivers/wps`、`go test -race ./drivers/wps`、`go vet ./drivers/wps` 通过。`nwafu_live_test.go` 由 `WPS_NWAFU_LIVE=1` + 环境变量控制。
+- 44 个 NWAFU 测试（42 个离线单测/模拟测试 + 2 个 live 门控），另有 renew/teams 等驱动测试；`go test ./drivers/wps`、`go test -race ./drivers/wps`、`go vet ./drivers/wps` 通过。`nwafu_live_test.go` 由 `WPS_NWAFU_LIVE=1` / `WPS_NWAFU_LIVE_CAPTCHA=1` + 环境变量控制，凭据只从环境变量读取。
 
 ## Rust / Java SDK
 
