@@ -2977,3 +2977,26 @@ func TestRangeCacheConcurrentTrimAndReads(t *testing.T) {
 	}()
 	wg.Wait()
 }
+
+func TestRangeCacheEmptyKeyStatesPrunedAfterEOFReads(t *testing.T) {
+	c, _ := newRCTestCache(t, 4, 0, 0)
+	emptyFetch := func(context.Context, int64, int64) (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(nil)), nil
+	}
+	buf := make([]byte, 4)
+	for i := 0; i < 50; i++ {
+		key := fmt.Sprintf("empty-%d", i)
+		if n, err := c.ReadAt(context.Background(), key, 0, 0, buf, emptyFetch, 0); n != 0 || !errors.Is(err, io.EOF) {
+			t.Fatalf("zero-size read %s = (%d, %v)", key, n, err)
+		}
+		if n, err := c.ReadAt(context.Background(), key, 8, 8, buf, emptyFetch, 0); n != 0 || !errors.Is(err, io.EOF) {
+			t.Fatalf("EOF probe %s = (%d, %v)", key, n, err)
+		}
+	}
+	c.mu.Lock()
+	keys := len(c.keys)
+	c.mu.Unlock()
+	if keys != 0 {
+		t.Fatalf("empty key states retained after EOF-only reads = %d, want 0", keys)
+	}
+}

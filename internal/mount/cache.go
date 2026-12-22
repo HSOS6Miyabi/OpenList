@@ -369,6 +369,13 @@ func (c *rangeCache) readAt(ctx context.Context, hash string, size, off int64, d
 	_, stale := c.keyForReadLocked(hash, size, now)
 	c.mu.Unlock()
 	c.removePaths(stale)
+	defer func() {
+		// Reads that only touch zero-length ranges, EOF or fail before any
+		// block is committed must not leave an empty key state behind.
+		c.mu.Lock()
+		c.maybePruneEmptyKeyLocked(c.keys[hash])
+		c.mu.Unlock()
+	}()
 
 	if len(dst) == 0 {
 		return 0, nil

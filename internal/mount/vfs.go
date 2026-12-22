@@ -1534,6 +1534,7 @@ func (v *VFS) noteUnknownRangeIdentity(rel string, e Entry) {
 		}
 		v.rangeCache.Invalidate(rel)
 	}
+	v.pruneRangeCacheKeysLocked(rel)
 	v.cacheKeyMu.Unlock()
 }
 
@@ -1551,6 +1552,7 @@ func (v *VFS) seedUnknownRangeIdentity(rel string, e Entry) {
 	if _, seen := v.unknownRangeIdent[rel]; !seen {
 		v.unknownRangeIdent[rel] = ident
 	}
+	v.pruneRangeCacheKeysLocked(rel)
 	v.cacheKeyMu.Unlock()
 }
 
@@ -2913,6 +2915,11 @@ func (v *VFS) invalidateSubtree(rel string) {
 			delete(v.attrs, parent)
 		} else {
 			delete(v.dirs, ".")
+		}
+	}
+	for key := range v.fileEpoch {
+		if key == rel || strings.HasPrefix(key, prefix) {
+			delete(v.fileEpoch, key)
 		}
 	}
 	v.metaMu.Unlock()

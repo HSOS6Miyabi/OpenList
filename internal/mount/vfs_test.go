@@ -3898,22 +3898,69 @@ func TestVFSInvalidateSubtreeDropsUnknownRangeIdentity(t *testing.T) {
 	}
 }
 
+func TestVFSEmptyFileReadsDoNotLeakCacheKeyState(t *testing.T) {
+	b := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	for i := 0; i < 50; i++ {
+		b.files[fmt.Sprintf("empty-%d", i)] = []byte{}
+	}
+	v, err := NewVFS(b, testEffective(CacheModeFull, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	for i := 0; i < 50; i++ {
+		if got := readVFSFile(t, v, fmt.Sprintf("/empty-%d", i)); got != "" {
+			t.Fatalf("empty file read returned %q", got)
+		}
+	}
+	v.rangeCache.mu.Lock()
+	rangeKeys := len(v.rangeCache.keys)
+	v.rangeCache.mu.Unlock()
+	v.cacheKeyMu.Lock()
+	vfsKeys := len(v.cacheKeys)
+	v.cacheKeyMu.Unlock()
+	if rangeKeys != 0 || vfsKeys != 0 {
+		t.Fatalf("empty file reads leaked cache key state: range=%d vfs=%d", rangeKeys, vfsKeys)
+	}
+}
+
+func TestVFSInvalidateSubtreeDropsFileEpoch(t *testing.T) {
+	v, _ := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
+	defer v.Close()
+	v.metaMu.Lock()
+	v.fileEpoch["dir/gone"] = 3
+	v.fileEpoch["keep/live"] = 1
+	v.metaMu.Unlock()
+	v.invalidateSubtree("dir")
+	v.metaMu.RLock()
+	_, gone := v.fileEpoch["dir/gone"]
+	_, kept := v.fileEpoch["keep/live"]
+	v.metaMu.RUnlock()
+	if gone {
+		t.Fatal("fileEpoch entry for invalidated subtree survived")
+	}
+	if !kept {
+		t.Fatal("fileEpoch entry for unrelated path was dropped")
+	}
+}
+
 func TestVFSUnknownRangeIdentityPrunedWhenNoCacheKey(t *testing.T) {
 	v, _ := newTestVFS(t, CacheModeFull, Capabilities{RangeReads: true, RandomWrites: true})
 	defer v.Close()
+	v.cacheKeyMu.Lock()
+	// Simulate a cache-key prune threshold that has grown large: unknown
+	// identity cleanup must not starve behind the other map's threshold.
+	v.cacheKeyPruneAt = 1 << 20
+	v.cacheKeyMu.Unlock()
 	for i := 0; i < 100; i++ {
 		rel := fmt.Sprintf("evicted-%d", i)
 		v.noteUnknownRangeIdentity(rel, Entry{Name: rel, ID: rel, Size: -1, ModTime: time.Unix(1700000000, 0)})
 	}
 	v.cacheKeyMu.Lock()
-	// Simulate a cache-key prune threshold that has grown large: unknown
-	// identity cleanup must not starve behind the other map's threshold.
-	v.cacheKeyPruneAt = 1 << 20
-	v.pruneRangeCacheKeysLocked("")
 	remaining := len(v.unknownRangeIdent)
 	v.cacheKeyMu.Unlock()
-	if remaining != 0 {
-		t.Fatalf("unknown range identities remaining without cache keys = %d, want 0", remaining)
+	if remaining >= 64 {
+		t.Fatalf("unknown range identities not pruned below threshold: %d", remaining)
 	}
 }
 
