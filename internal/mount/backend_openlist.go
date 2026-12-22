@@ -376,7 +376,7 @@ func (b *OpenListBackend) Create(ctx context.Context, rel string, r io.Reader, s
 	if !overwrite {
 		if _, err := op.Get(ctx, b.storage, full, true); err == nil {
 			return os.ErrExist
-		} else if !errs.IsObjectNotFound(err) {
+		} else if !isNotFoundBackendError(err) {
 			return mapBackendError(err)
 		}
 	}
@@ -466,7 +466,7 @@ func (b *OpenListBackend) Rename(ctx context.Context, oldRel, newRel string) err
 	if obj, err := op.Get(ctx, b.storage, newFull, true); err == nil {
 		targetObj = obj
 		targetExists = true
-	} else if !errs.IsObjectNotFound(err) {
+	} else if !isNotFoundBackendError(err) {
 		return mapBackendError(err)
 	}
 	// Case differences are only an alias on a case-insensitive namespace.
@@ -486,9 +486,9 @@ func (b *OpenListBackend) Rename(ctx context.Context, oldRel, newRel string) err
 		newDirObj, nerr := op.Get(ctx, b.storage, newDir, true)
 		if oerr == nil && nerr == nil {
 			sameDir = b.sameStorageObject(oldDirObj, newDirObj)
-		} else if oerr != nil && !errs.IsObjectNotFound(oerr) {
+		} else if oerr != nil && !isNotFoundBackendError(oerr) {
 			return mapBackendError(oerr)
-		} else if nerr != nil && !errs.IsObjectNotFound(nerr) {
+		} else if nerr != nil && !isNotFoundBackendError(nerr) {
 			return mapBackendError(nerr)
 		}
 	}
@@ -661,7 +661,7 @@ func (e *renameCleanupError) Unwrap() error { return e.Err }
 func (b *OpenListBackend) pathExists(ctx context.Context, full string) (bool, error) {
 	if _, err := op.Get(ctx, b.storage, full, true); err == nil {
 		return true, nil
-	} else if errs.IsObjectNotFound(err) || errs.IsNotFoundError(err) {
+	} else if isNotFoundBackendError(err) {
 		return false, nil
 	} else {
 		return false, mapBackendError(err)
@@ -738,7 +738,6 @@ func mapBackendError(err error) error {
 		if mapped := mapHTTPStatusError(int(statusErr), err); mapped != nil {
 			return mapped
 		}
-		return err
 	}
 	if code := httpStatusFromErrorText(err.Error()); code != 0 {
 		if mapped := mapHTTPStatusError(code, err); mapped != nil {
@@ -752,6 +751,16 @@ func mapBackendError(err error) error {
 		return invalidOperation("%v", err)
 	}
 	return err
+}
+
+func isNotFoundBackendError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errs.IsObjectNotFound(err) || errs.IsNotFoundError(err) || errors.Is(err, os.ErrNotExist) {
+		return true
+	}
+	return errors.Is(mapBackendError(err), os.ErrNotExist)
 }
 
 func errorsIsPermission(err error) bool {
@@ -786,33 +795,89 @@ func mapHTTPStatusError(code int, err error) error {
 
 // httpStatusFromErrorText recognizes only status-shaped tokens so filenames
 // and response bodies containing words like "forbidden" are not reclassified.
+// The earliest status-shaped token wins so an outer status is not overridden
+// by an upstream/body token later in the message.
 func httpStatusFromErrorText(text string) int {
 	msg := strings.ToLower(text)
-	for _, code := range []int{
-		http.StatusUnauthorized, http.StatusForbidden,
-		http.StatusNotFound, http.StatusMethodNotAllowed,
-		http.StatusGone, http.StatusNotImplemented,
-	} {
-		digits := fmt.Sprintf("%d", code)
-		if strings.HasPrefix(msg, digits+" ") {
-			return code
-		}
-		for _, prefix := range []string{"status: ", "status code ", "statuscode: ", "code: "} {
-			for pos := 0; ; {
-				i := strings.Index(msg[pos:], prefix)
-				if i < 0 {
-					break
-				}
-				i += pos + len(prefix)
-				if strings.HasPrefix(msg[i:], digits) {
-					rest := msg[i+len(digits):]
-					if rest == "" || rest[0] < '0' || rest[0] > '9' {
-						return code
-					}
-				}
-				pos = i
-			}
+	bestPos, bestCode := len(msg)+1, 0
+	consider := func(pos, code int) {
+		if pos >= 0 && code >= 100 && code <= 599 && pos < bestPos {
+			bestPos, bestCode = pos, code
 		}
 	}
-	return 0
+	for _, prefix := range []string{"status:", "status=", "status ", "status code ", "statuscode:", "statuscode=", "code:", "code="} {
+		pos, code := scanStatusPrefix(msg, prefix)
+		consider(pos, code)
+	}
+	for _, phrase := range []struct {
+		code int
+		text string
+	}{
+		{http.StatusUnauthorized, "unauthorized"},
+		{http.StatusForbidden, "forbidden"},
+		{http.StatusNotFound, "not found"},
+		{http.StatusMethodNotAllowed, "method not allowed"},
+		{http.StatusGone, "gone"},
+		{http.StatusNotImplemented, "not implemented"},
+	} {
+		pos, code := scanStatusPhrase(msg, phrase.code, phrase.text)
+		consider(pos, code)
+	}
+	return bestCode
+}
+
+func isStatusWordBoundary(ch byte) bool {
+	return !((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '_')
+}
+
+func scanStatusPrefix(msg, prefix string) (int, int) {
+	for search := 0; search < len(msg); {
+		i := strings.Index(msg[search:], prefix)
+		if i < 0 {
+			return -1, 0
+		}
+		i += search
+		if i > 0 && !isStatusWordBoundary(msg[i-1]) {
+			search = i + 1
+			continue
+		}
+		j := i + len(prefix)
+		for j < len(msg) && msg[j] == ' ' {
+			j++
+		}
+		if j+3 > len(msg) || msg[j] < '0' || msg[j] > '9' ||
+			msg[j+1] < '0' || msg[j+1] > '9' || msg[j+2] < '0' || msg[j+2] > '9' {
+			search = i + 1
+			continue
+		}
+		k := j + 3
+		if k < len(msg) {
+			switch msg[k] {
+			case ' ', '\t', '\n', ',', ';', ')', '|', ':', '}':
+			default:
+				search = i + 1
+				continue
+			}
+		}
+		return i, int(msg[j]-'0')*100 + int(msg[j+1]-'0')*10 + int(msg[j+2]-'0')
+	}
+	return -1, 0
+}
+
+func scanStatusPhrase(msg string, code int, phrase string) (int, int) {
+	needle := fmt.Sprintf("%d %s", code, phrase)
+	for search := 0; search < len(msg); {
+		i := strings.Index(msg[search:], needle)
+		if i < 0 {
+			return -1, 0
+		}
+		i += search
+		end := i + len(needle)
+		if (i == 0 || isStatusWordBoundary(msg[i-1])) &&
+			(end == len(msg) || isStatusWordBoundary(msg[end])) {
+			return i, code
+		}
+		search = i + 1
+	}
+	return -1, 0
 }

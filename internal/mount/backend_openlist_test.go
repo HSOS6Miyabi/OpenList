@@ -776,6 +776,11 @@ func TestMapBackendErrorHTTPStatusAndTextBoundaries(t *testing.T) {
 		msg  string
 		want error
 	}{
+		{"request failed: status=403 body=denied", os.ErrPermission},
+		{"request failed: status=404 body=missing", os.ErrNotExist},
+		{"upload file failed: 403 Forbidden", os.ErrPermission},
+		{"list failed: 404 Not Found", os.ErrNotExist},
+		{"operation failed: 405 Method Not Allowed", platformNotSupportedError()},
 		{"request failed, status: 404 Not Found", os.ErrNotExist},
 		{"request failed, status: 405 Method Not Allowed", platformNotSupportedError()},
 		{"request failed, status: 501 Not Implemented", platformNotSupportedError()},
@@ -790,9 +795,29 @@ func TestMapBackendErrorHTTPStatusAndTextBoundaries(t *testing.T) {
 		"stat /mnt/forbidden.txt/child: not a directory",
 		"request failed: code: 4031 numeric id unknown",
 		"request failed, status: 500 Internal Server Error body: access denied",
+		"request failed: status: 500 Internal Server Error; upstream: code: 404",
+		"gateway error: status: 500; upstream status: 403 Forbidden",
+		"code: 404abc",
 	} {
 		if mapped := mapBackendError(errors.New(msg)); errors.Is(mapped, os.ErrPermission) {
 			t.Fatalf("mapBackendError(%q) = %v, incorrectly permission", msg, mapped)
 		}
+	}
+	if mapped := mapBackendError(errors.New("request failed: status: 500 Internal Server Error; upstream: code: 404")); errors.Is(mapped, os.ErrNotExist) {
+		t.Fatalf("outer HTTP 500 overridden by upstream 404: %v", mapped)
+	}
+	if mapped := mapBackendError(errors.New("open /mnt/barcode: 404.txt: permission denied")); !errors.Is(mapped, os.ErrPermission) {
+		t.Fatalf("barcode path misclassified: %v", mapped)
+	}
+	gateway := fmt.Errorf("gateway failure: %w; upstream status: 403 Forbidden", olnet.HttpStatusCodeError(502))
+	if mapped := mapBackendError(gateway); !errors.Is(mapped, os.ErrPermission) {
+		t.Fatalf("unmapped structured 502 with embedded 403 = %v, want os.ErrPermission", mapped)
+	}
+	if !isNotFoundBackendError(fmt.Errorf("probe: %w", olnet.HttpStatusCodeError(404))) ||
+		!isNotFoundBackendError(fmt.Errorf("probe: %w", olnet.HttpStatusCodeError(410))) {
+		t.Fatal("structured 404/410 not recognized as not-found for existence probes")
+	}
+	if isNotFoundBackendError(olnet.HttpStatusCodeError(403)) {
+		t.Fatal("structured 403 incorrectly recognized as not-found")
 	}
 }
