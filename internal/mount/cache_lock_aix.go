@@ -4,60 +4,61 @@ package mount
 
 import (
 	"os"
-	"path/filepath"
 	"sync"
 
 	"golang.org/x/sys/unix"
 )
 
 type cacheSessionLease struct {
-	f    *os.File
-	path string
+	f   *os.File
+	key aixLeaseIdentity
+}
+
+type aixLeaseIdentity struct {
+	dev uint64
+	ino uint64
+}
+
+type aixLeaseEntry struct {
+	f      *os.File
+	extras []*os.File
 }
 
 var aixLeaseRegistry = struct {
 	sync.Mutex
-	held map[string]struct{}
-}{held: make(map[string]struct{})}
+	held map[aixLeaseIdentity]*aixLeaseEntry
+}{held: make(map[aixLeaseIdentity]*aixLeaseEntry)}
 
 func acquireCacheSessionLease(path string) (*cacheSessionLease, error) {
-	key := canonicalAIXLeasePath(path)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(int(f.Fd()), &st); err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	key := aixLeaseIdentity{dev: st.Dev, ino: st.Ino}
 	aixLeaseRegistry.Lock()
-	if _, busy := aixLeaseRegistry.held[key]; busy {
+	if entry := aixLeaseRegistry.held[key]; entry != nil {
+		// F_SETLK is process-scoped and closing any fd for this inode drops
+		// the process's existing lock. Keep this duplicate fd open so release
+		// can close it only after the primary lease is unlocked.
+		entry.extras = append(entry.extras, f)
 		aixLeaseRegistry.Unlock()
 		return nil, os.ErrExist
 	}
-	aixLeaseRegistry.held[key] = struct{}{}
-	aixLeaseRegistry.Unlock()
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		aixLeaseRegistry.Lock()
-		delete(aixLeaseRegistry.held, key)
-		aixLeaseRegistry.Unlock()
-		return nil, err
-	}
 	lk := unix.Flock_t{Type: unix.F_WRLCK}
 	if err := unix.FcntlFlock(f.Fd(), unix.F_SETLK, &lk); err != nil {
-		_ = f.Close()
 		aixLeaseRegistry.Lock()
-		delete(aixLeaseRegistry.held, key)
+		_ = f.Close()
 		aixLeaseRegistry.Unlock()
 		return nil, err
 	}
-	return &cacheSessionLease{f: f, path: key}, nil
-}
-
-func canonicalAIXLeasePath(path string) string {
-	if abs, err := filepath.Abs(path); err == nil {
-		path = abs
-	}
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		return resolved
-	}
-	if resolved, err := filepath.EvalSymlinks(filepath.Dir(path)); err == nil {
-		return filepath.Join(resolved, filepath.Base(path))
-	}
-	return filepath.Clean(path)
+	aixLeaseRegistry.held[key] = &aixLeaseEntry{f: f}
+	aixLeaseRegistry.Unlock()
+	return &cacheSessionLease{f: f, key: key}, nil
 }
 
 func (l *cacheSessionLease) release() error {
@@ -71,7 +72,14 @@ func (l *cacheSessionLease) release() error {
 	// F_SETLK locks are process-scoped; the in-process registry is what keeps
 	// a second newRangeCache in the same process from reaping a live session.
 	aixLeaseRegistry.Lock()
-	delete(aixLeaseRegistry.held, l.path)
+	entry := aixLeaseRegistry.held[l.key]
+	delete(aixLeaseRegistry.held, l.key)
 	aixLeaseRegistry.Unlock()
+	if entry != nil {
+		for _, extra := range entry.extras {
+			_ = extra.Close()
+		}
+		entry.extras = nil
+	}
 	return err
 }
