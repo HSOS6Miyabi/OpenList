@@ -2194,6 +2194,45 @@ func TestVFSCaseCollidingNamesPreferExactSpelling(t *testing.T) {
 	}
 }
 
+func TestVFSCaseDistinctOverlayWritePreservesSibling(t *testing.T) {
+	v, b := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
+	b.files["A"] = []byte("upper")
+	b.files["a"] = []byte("lower")
+	writer, err := v.OpenFile("/a", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	if _, err := writer.WriteAt([]byte("NEWLOWER"), 0); err != nil {
+		t.Fatal(err)
+	}
+	dir, err := v.OpenFile("/", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	infos, err := dir.Readdir(-1)
+	_ = dir.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]int64{}
+	for _, info := range infos {
+		if _, dup := got[info.Name()]; dup {
+			t.Fatalf("duplicate directory entry %q after overlay: %v", info.Name(), infos)
+		}
+		got[info.Name()] = info.Size()
+		if info.Name() == "A" && info.Size() != 5 {
+			t.Fatalf("uppercase sibling size after overlay = %d, want 5", info.Size())
+		}
+	}
+	if len(got) != 2 || got["A"] != 5 || got["a"] != 8 {
+		t.Fatalf("overlaid directory entries = %v, want A:5 and a:8", got)
+	}
+	if st, err := v.Stat("/A"); err != nil || st.Name() != "A" || st.Size() != 5 {
+		t.Fatalf("lookup uppercase sibling after overlay = %v, %v", st, err)
+	}
+}
+
 func TestVFSReadAtRequiresReadPermission(t *testing.T) {
 	v, b := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
 	b.files["write-only.bin"] = []byte("hello")

@@ -614,10 +614,19 @@ func (v *VFS) overlayActiveWrites(rel string, entries []Entry) []Entry {
 		e := Entry{Name: stdpath.Base(p), Size: st.Size(), ModTime: st.ModTime()}
 		replaced := false
 		for i := range out {
-			if strings.EqualFold(out[i].Name, e.Name) {
+			if out[i].Name == e.Name {
 				out[i] = e
 				replaced = true
 				break
+			}
+		}
+		if !replaced {
+			for i := range out {
+				if strings.EqualFold(out[i].Name, e.Name) {
+					out[i] = e
+					replaced = true
+					break
+				}
 			}
 		}
 		if !replaced {
