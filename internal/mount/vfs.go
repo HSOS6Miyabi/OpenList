@@ -153,7 +153,8 @@ type VFS struct {
 	lastPendingStagingRetry time.Time
 	closeFlushMu            sync.Mutex
 	closePendingFlush       map[*writeSession]error
-	closeBackendClosed      bool
+	closeBackendAttempted   bool
+	closeBackendErr         error
 }
 
 // NewVFS builds a portable filesystem over backend. opts must be the result
@@ -278,10 +279,10 @@ func (v *VFS) Close() error {
 		}
 		v.closeFlushMu.Lock()
 		if len(v.closePendingFlush) == 0 {
-			if err := v.backend.Close(); err != nil {
-				baseErrs = append(baseErrs, err)
-			} else {
-				v.closeBackendClosed = true
+			v.closeBackendErr = v.backend.Close()
+			v.closeBackendAttempted = true
+			if v.closeBackendErr != nil {
+				baseErrs = append(baseErrs, v.closeBackendErr)
 			}
 		}
 		v.closeFlushMu.Unlock()
@@ -299,16 +300,16 @@ func (v *VFS) Close() error {
 }
 
 func (v *VFS) retryClosePendingFlush() error {
+	v.lifeMu.Lock()
+	defer v.lifeMu.Unlock()
 	v.closeFlushMu.Lock()
 	defer v.closeFlushMu.Unlock()
 	if len(v.closePendingFlush) == 0 {
-		if !v.closeBackendClosed {
-			if err := v.backend.Close(); err != nil {
-				return err
-			}
-			v.closeBackendClosed = true
+		if !v.closeBackendAttempted {
+			v.closeBackendErr = v.backend.Close()
+			v.closeBackendAttempted = true
 		}
-		return nil
+		return v.closeBackendErr
 	}
 	v.writeMu.Lock()
 	defer v.writeMu.Unlock()
@@ -319,6 +320,12 @@ func (v *VFS) retryClosePendingFlush() error {
 			f, openErr := os.OpenFile(s.path, os.O_RDWR, 0o600)
 			if openErr == nil {
 				s.f = f
+			} else {
+				s.mu.Unlock()
+				reopenErr := fmt.Errorf("reopen staging %s: %w", s.path, openErr)
+				v.closePendingFlush[s] = reopenErr
+				errs = append(errs, reopenErr)
+				continue
 			}
 		}
 		s.mu.Unlock()
@@ -337,19 +344,26 @@ func (v *VFS) retryClosePendingFlush() error {
 			continue
 		}
 		s.mu.Lock()
+		stillDirty := s.dirty
 		if s.f != nil {
 			_ = s.f.Close()
 			s.f = nil
 		}
 		s.mu.Unlock()
+		if stillDirty {
+			changeErr := errors.New("staging data changed during Close retry; upload incomplete")
+			v.closePendingFlush[s] = changeErr
+			errs = append(errs, fmt.Errorf("flush staged %s: %w", s.rel, changeErr))
+			continue
+		}
 		delete(v.closePendingFlush, s)
 		v.cleanupStagingPath(s.path)
 	}
-	if len(v.closePendingFlush) == 0 && !v.closeBackendClosed {
-		if err := v.backend.Close(); err != nil {
-			errs = append(errs, err)
-		} else {
-			v.closeBackendClosed = true
+	if len(v.closePendingFlush) == 0 && !v.closeBackendAttempted {
+		v.closeBackendErr = v.backend.Close()
+		v.closeBackendAttempted = true
+		if v.closeBackendErr != nil {
+			errs = append(errs, v.closeBackendErr)
 		}
 	}
 	if len(errs) == 0 && len(v.closePendingFlush) > 0 {

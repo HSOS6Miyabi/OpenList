@@ -2304,6 +2304,12 @@ func TestVFSCloseAggregatesBaseErrors(t *testing.T) {
 	if err := v.Close(); !errors.Is(err, errCloseBackend) {
 		t.Fatalf("third Close = %v, want cached backend close error", err)
 	}
+	b.mu.Lock()
+	closeCalls := b.closeCalls
+	b.mu.Unlock()
+	if closeCalls != 1 {
+		t.Fatalf("backend Close calls = %d, want once-only", closeCalls)
+	}
 	mb.mu.Lock()
 	a, bData := string(mb.files["a"]), string(mb.files["b"])
 	mb.mu.Unlock()
@@ -3017,6 +3023,7 @@ type closeAndUploadFailBackend struct {
 	uploads    int
 	failUpload bool
 	closeErr   error
+	closeCalls int
 }
 
 func (b *closeAndUploadFailBackend) setFailUpload(fail bool) {
@@ -3039,7 +3046,12 @@ func (b *closeAndUploadFailBackend) Create(ctx context.Context, rel string, r io
 	return b.memBackend.Create(ctx, rel, r, size, modTime, overwrite)
 }
 
-func (b *closeAndUploadFailBackend) Close() error { return b.closeErr }
+func (b *closeAndUploadFailBackend) Close() error {
+	b.mu.Lock()
+	b.closeCalls++
+	b.mu.Unlock()
+	return b.closeErr
+}
 
 type renameFaultBackend struct {
 	*memBackend
