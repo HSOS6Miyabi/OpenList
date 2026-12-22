@@ -12,6 +12,7 @@ import (
 	"os"
 	stdpath "path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
@@ -129,19 +130,34 @@ func (b *OpenListBackend) Stat(ctx context.Context, rel string) (Entry, error) {
 
 type linkedRangeReader struct {
 	io.ReadCloser
-	link *model.Link
+	link      *model.Link
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func (r *linkedRangeReader) Close() error {
-	err := error(nil)
-	if r.ReadCloser != nil {
-		err = r.ReadCloser.Close()
-	}
-	if r.link != nil {
-		err = joinCloseErrors(err, r.link.Close())
-		r.link = nil
-	}
-	return err
+	r.closeOnce.Do(func() {
+		err := error(nil)
+		if r.ReadCloser != nil {
+			err = r.ReadCloser.Close()
+			r.ReadCloser = nil
+		}
+		if r.link != nil {
+			err = joinCloseErrors(err, r.link.Close())
+			r.link = nil
+		}
+		r.closeErr = err
+	})
+	return r.closeErr
+}
+
+type limitedReadCloser struct {
+	io.Reader
+	closer io.Closer
+}
+
+func (r *limitedReadCloser) Close() error {
+	return r.closer.Close()
 }
 
 func joinCloseErrors(a, b error) error {
@@ -179,7 +195,9 @@ func (b *OpenListBackend) OpenRange(ctx context.Context, rel string, offset, len
 		return io.NopCloser(bytes.NewReader(nil)), nil
 	}
 	if length < 0 || (size >= 0 && length > size-offset) {
-		length = size - offset
+		if size >= 0 {
+			length = size - offset
+		}
 	}
 	link, _, err := op.Link(ctx, b.storage, full, model.LinkArgs{})
 	if err != nil {
@@ -216,12 +234,20 @@ func (b *OpenListBackend) OpenRange(ctx context.Context, rel string, offset, len
 	}
 	rc, err := rr.RangeRead(ctx, http_range.Range{Start: offset, Length: length})
 	if err != nil {
+		if rc != nil {
+			_ = rc.Close()
+		}
 		_ = link.Close()
 		return nil, mapBackendError(err)
 	}
 	if rc == nil {
 		_ = link.Close()
 		return nil, fmt.Errorf("storage returned an empty range reader")
+	}
+	if length >= 0 {
+		// Some drivers/HTTP range implementations over-return when the object
+		// size is unknown; preserve the OpenRange contract for direct callers.
+		rc = &limitedReadCloser{Reader: io.LimitReader(rc, length), closer: rc}
 	}
 	return &linkedRangeReader{ReadCloser: rc, link: link}, nil
 }

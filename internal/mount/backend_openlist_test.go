@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -309,6 +310,60 @@ func TestTrimURLPathSlashOnlyTrimsPath(t *testing.T) {
 	}
 	if got := trimURLPathSlash("https://host/a%2F/"); got != "https://host/a%2F" {
 		t.Fatalf("trimURLPathSlash encoded slash with separator = %q", got)
+	}
+}
+
+type countingCloser struct {
+	n atomic.Int32
+}
+
+func (c *countingCloser) Close() error {
+	c.n.Add(1)
+	return nil
+}
+
+func (c *countingCloser) Read([]byte) (int, error) {
+	return 0, io.EOF
+}
+
+func TestLinkedRangeReaderCloseIdempotentConcurrent(t *testing.T) {
+	rc := &countingCloser{}
+	linkResource := &countingCloser{}
+	link := &model.Link{}
+	link.Add(linkResource)
+	reader := &linkedRangeReader{ReadCloser: rc, link: link}
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = reader.Close()
+		}()
+	}
+	wg.Wait()
+	if got := rc.n.Load(); got != 1 {
+		t.Fatalf("underlying reader closed %d times, want 1", got)
+	}
+	if got := linkResource.n.Load(); got != 1 {
+		t.Fatalf("link resource closed %d times, want 1", got)
+	}
+}
+
+func TestLimitedReadCloserBoundsUnknownSizeOverread(t *testing.T) {
+	rc := &countingCloser{}
+	limited := &limitedReadCloser{Reader: io.LimitReader(io.NopCloser(strings.NewReader("0123456789")), 4), closer: rc}
+	data, err := io.ReadAll(limited)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != "0123" {
+		t.Fatalf("limited reader = %q", data)
+	}
+	if err := limited.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got := rc.n.Load(); got != 1 {
+		t.Fatalf("limited reader closer calls = %d, want 1", got)
 	}
 }
 
