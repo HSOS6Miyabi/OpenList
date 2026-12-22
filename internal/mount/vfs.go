@@ -1117,9 +1117,10 @@ func (v *VFS) rangeRead(ctx context.Context, rel string, size, off int64, p []by
 		if readAhead < 0 {
 			readAhead = 0
 		}
+		hash := rangeCacheKeyHash(rel)
 		v.beginRangeCacheRead(rel)
-		n, err := v.rangeCache.ReadAt(v.ctx, rel, size, off, p, fetch, readAhead)
-		v.endRangeCacheRead(rel)
+		n, err := v.rangeCache.ReadAtHash(v.ctx, hash, size, off, p, fetch, readAhead)
+		v.endRangeCacheReadHash(rel, hash)
 		if err != nil && errors.Is(err, io.EOF) && n == len(p) {
 			err = nil
 		}
@@ -1224,13 +1225,17 @@ func (v *VFS) beginRangeCacheRead(rel string) {
 // the read it remains tracked for later subtree invalidation; otherwise the
 // path is dropped (a future read will re-add it).
 func (v *VFS) endRangeCacheRead(rel string) {
+	v.endRangeCacheReadHash(rel, rangeCacheKeyHash(rel))
+}
+
+func (v *VFS) endRangeCacheReadHash(rel, hash string) {
 	if v.rangeCache == nil {
 		return
 	}
 	v.metaMu.Lock()
 	if n := v.cacheKeyActive[rel]; n <= 1 {
 		delete(v.cacheKeyActive, rel)
-		if v.rangeCache.HasKey(rel) {
+		if v.rangeCache.HasKeyHash(hash) {
 			v.cacheKeys[rel] = struct{}{}
 		} else {
 			delete(v.cacheKeys, rel)

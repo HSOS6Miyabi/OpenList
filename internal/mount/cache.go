@@ -103,10 +103,11 @@ type rangeCache struct {
 	// removed tracks block files that were unlinked from the indexes but not
 	// yet successfully deleted from disk. orphanSize is the on-disk bytes of
 	// failed removals and counts against maxSize until a retry succeeds.
-	removeFile   func(string) error
-	removed      map[string]removedCacheFile
-	orphanSize   int64
-	prefetchRefs map[*rangeKeyState]int
+	removeFile    func(string) error
+	removed       map[string]removedCacheFile
+	orphanSize    int64
+	orphanPending atomic.Bool
+	prefetchRefs  map[*rangeKeyState]int
 }
 
 type removedCacheFile struct {
@@ -298,6 +299,16 @@ func rangeBlockLength(size, blockIdx, blockSize int64) int64 {
 // cached blocks and in-flight commits are invalidated first, including when
 // size is zero. Call Invalidate when file contents change at the same size.
 func (c *rangeCache) ReadAt(ctx context.Context, key string, size, off int64, dst []byte, fetch func(context.Context, int64, int64) (io.ReadCloser, error), readAhead int64) (int, error) {
+	return c.readAt(ctx, rangeCacheKeyHash(key), size, off, dst, fetch, readAhead)
+}
+
+// ReadAtHash is ReadAt with a precomputed rangeCacheKeyHash(key). The VFS uses
+// it to avoid hashing the same path again for its active-read bookkeeping.
+func (c *rangeCache) ReadAtHash(ctx context.Context, hash string, size, off int64, dst []byte, fetch func(context.Context, int64, int64) (io.ReadCloser, error), readAhead int64) (int, error) {
+	return c.readAt(ctx, hash, size, off, dst, fetch, readAhead)
+}
+
+func (c *rangeCache) readAt(ctx context.Context, hash string, size, off int64, dst []byte, fetch func(context.Context, int64, int64) (io.ReadCloser, error), readAhead int64) (int, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -327,7 +338,6 @@ func (c *rangeCache) ReadAt(ctx context.Context, key string, size, off int64, ds
 	// new read; successful cleanup frees both disk space and orphanSize.
 	c.retryOrphans()
 
-	hash := rangeCacheKeyHash(key)
 	// Apply a pending size change (including a truncation to zero) before
 	// deciding that the read is empty or beyond EOF, so a stale block can
 	// never satisfy a later read under the new size.
@@ -413,7 +423,10 @@ func (c *rangeCache) Invalidate(key string) {
 // HasKey reports whether the cache currently has a key state for key. It is
 // used by the VFS to prune its path bookkeeping after cache eviction/expiry.
 func (c *rangeCache) HasKey(key string) bool {
-	hash := rangeCacheKeyHash(key)
+	return c.HasKeyHash(rangeCacheKeyHash(key))
+}
+
+func (c *rangeCache) HasKeyHash(hash string) bool {
 	c.mu.Lock()
 	_, ok := c.keys[hash]
 	c.mu.Unlock()
@@ -456,6 +469,7 @@ func (c *rangeCache) Close() error {
 			c.mu.Lock()
 			clear(c.removed)
 			c.orphanSize = 0
+			c.orphanPending.Store(false)
 			c.mu.Unlock()
 		}
 	})
@@ -583,6 +597,7 @@ func (c *rangeCache) removePaths(paths []string) {
 			info.failed = true
 			c.removed[p] = info
 			c.orphanSize += info.size
+			c.orphanPending.Store(true)
 		}
 		c.mu.Unlock()
 		log.Warnf("mount: range cache: remove cached block %s: %v", p, err)
@@ -592,12 +607,20 @@ func (c *rangeCache) removePaths(paths []string) {
 // retryOrphans retries deletions of block files that previously failed to
 // unlink, freeing their orphanSize accounting when the filesystem recovers.
 func (c *rangeCache) retryOrphans() {
+	if !c.orphanPending.Load() {
+		return
+	}
 	c.mu.Lock()
 	hasOrphans := c.orphanSize > 0
 	c.mu.Unlock()
 	if hasOrphans {
 		c.removePaths(nil)
 	}
+	c.mu.Lock()
+	if c.orphanSize == 0 {
+		c.orphanPending.Store(false)
+	}
+	c.mu.Unlock()
 }
 
 // discardUnadmitted removes a block file that was never linked into the cache

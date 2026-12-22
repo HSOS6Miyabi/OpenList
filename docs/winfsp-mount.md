@@ -131,6 +131,8 @@ IEC 后缀均按 1024 进制），也接受小数和 `off`。与 rclone 的 `Siz
   `--vfs-cache-max-size` 内；未入索引的新块/临时文件删除失败同样计入 orphan。
   缓存块命中会复用已验证的只读文件句柄（每次仍校验文件大小），避免每次命中
   都 open/close；淘汰、失效或关闭时在最后一个 pin 释放后关闭句柄再删除文件。
+  每次 range 读取只计算一次路径 SHA-256，同时用于块缓存查找和 VFS 活跃 key
+  跟踪；没有删除失败孤儿文件时不会在每次读取前额外获取孤儿重试锁。
 - **`off` / `minimal` / `writes`**：在支持正常范围读取的后端上，读取绕过磁盘
   缓存，直接用后端的 RangeReader 读取。每个句柄复用一个小读窗口（同时受
   `--buffer-size` 和 `--vfs-read-chunk-size-limit` 约束），避免把每次 64 KiB
