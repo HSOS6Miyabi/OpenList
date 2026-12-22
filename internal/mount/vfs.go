@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"io"
 	"math"
 	"os"
@@ -733,15 +732,26 @@ func (f *fileInfo) Mode() os.FileMode {
 func (f *fileInfo) ModTime() time.Time { return f.entry.ModTime }
 func (f *fileInfo) IsDir() bool        { return f.entry.IsDir }
 func (f *fileInfo) Sys() any           { return nil }
+
+func fileIDHash(s string) uint64 {
+	// FNV-1a without allocating a hash.Hash64 for every directory entry.
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	h := uint64(offset64)
+	for i := 0; i < len(s); i++ {
+		h ^= uint64(s[i])
+		h *= prime64
+	}
+	return h
+}
+
 func (f *fileInfo) FileID() uint64 {
 	if f.entry.ID != "" {
-		h := fnv.New64a()
-		_, _ = h.Write([]byte(f.entry.ID))
-		return h.Sum64()
+		return fileIDHash(f.entry.ID)
 	}
-	h := fnv.New64a()
-	_, _ = h.Write([]byte(f.path))
-	return h.Sum64()
+	return fileIDHash(f.path)
 }
 
 var _ os.FileInfo = (*fileInfo)(nil)

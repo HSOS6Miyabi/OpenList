@@ -2674,6 +2674,22 @@ func TestVFSReadMetadataFastPathHonorsTTL(t *testing.T) {
 	}
 }
 
+func TestFileInfoFileIDUsesFNV1a(t *testing.T) {
+	const helloFNV1a = uint64(0xa430d84680aabd0b)
+	if got := (&fileInfo{entry: Entry{ID: "hello"}}).FileID(); got != helloFNV1a {
+		t.Fatalf("FileID(id)=%x, want %x", got, helloFNV1a)
+	}
+	if got := (&fileInfo{entry: Entry{ID: "hello"}, path: "ignored"}).FileID(); got != helloFNV1a {
+		t.Fatalf("FileID with ID=%x, want %x", got, helloFNV1a)
+	}
+	if got := (&fileInfo{path: "hello"}).FileID(); got != helloFNV1a {
+		t.Fatalf("FileID(path)=%x, want %x", got, helloFNV1a)
+	}
+	if got := (&fileInfo{}).FileID(); got != 14695981039346656037 {
+		t.Fatalf("FileID(empty)=%x", got)
+	}
+}
+
 func TestVFSOpenExclusiveConcurrentCreates(t *testing.T) {
 	v, _ := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
 	const n = 8

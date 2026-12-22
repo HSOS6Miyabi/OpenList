@@ -567,10 +567,19 @@ func (c *rangeCache) closeEntryFileLocked(e *rangeBlockEntry) {
 // in orphanSize (and therefore against maxSize) until a later retry or Close
 // removes the session directory.
 func (c *rangeCache) removePaths(paths []string) {
+	if len(paths) == 0 && !c.orphanPending.Load() {
+		return
+	}
 	retry := make([]string, 0, len(paths))
-	seen := make(map[string]bool, len(paths))
+	var seen map[string]bool
 	for _, p := range paths {
-		if p != "" && !seen[p] {
+		if p != "" {
+			if seen == nil {
+				seen = make(map[string]bool, len(paths))
+			}
+			if seen[p] {
+				continue
+			}
 			seen[p] = true
 			retry = append(retry, p)
 		}
@@ -578,6 +587,9 @@ func (c *rangeCache) removePaths(paths []string) {
 	c.mu.Lock()
 	for p, info := range c.removed {
 		if info.failed && !seen[p] {
+			if seen == nil {
+				seen = make(map[string]bool, len(paths))
+			}
 			seen[p] = true
 			retry = append(retry, p)
 		}
