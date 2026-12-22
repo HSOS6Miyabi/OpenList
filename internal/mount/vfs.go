@@ -147,7 +147,6 @@ type VFS struct {
 	closeOnce               sync.Once
 	closed                  atomic.Bool
 	closeRetryMu            sync.Mutex
-	closeBaseErr            error
 	closePendingStaging     []string
 	closeCacheRetry         bool
 	lastPendingStagingRetry time.Time
@@ -229,7 +228,6 @@ func (v *VFS) Close() error {
 	ranOnce := false
 	v.closeOnce.Do(func() {
 		ranOnce = true
-		var baseErrs []error
 		v.closed.Store(true)
 		// Cancel in-flight handle-triggered uploads before waiting for
 		// lifeMu/writeMu; Close's own flushes deliberately use a fresh
@@ -310,15 +308,13 @@ func (v *VFS) Close() error {
 			v.closeBackendAttempted = true
 		}
 		v.closeFlushMu.Unlock()
-		v.closeBaseErr = errors.Join(baseErrs...)
 	})
 	flushErr := v.retryClosePendingFlush(ranOnce)
 	v.closeRetryMu.Lock()
 	retryErr := v.retryCloseCleanupLocked()
-	baseErr := v.closeBaseErr
 	v.closeRetryMu.Unlock()
-	if baseErr != nil || flushErr != nil {
-		return errors.Join(baseErr, flushErr, retryErr)
+	if flushErr != nil {
+		return errors.Join(flushErr, retryErr)
 	}
 	return retryErr
 }
