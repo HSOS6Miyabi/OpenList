@@ -66,6 +66,25 @@ func ResolveRemote(remote string, storages []model.Storage) (*ResolvedRemote, er
 		}
 		return resolved(matches[0], sub, remote)
 	}
+	// Keep the old rclone-compatible "/storage:path" spelling when the part
+	// before the colon names an enabled storage. For "/drive/2026:archive"
+	// the candidate "drive/2026" is not a storage name, so the colon stays
+	// part of the absolute OpenList path below.
+	if name, sub, ok := strings.Cut(remote, ":"); ok {
+		candidate := strings.Trim(name, "/")
+		var matches []*model.Storage
+		for i := range storages {
+			if strings.EqualFold(StorageRemoteName(&storages[i]), candidate) {
+				matches = append(matches, &storages[i])
+			}
+		}
+		if len(matches) > 1 {
+			return nil, fmt.Errorf("storage remote name %q is ambiguous; rename one mount path", candidate)
+		}
+		if len(matches) == 1 {
+			return resolved(matches[0], sub, remote)
+		}
+	}
 	want := utils.FixAndCleanPath(remote)
 	var best *model.Storage
 	bestLen := -1

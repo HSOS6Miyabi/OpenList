@@ -716,6 +716,7 @@ func (c *rangeCache) releasePrefetchRefLocked(ks *rangeKeyState) {
 		c.prefetchRefs[ks] = n
 	} else {
 		delete(c.prefetchRefs, ks)
+		c.maybePruneEmptyKeyLocked(ks)
 	}
 }
 
@@ -896,6 +897,7 @@ func (c *rangeCache) runFlight(fl *rangeBlockFlight, fetch rangeFetchFunc) {
 	if c.inflight[fl.id] == fl {
 		delete(c.inflight, fl.id)
 	}
+	c.maybePruneEmptyKeyLocked(fl.ks)
 	c.mu.Unlock()
 	close(fl.done)
 }

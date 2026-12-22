@@ -1848,6 +1848,19 @@ func TestRangeCacheEvictionKeepsKeyWithInFlightBlock(t *testing.T) {
 	}
 }
 
+func TestRangeCacheEmptyKeyPrunedAfterOversizedFlight(t *testing.T) {
+	const block = int64(16)
+	content := rcTestContent(int(block))
+	c, _ := newRCTestCache(t, block, 8, 0) // smaller than one block
+	src := newRCTestSource(content)
+	rcTestMustRead(t, c, "K", block, 0, int(block), src.fetch, 0)
+	rcTestWaitFor(t, 5*time.Second, "oversized flight cleanup", func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return len(c.inflight) == 0 && len(c.keys) == 0 && len(c.prefetchRefs) == 0
+	})
+}
+
 func TestRangeCacheFailedDeletionKeepsBudgetAccountingAndRetries(t *testing.T) {
 	const block = int64(16)
 	content := rcTestContent(2 * int(block))

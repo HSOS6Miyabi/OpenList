@@ -279,6 +279,7 @@ func TestResolveLinkURL(t *testing.T) {
 		{"/p/file?sign=x", "https://openlist.example/openlist", "https://openlist.example/openlist/p/file?sign=x", false},
 		{"api/raw", "https://openlist.example/openlist", "https://openlist.example/openlist/api/raw", false},
 		{"api/raw", "https://openlist.example", "https://openlist.example/api/raw", false},
+		{"/p/file", "https://openlist.example/a%2Fb", "https://openlist.example/a%2Fb/p/file", false},
 		{"/api/raw", "/openlist", "", true},
 		{"/api/raw", "", "", true},
 		{"/api/raw", "not a url", "", true},

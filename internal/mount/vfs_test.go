@@ -1793,6 +1793,15 @@ func TestVFSActiveRangeReadIsNotPrunedFromCacheKeys(t *testing.T) {
 	if !tracked {
 		t.Fatal("active read was not tracked in cacheKeys")
 	}
+	// A concurrent upload updates metadata and invalidates the old range key;
+	// the active path must remain tracked until its read ends.
+	v.afterMutationWrite("active.bin", 5)
+	v.metaMu.RLock()
+	_, trackedAfterMutation := v.cacheKeys["active.bin"]
+	v.metaMu.RUnlock()
+	if !trackedAfterMutation {
+		t.Fatal("afterMutationWrite dropped active cache path tracking")
+	}
 	// Force a prune while active.bin has no range-cache key yet. Stale paths
 	// with no cache key and no active read should be removed.
 	v.metaMu.Lock()

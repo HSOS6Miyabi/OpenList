@@ -113,14 +113,31 @@ func loadMountStorage(ctx context.Context, target storageModel.Storage, enabled 
 	load = func(st storageModel.Storage) error {
 		mp := utils.FixAndCleanPath(st.MountPath)
 		if op.HasStorage(mp) {
-			return nil
+			existing, err := op.GetStorageByMountPath(mp)
+			if err != nil {
+				return err
+			}
+			if existing.GetStorage().Status == op.WORK {
+				return nil
+			}
+			// A previous initialization failed before cleanup. Reuse the
+			// mount path only after dropping the failed driver's timers.
+			_ = existing.Drop(context.Background())
 		}
 		if visiting[mp] {
 			return fmt.Errorf("reference cycle at storage %q", mp)
 		}
 		visiting[mp] = true
 		defer delete(visiting, mp)
+		usesReference := false
 		if strings.HasPrefix(st.Remark, "ref:/") {
+			newDriver, err := op.GetDriver(st.Driver)
+			if err != nil {
+				return err
+			}
+			_, usesReference = newDriver().(driver.Reference)
+		}
+		if usesReference {
 			refPath := strings.TrimPrefix(st.Remark, "ref:")
 			if i := strings.IndexByte(refPath, '\n'); i >= 0 {
 				refPath = refPath[:i]
@@ -135,6 +152,11 @@ func loadMountStorage(ctx context.Context, target storageModel.Storage, enabled 
 			}
 		}
 		if err := op.LoadStorage(ctx, st); err != nil {
+			// LoadStorage stores partially initialized drivers (and their
+			// timers) even when Init fails; keep them in the cleanup list.
+			if failed, getErr := op.GetStorageByMountPath(st.MountPath); getErr == nil {
+				loaded = append(loaded, failed)
+			}
 			return err
 		}
 		drv, err := op.GetStorageByMountPath(st.MountPath)

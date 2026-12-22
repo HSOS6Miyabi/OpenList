@@ -712,7 +712,9 @@ func (v *VFS) afterMutationWrite(rel string, size int64) {
 		parent = "."
 	}
 	delete(v.dirs, parent)
-	delete(v.cacheKeys, rel)
+	if v.cacheKeyActive[rel] == 0 {
+		delete(v.cacheKeys, rel)
+	}
 	v.metaMu.Unlock()
 	if v.rangeCache != nil {
 		v.rangeCache.Invalidate(rel)

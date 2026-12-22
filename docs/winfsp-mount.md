@@ -31,8 +31,9 @@ OpenList 可执行文件所在机器上运行：
 中该存储 `mount_path` 去掉开头的 `/`；挂载根路径为 `/` 的存储使用 `root:`
 （也可以直接写 OpenList 绝对路径，例如 `cloud:Documents` 与
 `/cloud/Documents` 等价）。只挂载已启用的存储，路径大小写不敏感，但会保留
-服务端真实文件名；以 `/` 开头的绝对路径会先按 OpenList 路径解析，因此子路径
-中的冒号不是远程分隔符（如 `/drive/2026:archive`）。如果所选存储是带
+服务端真实文件名；以 `/` 开头时，若冒号前恰好匹配已启用存储名，仍兼容
+`/storage:path` 的 rclone 写法；否则按 OpenList 绝对路径解析，子路径中的
+冒号作为普通字符（如 `/drive/2026:archive`）。如果所选存储是带
 `ref:/...` Remark 的 Reference 驱动，挂载会先递归初始化它引用的已启用存储。
 大小写敏感后端同时存在 `Report.txt` 与 `report.txt` 时优先精确匹配请求拼写。
 
@@ -110,7 +111,7 @@ IEC 后缀均按 1024 进制），也接受小数和 `off`。与 rclone 的 `Siz
 | `--network-mode` | `true` | 默认网络盘；`--network-mode=false` 挂成本地磁盘。 |
 | `--volname` | `OpenList` | 卷标；网络共享名的 UNC 后缀另含盘符。WinFsp 的“文件系统”名称固定为 `OpenList`。 |
 | `--read-only` | `false` | 强制只读。后端标记为 `NoUpload` 时自动只读。 |
-| `--dry-run` | `false` | 只解析后端和参数并打印，不创建挂载。 |
+| `--dry-run` | `false` | 解析后端和参数并打印，不创建挂载；仍会执行 OpenList bootstrap（可能初始化/迁移数据库与配置）并调用 `LoadStorage` 加载驱动（驱动可能持久化刷新后的状态）。 |
 
 `--debug` 是根命令已有全局开关，也会传给 WinFsp 调试日志。
 

@@ -262,8 +262,10 @@ func resolveLinkURL(raw, base string) (string, error) {
 		baseDir.Path = "/"
 	} else if !strings.HasSuffix(baseDir.Path, "/") {
 		baseDir.Path += "/"
+		if baseDir.RawPath != "" {
+			baseDir.RawPath = strings.TrimSuffix(baseDir.RawPath, "/") + "/"
+		}
 	}
-	baseDir.RawPath = ""
 	rel := *u
 	if strings.HasPrefix(rel.Path, "/") {
 		rel.Path = strings.TrimPrefix(rel.Path, "/")
