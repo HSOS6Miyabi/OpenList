@@ -583,6 +583,51 @@ func (c *rangeCache) retryOrphans() {
 	}
 }
 
+// discardUnadmitted removes a block file that was never linked into the cache
+// index (a stale/duplicate/oversized committed block or its temporary file).
+// Failures are tracked like evicted blocks so they are retried and keep
+// counting against the budget until reclaimed.
+func (c *rangeCache) discardUnadmitted(path string, size int64) {
+	if path == "" {
+		return
+	}
+	c.mu.Lock()
+	if _, exists := c.removed[path]; !exists {
+		c.removed[path] = removedCacheFile{size: size}
+	}
+	c.mu.Unlock()
+	c.removePaths([]string{path})
+	c.enforceBudget()
+}
+
+// enforceBudget evicts unpinned blocks until totalSize+orphanSize fits maxSize
+// again. It is called after admissions/deletions when a removal failure may
+// have pushed the accounting over budget.
+func (c *rangeCache) enforceBudget() {
+	if c.maxSize <= 0 {
+		return
+	}
+	for {
+		c.mu.Lock()
+		if c.closed || c.totalSize+c.orphanSize <= c.maxSize {
+			c.mu.Unlock()
+			return
+		}
+		paths, emptied := c.evictForLocked(0)
+		for _, ks := range emptied {
+			if ks != nil && len(ks.blocks) == 0 && c.keys[ks.hash] == ks {
+				delete(c.keys, ks.hash)
+			}
+		}
+		c.mu.Unlock()
+		if len(paths) == 0 {
+			// Pinned blocks (or undeletable orphans) leave no further victim.
+			return
+		}
+		c.removePaths(paths)
+	}
+}
+
 // expireLocked drops blocks whose age has reached maxAge, returning files to
 // remove. The expiry list is in admission order (cachedAt is non-decreasing),
 // so the scan stops at the first block that is still valid. c.mu must be
@@ -876,7 +921,7 @@ func (c *rangeCache) commitBlock(fl *rangeBlockFlight, data []byte) {
 	}
 	final := filepath.Join(c.dir, fmt.Sprintf("%s-%d-%d.blk", fl.keyHash, fl.block, c.fileSeq.Add(1)))
 	if rerr := os.Rename(tmp, final); rerr != nil {
-		_ = os.Remove(tmp)
+		c.discardUnadmitted(tmp, fl.want)
 		return
 	}
 
@@ -888,7 +933,7 @@ func (c *rangeCache) commitBlock(fl *rangeBlockFlight, data []byte) {
 		// Invalidate or a size change raced with the write; the filename is
 		// unique to this flight, so removing it cannot affect a newer entry.
 		c.mu.Unlock()
-		_ = os.Remove(final)
+		c.discardUnadmitted(final, fl.want)
 		return
 	}
 	ks := fl.ks
@@ -906,7 +951,7 @@ func (c *rangeCache) commitBlock(fl *rangeBlockFlight, data []byte) {
 		if old.length == fl.want && (c.maxAge <= 0 || now.Sub(old.cachedAt) < c.maxAge) {
 			// Another flight already admitted a valid block for this index.
 			c.mu.Unlock()
-			_ = os.Remove(final)
+			c.discardUnadmitted(final, fl.want)
 			return
 		}
 		if p := c.removeEntryLocked(old); p != "" {
@@ -927,8 +972,9 @@ func (c *rangeCache) commitBlock(fl *rangeBlockFlight, data []byte) {
 			// caller from flight memory but is never cached.
 			pruneEmptied(true)
 			c.mu.Unlock()
-			_ = os.Remove(final)
+			c.discardUnadmitted(final, fl.want)
 			c.removePaths(paths)
+			c.enforceBudget()
 			return
 		}
 		p, e := c.evictForLocked(fl.want)
@@ -939,8 +985,9 @@ func (c *rangeCache) commitBlock(fl *rangeBlockFlight, data []byte) {
 			// block instead of exceeding maxSize or evicting a pinned block.
 			pruneEmptied(true)
 			c.mu.Unlock()
-			_ = os.Remove(final)
+			c.discardUnadmitted(final, fl.want)
 			c.removePaths(paths)
+			c.enforceBudget()
 			return
 		}
 	}
@@ -971,6 +1018,7 @@ func (c *rangeCache) commitBlock(fl *rangeBlockFlight, data []byte) {
 	pruneEmptied(false)
 	c.mu.Unlock()
 	c.removePaths(paths)
+	c.enforceBudget()
 }
 
 // writeTemp writes data to a uniquely named temporary file in the session
@@ -985,11 +1033,11 @@ func (c *rangeCache) writeTemp(data []byte) (string, error) {
 	name := f.Name()
 	if _, werr := f.Write(data); werr != nil {
 		_ = f.Close()
-		_ = os.Remove(name)
+		c.discardUnadmitted(name, int64(len(data)))
 		return "", werr
 	}
 	if cerr := f.Close(); cerr != nil {
-		_ = os.Remove(name)
+		c.discardUnadmitted(name, int64(len(data)))
 		return "", cerr
 	}
 	return name, nil

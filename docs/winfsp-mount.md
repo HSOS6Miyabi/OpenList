@@ -31,7 +31,10 @@ OpenList 可执行文件所在机器上运行：
 中该存储 `mount_path` 去掉开头的 `/`；挂载根路径为 `/` 的存储使用 `root:`
 （也可以直接写 OpenList 绝对路径，例如 `cloud:Documents` 与
 `/cloud/Documents` 等价）。只挂载已启用的存储，路径大小写不敏感，但会保留
-服务端真实文件名。
+服务端真实文件名；以 `/` 开头的绝对路径会先按 OpenList 路径解析，因此子路径
+中的冒号不是远程分隔符（如 `/drive/2026:archive`）。如果所选存储是带
+`ref:/...` Remark 的 Reference 驱动，挂载会先递归初始化它引用的已启用存储。
+大小写敏感后端同时存在 `Report.txt` 与 `report.txt` 时优先精确匹配请求拼写。
 
 默认挂载是 **网络驱动器**。例如挂载到 `Z:` 时，`Get-PSDrive` 会显示
 `DisplayRoot = \\OpenList\OpenList-Z`，同时也可以通过该 UNC 路径访问。共享名
@@ -121,7 +124,8 @@ IEC 后缀均按 1024 进制），也接受小数和 `off`。与 rclone 的 `Siz
   缓存预算的块不再被预读。VFS 用于目录失效的路径索引也会按倍增阈值清理已经
   不在缓存中的 key，避免只读挂载长期访问大量不同文件时无限增长。
   若块文件因占用/只读等原因删除失败，其字节仍计入预算（直到后续读取、新块
-  提交或关闭时重试删除成功），避免隐式超出 `--vfs-cache-max-size`。
+  提交或关闭时重试删除成功），并立即淘汰其他可淘汰块使 `total+orphan` 回到
+  `--vfs-cache-max-size` 内；未入索引的新块/临时文件删除失败同样计入 orphan。
 - **`off` / `minimal` / `writes`**：在支持正常范围读取的后端上，读取绕过磁盘
   缓存，直接用后端的 RangeReader 读取。每个句柄复用一个小读窗口（同时受
   `--buffer-size` 和 `--vfs-read-chunk-size-limit` 约束），避免把每次 64 KiB
@@ -196,9 +200,11 @@ IEC 后缀均按 1024 进制），也接受小数和 `off`。与 rclone 的 `Siz
   `rangecache-*`/`openlist-vfs-writes` 残目录）；`--vfs-cache-max-age` 约束会话内
   缓存块寿命，不用于跨会话恢复。外部修改同一文件且大小不变时，需要在 TTL 内
   刷新属性或重新挂载才会丢弃旧缓存。
-- 相对 URL 资源需要配置 OpenList 的 `site_url`，且挂载模式目前要求它是带
-  scheme/host 的绝对 `http(s)` URL（仅配置 `/openlist` 这类路径前缀会报
-  `invalid site_url`）；返回绝对 URL 或原生 RangeReader 的驱动不需要。
+- 相对 URL 资源需要配置 OpenList 的 `site_url`，且挂载模式要求它是带
+  scheme/host 的绝对 `http(s)` URL；URL 可包含路径前缀（例如
+  `https://host/openlist`），根相对链接和相对链接都会拼到该前缀下。仅配置
+  `/openlist` 这类路径前缀仍会报 `invalid site_url`。返回绝对 URL 或原生
+  RangeReader 的驱动不需要。
   只读/代理驱动可能要求 OpenList HTTP 服务提供 URL 中的代理端点。
 
 ## 实现位置

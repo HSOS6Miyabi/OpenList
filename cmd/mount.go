@@ -18,8 +18,11 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/cmd/flags"
 	"github.com/OpenListTeam/OpenList/v4/internal/bootstrap"
 	"github.com/OpenListTeam/OpenList/v4/internal/db"
+	"github.com/OpenListTeam/OpenList/v4/internal/driver"
+	storageModel "github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/internal/mount"
 	"github.com/OpenListTeam/OpenList/v4/internal/op"
+	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 )
@@ -93,6 +96,58 @@ func addMountFlags(fs *pflag.FlagSet, c *mountCLI) {
 	fs.StringVar(&c.opts.VolumeName, "volname", c.opts.VolumeName, "volume label / UNC share suffix; the WinFsp filesystem name stays OpenList")
 	fs.BoolVar(&c.opts.ReadOnly, "read-only", false, "force the mount to be read-only")
 	fs.BoolVar(&c.dryRun, "dry-run", false, "resolve the storage and print effective tuning without mounting")
+}
+
+// loadMountStorage loads target and any Reference-driver dependencies (a
+// storage whose Remark starts with "ref:/...") in dependency order. The
+// returned drivers are the ones this process initialized and should Drop on
+// shutdown.
+func loadMountStorage(ctx context.Context, target storageModel.Storage, enabled []storageModel.Storage) ([]driver.Driver, error) {
+	byPath := make(map[string]storageModel.Storage, len(enabled))
+	for _, st := range enabled {
+		byPath[utils.FixAndCleanPath(st.MountPath)] = st
+	}
+	visiting := make(map[string]bool)
+	var loaded []driver.Driver
+	var load func(storageModel.Storage) error
+	load = func(st storageModel.Storage) error {
+		mp := utils.FixAndCleanPath(st.MountPath)
+		if op.HasStorage(mp) {
+			return nil
+		}
+		if visiting[mp] {
+			return fmt.Errorf("reference cycle at storage %q", mp)
+		}
+		visiting[mp] = true
+		defer delete(visiting, mp)
+		if strings.HasPrefix(st.Remark, "ref:/") {
+			refPath := strings.TrimPrefix(st.Remark, "ref:")
+			if i := strings.IndexByte(refPath, '\n'); i >= 0 {
+				refPath = refPath[:i]
+			}
+			refPath = utils.FixAndCleanPath(refPath)
+			refStorage, ok := byPath[refPath]
+			if !ok {
+				return fmt.Errorf("reference target storage %q is not enabled or does not exist", refPath)
+			}
+			if err := load(refStorage); err != nil {
+				return err
+			}
+		}
+		if err := op.LoadStorage(ctx, st); err != nil {
+			return err
+		}
+		drv, err := op.GetStorageByMountPath(st.MountPath)
+		if err != nil {
+			return err
+		}
+		loaded = append(loaded, drv)
+		return nil
+	}
+	if err := load(target); err != nil {
+		return loaded, err
+	}
+	return loaded, nil
 }
 
 func runMount(cmd *cobra.Command, args []string) error {
@@ -170,14 +225,19 @@ func runMount(cmd *cobra.Command, args []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := op.LoadStorage(ctx, resolved.Storage); err != nil {
-		return fmt.Errorf("initialize storage %q: %w", mount.StorageRemoteName(&resolved.Storage), err)
+	loadedDrivers, loadErr := loadMountStorage(ctx, resolved.Storage, storages)
+	defer func() {
+		for i := len(loadedDrivers) - 1; i >= 0; i-- {
+			_ = loadedDrivers[i].Drop(context.Background())
+		}
+	}()
+	if loadErr != nil {
+		return fmt.Errorf("initialize storage %q: %w", mount.StorageRemoteName(&resolved.Storage), loadErr)
 	}
 	storageDriver, err := op.GetStorageByMountPath(resolved.Storage.MountPath)
 	if err != nil {
 		return fmt.Errorf("get initialized storage: %w", err)
 	}
-	defer storageDriver.Drop(context.Background())
 	backend := mount.NewOpenListBackend(storageDriver, resolved.SubPath)
 	defer backend.Close()
 	if _, err := backend.Stat(ctx, "."); err != nil {

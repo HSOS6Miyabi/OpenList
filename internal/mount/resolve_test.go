@@ -27,6 +27,8 @@ func TestResolveRemoteRcloneSyntax(t *testing.T) {
 		{"/cloud/docs/a", "/cloud", "/docs/a", false},
 		{"/media", "/media", "/", false},
 		{"/nested/share/folder", "/nested/share", "/folder", false},
+		{"/cloud/2026:archive", "/cloud", "/2026:archive", false},
+		{"/cloud/docs/a:b", "/cloud", "/docs/a:b", false},
 		{"unknown:", "", "", true},
 		{"localhost:/x", "", "", true},
 		{"/missing/path", "", "", true},

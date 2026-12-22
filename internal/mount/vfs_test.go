@@ -1780,6 +1780,40 @@ func TestVFSCachePathBookkeepingPrunesEvictedKeys(t *testing.T) {
 	}
 }
 
+func TestVFSCaseCollidingNamesPreferExactSpelling(t *testing.T) {
+	v, b := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
+	b.files["Report.txt"] = []byte("upper")
+	b.files["report.txt"] = []byte("lower")
+	if got := readVFSFile(t, v, "/Report.txt"); got != "upper" {
+		t.Fatalf("exact uppercase read = %q, want upper", got)
+	}
+	if got := readVFSFile(t, v, "/report.txt"); got != "lower" {
+		t.Fatalf("exact lowercase read = %q, want lower", got)
+	}
+	if st, err := v.Stat("/Report.txt"); err != nil || st.Name() != "Report.txt" || st.Size() != 5 {
+		t.Fatalf("exact uppercase stat = %v, %v", st, err)
+	}
+	if st, err := v.Stat("/report.txt"); err != nil || st.Name() != "report.txt" || st.Size() != 5 {
+		t.Fatalf("exact lowercase stat = %v, %v", st, err)
+	}
+}
+
+func TestVFSReadAtRequiresReadPermission(t *testing.T) {
+	v, b := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
+	b.files["write-only.bin"] = []byte("hello")
+	f, err := v.OpenFile("/write-only.bin", os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 5)
+	if n, err := f.ReadAt(buf, 0); n != 0 || !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("ReadAt on write-only handle = %d, %v; want permission error", n, err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestVFSOpenExclusiveConcurrentCreates(t *testing.T) {
 	v, _ := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
 	const n = 8

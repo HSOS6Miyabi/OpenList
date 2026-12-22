@@ -512,8 +512,13 @@ func (v *VFS) lookup(ctx context.Context, rel string) (string, Entry, error) {
 		if parentKnown {
 			entries, derr := v.listDir(ctx, parentActual)
 			if derr == nil {
+				var folded *Entry
 				for _, candidate := range entries {
-					if !strings.EqualFold(candidate.Name, base) {
+					if candidate.Name != base {
+						if folded == nil && strings.EqualFold(candidate.Name, base) {
+							c := candidate
+							folded = &c
+						}
 						continue
 					}
 					if candidate.IsDir {
@@ -522,6 +527,14 @@ func (v *VFS) lookup(ctx context.Context, rel string) (string, Entry, error) {
 					actual := relFromParts(parentActual, candidate.Name)
 					v.rememberEntryAt(actual, candidate, epoch)
 					return lookupResult{actual: actual, entry: candidate}, nil
+				}
+				if folded != nil {
+					if folded.IsDir {
+						folded.Size = 0
+					}
+					actual := relFromParts(parentActual, folded.Name)
+					v.rememberEntryAt(actual, *folded, epoch)
+					return lookupResult{actual: actual, entry: *folded}, nil
 				}
 			} else {
 				listErr = derr
@@ -1401,6 +1414,9 @@ func (f *vfsFile) ReadAt(p []byte, off int64) (int, error) {
 	}
 	if f.dir {
 		return 0, errors.New("mount: read on directory")
+	}
+	if !f.allowRead {
+		return 0, os.ErrPermission
 	}
 	n, err := f.readAtLocked(p, off)
 	if err == nil && f.session == nil && f.entry.Size >= 0 && off+int64(len(p)) > f.entry.Size && n < len(p) {

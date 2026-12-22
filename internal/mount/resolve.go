@@ -36,7 +36,13 @@ func ResolveRemote(remote string, storages []model.Storage) (*ResolvedRemote, er
 	if remote == "" {
 		return nil, fmt.Errorf("remote is required (use storage:path, for example onedrive: or onedrive:Documents)")
 	}
-	if name, sub, ok := strings.Cut(remote, ":"); ok {
+	// Absolute OpenList paths are checked before rclone's colon syntax:
+	// a path such as "/drive/2026:archive" may legitimately contain a colon.
+	if !strings.HasPrefix(remote, "/") {
+		name, sub, ok := strings.Cut(remote, ":")
+		if !ok {
+			return nil, fmt.Errorf("invalid remote %q: use rclone syntax storage:path or an OpenList path starting with /", remote)
+		}
 		name = strings.Trim(name, "/")
 		if name == "" {
 			// An empty remote is ambiguous unless there is exactly one
@@ -59,10 +65,6 @@ func ResolveRemote(remote string, storages []model.Storage) (*ResolvedRemote, er
 			return nil, fmt.Errorf("storage remote name %q is ambiguous; rename one mount path", name)
 		}
 		return resolved(matches[0], sub, remote)
-	}
-
-	if !strings.HasPrefix(remote, "/") {
-		return nil, fmt.Errorf("invalid remote %q: use rclone syntax storage:path or an OpenList path starting with /", remote)
 	}
 	want := utils.FixAndCleanPath(remote)
 	var best *model.Storage

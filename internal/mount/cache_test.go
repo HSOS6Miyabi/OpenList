@@ -1809,17 +1809,18 @@ func TestRangeCacheFailedDeletionKeepsBudgetAccountingAndRetries(t *testing.T) {
 	pathA := c.keys[rangeCacheKeyHash("first")].blocks[0].path
 	c.mu.Unlock()
 
-	failOnce := &atomic.Bool{}
-	failOnce.Store(true)
+	failDeletes := &atomic.Bool{}
+	failDeletes.Store(true)
 	origRemove := c.removeFile
 	c.removeFile = func(p string) error {
-		if p == pathA && failOnce.CompareAndSwap(true, false) {
+		if p == pathA && failDeletes.Load() {
 			return errors.New("injected delete failure")
 		}
 		return origRemove(p)
 	}
-	// Admitting the second block evicts the first; its delete fails, so the
-	// orphan bytes remain accounted in addition to the newly cached block.
+	// Admitting the second block evicts the first; its delete fails. The
+	// admission retry also fails, so budget enforcement drops the newly
+	// admitted block rather than leaving accounted bytes above maxSize.
 	rcTestMustRead(t, c, "second", block, 0, int(block), src.fetch, 0)
 	c.mu.Lock()
 	total, orphan, entries := c.totalSize, c.orphanSize, 0
@@ -1828,14 +1829,15 @@ func TestRangeCacheFailedDeletionKeepsBudgetAccountingAndRetries(t *testing.T) {
 	}
 	removedFailed := c.removed[pathA].failed
 	c.mu.Unlock()
-	if total != block || entries != 1 || orphan != block || !removedFailed {
+	if total != 0 || entries != 0 || orphan != block || !removedFailed {
 		t.Fatalf("after failed eviction deletion: total=%d entries=%d orphan=%d removedFailed=%v", total, entries, orphan, removedFailed)
 	}
 	if _, err := os.Stat(pathA); err != nil {
 		t.Fatalf("injected failed delete removed the file anyway: %v", err)
 	}
-	// The next read retries the orphan removal; once it succeeds the budget and
-	// disk usage agree again without another fetch (the second block is cached).
+	// Once deletions work again, the next read retries the orphan removal,
+	// refetches the evicted block, and caches it within budget again.
+	failDeletes.Store(false)
 	callsBefore := src.callCount()
 	rcTestMustRead(t, c, "second", block, 0, int(block), src.fetch, 0)
 	c.mu.Lock()
@@ -1848,11 +1850,52 @@ func TestRangeCacheFailedDeletionKeepsBudgetAccountingAndRetries(t *testing.T) {
 	if total != block || orphan != 0 || entries != 1 || stillTracked {
 		t.Fatalf("after orphan retry: total=%d entries=%d orphan=%d stillTracked=%v", total, entries, orphan, stillTracked)
 	}
-	if got := src.callCount(); got != callsBefore {
-		t.Fatalf("cached second block was refetched during orphan retry: calls %d -> %d", callsBefore, got)
+	if got := src.callCount(); got != callsBefore+1 {
+		t.Fatalf("second block fetch count after orphan retry = %d, want %d", got, callsBefore+1)
 	}
 	if _, err := os.Stat(pathA); !os.IsNotExist(err) {
 		t.Fatalf("orphan file still exists after successful retry: %v", err)
+	}
+}
+
+func TestRangeCacheDiscardUnadmittedTracksDeleteFailure(t *testing.T) {
+	const block = int64(16)
+	c, _ := newRCTestCache(t, block, block, 0)
+	path := filepath.Join(c.dir, "unadmitted.blk")
+	if err := os.WriteFile(path, make([]byte, block), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fail := &atomic.Bool{}
+	fail.Store(true)
+	origRemove := c.removeFile
+	c.removeFile = func(p string) error {
+		if p == path && fail.Load() {
+			return errors.New("injected unadmitted delete failure")
+		}
+		return origRemove(p)
+	}
+	c.discardUnadmitted(path, block)
+	c.mu.Lock()
+	orphan := c.orphanSize
+	_, tracked := c.removed[path]
+	c.mu.Unlock()
+	if orphan != block || !tracked {
+		t.Fatalf("after failed unadmitted discard: orphan=%d tracked=%v", orphan, tracked)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("failed unadmitted delete removed the file: %v", err)
+	}
+	fail.Store(false)
+	c.retryOrphans()
+	c.mu.Lock()
+	orphan = c.orphanSize
+	_, tracked = c.removed[path]
+	c.mu.Unlock()
+	if orphan != 0 || tracked {
+		t.Fatalf("after orphan retry: orphan=%d tracked=%v", orphan, tracked)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("unadmitted file still exists after retry: %v", err)
 	}
 }
 

@@ -248,10 +248,30 @@ func resolveLinkURL(raw, base string) (string, error) {
 		return "", fmt.Errorf("storage returned a relative link URL %q, but site_url is not configured", raw)
 	}
 	b, err := url.Parse(base)
-	if err != nil || !b.IsAbs() {
+	if err != nil || !b.IsAbs() || b.Host == "" {
 		return "", fmt.Errorf("invalid site_url %q for relative storage link URL", base)
 	}
-	return b.ResolveReference(u).String(), nil
+	if u.Host != "" {
+		return b.ResolveReference(u).String(), nil
+	}
+	// Treat site_url's path as a directory prefix: both root-relative links
+	// ("/p/file", which url.ResolveReference would otherwise anchor at the
+	// origin) and relative links ("api/raw") belong under that prefix.
+	baseDir := *b
+	if baseDir.Path == "" {
+		baseDir.Path = "/"
+	} else if !strings.HasSuffix(baseDir.Path, "/") {
+		baseDir.Path += "/"
+	}
+	baseDir.RawPath = ""
+	rel := *u
+	if strings.HasPrefix(rel.Path, "/") {
+		rel.Path = strings.TrimPrefix(rel.Path, "/")
+		if rel.RawPath != "" {
+			rel.RawPath = strings.TrimPrefix(rel.RawPath, "/")
+		}
+	}
+	return baseDir.ResolveReference(&rel).String(), nil
 }
 
 func (b *OpenListBackend) Create(ctx context.Context, rel string, r io.Reader, size int64, modTime time.Time, overwrite bool) error {
