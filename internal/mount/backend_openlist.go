@@ -990,7 +990,7 @@ func scanStatusPrefix(msg, prefix string) (int, int) {
 			continue
 		}
 		j := i + len(prefix)
-		for j < len(msg) && msg[j] == ' ' {
+		for j < len(msg) && (msg[j] == ' ' || msg[j] == '\t') {
 			j++
 		}
 		if j+3 > len(msg) || msg[j] < '0' || msg[j] > '9' ||

@@ -800,6 +800,8 @@ func TestMapBackendErrorHTTPStatusAndTextBoundaries(t *testing.T) {
 		{"HTTP 404:Not Found", os.ErrNotExist},
 		{"404-Not Found", os.ErrNotExist},
 		{"HTTP 404:\tNot Found", os.ErrNotExist},
+		{"status:\t404", os.ErrNotExist},
+		{"status code:\t403", os.ErrPermission},
 	} {
 		if mapped := mapBackendError(errors.New(tc.msg)); !errors.Is(mapped, tc.want) {
 			t.Fatalf("mapBackendError(%q) = %v, want %v", tc.msg, mapped, tc.want)
