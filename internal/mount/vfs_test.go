@@ -2890,6 +2890,52 @@ func TestVFSUnknownSizeMaterializeStopsAt416EOF(t *testing.T) {
 	}
 }
 
+func TestVFSUnknownSizeReadsAndSeekAfter416EOF(t *testing.T) {
+	content := []byte("01234567")
+	for _, mode := range []CacheMode{CacheModeOff, CacheModeFull} {
+		t.Run(string(mode), func(t *testing.T) {
+			mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+			mb.files["unknown-read.bin"] = append([]byte(nil), content...)
+			b := &eof416Backend{unknownSizeBackend: &unknownSizeBackend{memBackend: mb}}
+			eff := testEffective(mode, t.TempDir())
+			eff.ReadChunkSize = 4
+			v, err := NewVFS(b, eff)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer v.Close()
+			f, err := v.OpenFile("/unknown-read.bin", os.O_RDONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			// Read without calling Stat first: EOF probes return HTTP 416.
+			got, err := io.ReadAll(f)
+			if err != nil || !bytes.Equal(got, content) {
+				t.Fatalf("unknown-size ReadAll = %q, err=%v; want %q", got, err, content)
+			}
+			// Stat discovers the real size and makes SeekEnd work.
+			st, err := f.Stat()
+			if err != nil || st.Size() != int64(len(content)) {
+				t.Fatalf("unknown-size Stat = %v, %v; want size %d", st, err, len(content))
+			}
+			if off, err := f.Seek(0, io.SeekEnd); err != nil || off != int64(len(content)) {
+				t.Fatalf("unknown-size SeekEnd = %d, %v; want %d", off, err, len(content))
+			}
+			if off, err := f.Seek(-2, io.SeekEnd); err != nil || off != int64(len(content)-2) {
+				t.Fatalf("unknown-size Seek(-2,End) = %d, %v", off, err)
+			}
+			tail := make([]byte, 2)
+			if n, err := f.Read(tail); err != nil || n != 2 || string(tail) != "67" {
+				t.Fatalf("unknown-size tail read = %q, n=%d, err=%v", tail, n, err)
+			}
+			if n, err := f.ReadAt(make([]byte, 1), int64(len(content))); n != 0 || !errors.Is(err, io.EOF) {
+				t.Fatalf("unknown-size ReadAt at EOF = %d, %v; want 0, EOF", n, err)
+			}
+		})
+	}
+}
+
 func (b *delayedStatBackend) Stat(ctx context.Context, rel string) (Entry, error) {
 	if rel == b.blockRel {
 		b.mu.Lock()
@@ -3090,6 +3136,38 @@ func TestVFSReadMetadataFastPathHonorsTTL(t *testing.T) {
 	tail := make([]byte, 4)
 	if n, err := reader.ReadAt(tail, 4); err != nil || n != 4 || string(tail) != "efgh" {
 		t.Fatalf("read after metadata TTL = %q, n=%d, err=%v", tail, n, err)
+	}
+}
+
+func TestVFSReadHandleOperationsFailAfterVFSClose(t *testing.T) {
+	for _, mode := range []CacheMode{CacheModeOff, CacheModeFull} {
+		t.Run(string(mode), func(t *testing.T) {
+			v, b := newTestVFS(t, mode, Capabilities{RangeReads: true, RandomWrites: true})
+			b.files["closed.bin"] = []byte("content")
+			reader, err := v.OpenFile("/closed.bin", os.O_RDONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			buf := make([]byte, 4)
+			if _, err := reader.ReadAt(buf, 0); err != nil {
+				t.Fatal(err)
+			}
+			if err := v.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if n, err := reader.ReadAt(buf, 0); n != 0 || !errors.Is(err, os.ErrClosed) {
+				t.Fatalf("ReadAt after VFS.Close = %d, %v; want ErrClosed", n, err)
+			}
+			if _, err := reader.Read(buf); !errors.Is(err, os.ErrClosed) {
+				t.Fatalf("Read after VFS.Close = %v; want ErrClosed", err)
+			}
+			if _, err := reader.Stat(); !errors.Is(err, os.ErrClosed) {
+				t.Fatalf("Stat after VFS.Close = %v; want ErrClosed", err)
+			}
+			if _, err := reader.Seek(0, io.SeekStart); !errors.Is(err, os.ErrClosed) {
+				t.Fatalf("Seek after VFS.Close = %v; want ErrClosed", err)
+			}
+		})
 	}
 }
 

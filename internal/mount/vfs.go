@@ -1125,43 +1125,62 @@ func (v *VFS) materialize(rel string, e Entry, dst *os.File) error {
 // the backend reaches EOF. Using the normal fixed-size loop would leave the
 // staging file empty and let a partial overwrite silently drop the old tail.
 func (v *VFS) materializeUnknownSize(rel string, dst *os.File) error {
+	_, err := v.scanUnknownSize(rel, func(off int64, p []byte) error {
+		_, werr := dst.WriteAt(p, off)
+		return werr
+	})
+	if err != nil {
+		return err
+	}
+	_, err = dst.Seek(0, io.SeekStart)
+	return err
+}
+
+func isRangeNotSatisfiable(err error) bool {
+	var statusErr olnet.HttpStatusCodeError
+	return errors.As(err, &statusErr) && statusErr == http.StatusRequestedRangeNotSatisfiable
+}
+
+// scanUnknownSize reads an unknown-size object to backend EOF, optionally
+// invoking write for each chunk, and returns the number of bytes observed.
+func (v *VFS) scanUnknownSize(rel string, write func(off int64, p []byte) error) (int64, error) {
 	buf := make([]byte, 1<<20)
 	var off int64
 	for {
 		rc, err := v.backend.OpenRange(v.ctx, rel, off, int64(len(buf)))
 		if err != nil {
-			var statusErr olnet.HttpStatusCodeError
-			if errors.Is(err, io.EOF) || (errors.As(err, &statusErr) && statusErr == http.StatusRequestedRangeNotSatisfiable) {
+			if errors.Is(err, io.EOF) || isRangeNotSatisfiable(err) {
 				break
 			}
-			return err
+			return 0, err
 		}
 		n, rerr := io.ReadFull(rc, buf)
 		cerr := rc.Close()
 		if n > 0 {
-			if _, werr := dst.WriteAt(buf[:n], off); werr != nil {
-				return werr
+			if write != nil {
+				if werr := write(off, buf[:n]); werr != nil {
+					return 0, werr
+				}
 			}
 			off += int64(n)
 		}
 		if rerr != nil {
 			if !errors.Is(rerr, io.EOF) && !errors.Is(rerr, io.ErrUnexpectedEOF) {
-				return rerr
+				return 0, rerr
 			}
 			if cerr != nil {
-				return cerr
+				return 0, cerr
 			}
 			break
 		}
 		if cerr != nil {
-			return cerr
+			return 0, cerr
 		}
 		if n == 0 {
 			break
 		}
 	}
-	_, err := dst.Seek(0, io.SeekStart)
-	return err
+	return off, nil
 }
 
 type directReadBuf struct {
@@ -1184,7 +1203,11 @@ func (v *VFS) rangeRead(ctx context.Context, rel string, size, off int64, p []by
 	}
 	if v.rangeCache != nil {
 		fetch := func(fctx context.Context, fo, fl int64) (io.ReadCloser, error) {
-			return v.backend.OpenRange(fctx, rel, fo, fl)
+			rc, ferr := v.backend.OpenRange(fctx, rel, fo, fl)
+			if ferr != nil && isRangeNotSatisfiable(ferr) {
+				return io.NopCloser(strings.NewReader("")), nil
+			}
+			return rc, ferr
 		}
 		readAhead := v.opts.ReadAhead
 		if v.opts.ReadChunkSizeLimit > 0 {
@@ -1270,6 +1293,9 @@ func (v *VFS) fetchDirect(rel string, size, off int64, p []byte, direct *directR
 	}
 	rc, err := v.backend.OpenRange(v.ctx, rel, off, length)
 	if err != nil {
+		if isRangeNotSatisfiable(err) {
+			return 0, io.EOF
+		}
 		return 0, mapBackendError(err)
 	}
 	defer rc.Close()
@@ -1384,7 +1410,7 @@ type vfsFile struct {
 }
 
 func (f *vfsFile) failClosed() error {
-	if f.closed {
+	if f.closed || f.v.closed.Load() {
 		return os.ErrClosed
 	}
 	return nil
@@ -1420,7 +1446,7 @@ func (v *VFS) openFileRel(rel string, flag int, perm os.FileMode) (File, error) 
 	actual, e, err := v.lookup(v.ctx, rel)
 	observedSeq := v.renameSeq.Load()
 	observedInFlight := wasRenameActive || v.renameActive.Load() || observedSeq != preSeq
-	observedCached := err == nil && preCached && sameObservedEntry(e, preCachedEntry)
+	observedCached := err == nil && preCached && sameCachedObservation(e, preCachedEntry)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
@@ -1574,6 +1600,13 @@ func sameObservedEntry(a, b Entry) bool {
 		return a.ID == b.ID
 	}
 	return a.Name == b.Name && a.Size == b.Size && a.ModTime.Equal(b.ModTime)
+}
+
+func sameCachedObservation(a, b Entry) bool {
+	if a.ID != "" && b.ID != "" && a.ID != b.ID {
+		return false
+	}
+	return a.IsDir == b.IsDir && a.Name == b.Name && a.Size == b.Size && a.ModTime.Equal(b.ModTime)
 }
 
 func (f *vfsFile) rebindPathLocked(newRel string) {
@@ -1917,6 +1950,11 @@ func (f *vfsFile) refreshReadMetadataLocked() {
 	if err != nil || e.IsDir {
 		return
 	}
+	if e.Size < 0 && f.entry.Size >= 0 {
+		// Keep a size discovered by statLocked when the backend metadata
+		// still reports unknown (-1), so SeekEnd/EOF do not regress.
+		e.Size = f.entry.Size
+	}
 	// If another handle is staging writes for this path, read through its
 	// session so the reader sees in-progress data instead of pairing a live
 	// size with stale backend bytes.
@@ -2200,6 +2238,17 @@ func (f *vfsFile) statLocked() (os.FileInfo, error) {
 		return &fileInfo{entry: e, readOnly: f.v.readOnly(), path: f.session.rel}, nil
 	}
 	f.refreshReadMetadataLocked()
+	if f.entry.Size < 0 {
+		size, err := f.v.scanUnknownSize(f.rel, nil)
+		if err != nil {
+			return nil, err
+		}
+		f.entry.Size = size
+		f.info = f.v.infoFor(f.rel, f.entry)
+		if f.v.opts.AttrTimeout > 0 {
+			f.metaRefreshDeadline = time.Now().Add(f.v.opts.AttrTimeout)
+		}
+	}
 	return f.info, nil
 }
 

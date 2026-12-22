@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	stdpath "path"
@@ -19,6 +20,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
+	olnet "github.com/OpenListTeam/OpenList/v4/internal/net"
 	"github.com/OpenListTeam/OpenList/v4/internal/op"
 	"github.com/OpenListTeam/OpenList/v4/internal/stream"
 	"github.com/OpenListTeam/OpenList/v4/pkg/http_range"
@@ -258,6 +260,11 @@ func (b *OpenListBackend) OpenRange(ctx context.Context, rel string, offset, len
 	if err != nil {
 		if rc != nil {
 			_ = rc.Close()
+		}
+		var statusErr olnet.HttpStatusCodeError
+		if size < 0 && errors.As(err, &statusErr) && statusErr == http.StatusRequestedRangeNotSatisfiable {
+			_ = link.Close()
+			return io.NopCloser(bytes.NewReader(nil)), nil
 		}
 		_ = link.Close()
 		return nil, mapBackendError(err)
