@@ -108,6 +108,7 @@ type rangeCache struct {
 	orphanSize    int64
 	orphanPending atomic.Bool
 	prefetchRefs  map[*rangeKeyState]int
+	retainedFiles int
 }
 
 type removedCacheFile struct {
@@ -190,6 +191,10 @@ const (
 	rangeCachePrefetchQueue = 64
 	// rangeCacheMaxPrefetchBlocks caps how many blocks one ReadAt may queue.
 	rangeCacheMaxPrefetchBlocks = rangeCachePrefetchQueue
+	// rangeCacheMaxOpenFiles bounds retained read handles so huge caches do
+	// not exhaust OS file-descriptor tables. Beyond the cap new handles are
+	// opened transiently and closed after serving the hit.
+	rangeCacheMaxOpenFiles = 256
 )
 
 var errRangeCacheClosed = errors.New("mount: range cache is closed")
@@ -456,12 +461,10 @@ func (c *rangeCache) Close() error {
 		c.mu.Lock()
 		for _, ks := range c.keys {
 			for _, e := range ks.blocks {
-				if e.file != nil {
-					_ = e.file.Close()
-					e.file = nil
-				}
+				c.closeEntryFileLocked(e)
 			}
 		}
+		c.retainedFiles = 0
 		c.mu.Unlock()
 		if err := os.RemoveAll(c.dir); err != nil {
 			c.closeErr = fmt.Errorf("mount: range cache: remove session directory: %w", err)
@@ -542,13 +545,21 @@ func (c *rangeCache) removeEntryLocked(e *rangeBlockEntry) string {
 	}
 	c.totalSize -= e.length
 	if e.pins == 0 {
-		if e.file != nil {
-			_ = e.file.Close()
-			e.file = nil
-		}
+		c.closeEntryFileLocked(e)
 		return e.path
 	}
 	return ""
+}
+
+func (c *rangeCache) closeEntryFileLocked(e *rangeBlockEntry) {
+	if e.file == nil {
+		return
+	}
+	_ = e.file.Close()
+	e.file = nil
+	if c.retainedFiles > 0 {
+		c.retainedFiles--
+	}
 }
 
 // removePaths removes files whose entries have already been unlinked and
@@ -873,54 +884,72 @@ func (c *rangeCache) readBlock(ctx context.Context, hash string, size, blockIdx 
 	return 0, fmt.Errorf("mount: range cache: block %d: %w", blockIdx, lastErr)
 }
 
-// entryFile returns a cached read-only handle for an entry, opening and
-// validating the block file once. The caller must hold a pin on the entry;
-// removal closes cached handles only after the last pin is released.
-func (c *rangeCache) entryFile(entry *rangeBlockEntry) (*os.File, error) {
+func validateEntryFile(f *os.File, path string, expectedLen int64) error {
+	fi, statErr := f.Stat()
+	if statErr != nil {
+		return statErr
+	}
+	pfi, pathErr := os.Stat(path)
+	if pathErr != nil {
+		return pathErr
+	}
+	if fi.Size() != expectedLen || pfi.Size() != expectedLen || !os.SameFile(fi, pfi) {
+		return fmt.Errorf("cached block file changed: handle size %d, path size %d, want %d", fi.Size(), pfi.Size(), expectedLen)
+	}
+	return nil
+}
+
+// entryFile returns a read-only handle for an entry. Cached handles are reused
+// only after checking that the path still names the same file with the
+// expected size. The caller must hold a pin on the entry; removal closes
+// cached handles only after the last pin is released. The transient result is
+// true when the retained-handle cap was reached and the caller must close the
+// returned handle after reading.
+func (c *rangeCache) entryFile(entry *rangeBlockEntry) (*os.File, bool, error) {
 	c.mu.Lock()
 	f := entry.file
 	c.mu.Unlock()
 	if f != nil {
-		// Revalidate the cached handle so in-place truncation or replacement
-		// is still reported as corruption; avoids open/close per hit.
-		fi, statErr := f.Stat()
-		if statErr != nil {
-			return nil, statErr
+		if err := validateEntryFile(f, entry.path, entry.length); err != nil {
+			return nil, false, err
 		}
-		if fi.Size() != entry.length {
-			return nil, fmt.Errorf("cached block file size %d, want %d", fi.Size(), entry.length)
-		}
-		return f, nil
+		return f, false, nil
 	}
-	f, err := os.Open(entry.path)
+	f, err := openCacheBlockFile(entry.path)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	fi, statErr := f.Stat()
-	if statErr != nil {
+	if err := validateEntryFile(f, entry.path, entry.length); err != nil {
 		_ = f.Close()
-		return nil, statErr
-	}
-	if fi.Size() != entry.length {
-		_ = f.Close()
-		return nil, fmt.Errorf("cached block file size %d, want %d", fi.Size(), entry.length)
+		return nil, false, err
 	}
 	c.mu.Lock()
 	if entry.file == nil {
+		if c.retainedFiles >= rangeCacheMaxOpenFiles {
+			c.mu.Unlock()
+			return f, true, nil
+		}
 		entry.file = f
+		c.retainedFiles++
 		c.mu.Unlock()
-		return f, nil
+		return f, false, nil
 	}
 	existing := entry.file
 	c.mu.Unlock()
 	_ = f.Close()
-	return existing, nil
+	if err := validateEntryFile(existing, entry.path, entry.length); err != nil {
+		return nil, false, err
+	}
+	return existing, false, nil
 }
 
 func (c *rangeCache) readEntry(entry *rangeBlockEntry, off int, dst []byte) error {
-	f, err := c.entryFile(entry)
+	f, transient, err := c.entryFile(entry)
 	if err != nil {
 		return err
+	}
+	if transient {
+		defer func() { _ = f.Close() }()
 	}
 	n, rerr := f.ReadAt(dst, int64(off))
 	if n == len(dst) {
@@ -943,6 +972,9 @@ func (c *rangeCache) unpinEntry(e *rangeBlockEntry) {
 		path = e.path
 		file = e.file
 		e.file = nil
+		if file != nil && c.retainedFiles > 0 {
+			c.retainedFiles--
+		}
 	}
 	c.mu.Unlock()
 	if file != nil {

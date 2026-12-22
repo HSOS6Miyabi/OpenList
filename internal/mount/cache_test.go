@@ -774,6 +774,72 @@ func TestRangeCacheCacheHitReusesOpenReadHandle(t *testing.T) {
 	}
 }
 
+func TestRangeCacheCachedHandleDetectsPathReplacement(t *testing.T) {
+	const block = int64(16)
+	c, _ := newRCTestCache(t, block, 0, 0)
+	content := rcTestContent(32)
+	src := newRCTestSource(content)
+	rcTestMustRead(t, c, "k", int64(len(content)), 0, int(block), src.fetch, 0)
+	// Cache the read handle on a hit.
+	rcTestMustRead(t, c, "k", int64(len(content)), 1, 4, src.fetch, 0)
+	files := rcTestBlockFiles(t, c.dir)
+	if len(files) != 1 {
+		t.Fatalf("block files = %d, want 1", len(files))
+	}
+	replacement := filepath.Join(t.TempDir(), "replacement.blk")
+	if err := os.WriteFile(replacement, make([]byte, 5), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(files[0]); err != nil {
+		t.Fatalf("remove cached block while handle retained: %v", err)
+	}
+	if err := os.Rename(replacement, files[0]); err != nil {
+		t.Fatalf("replace cached block while handle retained: %v", err)
+	}
+	got := rcTestMustRead(t, c, "k", int64(len(content)), 0, 5, src.fetch, 0)
+	if !bytes.Equal(got, content[:5]) {
+		t.Fatalf("replaced cached block served stale/wrong bytes: %v", got)
+	}
+	if src.callCount() != 2 {
+		t.Fatalf("fetch calls after path replacement = %d, want 2", src.callCount())
+	}
+}
+
+func TestRangeCacheRetainedHandleCap(t *testing.T) {
+	const blocks = rangeCacheMaxOpenFiles + 32
+	c, _ := newRCTestCache(t, 1, 0, 0)
+	content := rcTestContent(blocks)
+	src := newRCTestSource(content)
+	for i := 0; i < blocks; i++ {
+		got := make([]byte, 1)
+		if _, err := c.ReadAt(context.Background(), "many", int64(len(content)), int64(i), got, src.fetch, 0); err != nil {
+			t.Fatalf("read block %d: %v", i, err)
+		}
+		if got[0] != content[i] {
+			t.Fatalf("read block %d byte = %d, want %d", i, got[0], content[i])
+		}
+	}
+	// Second pass exercises cache hits and forces handles beyond the cap to
+	// be opened transiently.
+	for i := 0; i < blocks; i++ {
+		got := make([]byte, 1)
+		if _, err := c.ReadAt(context.Background(), "many", int64(len(content)), int64(i), got, src.fetch, 0); err != nil || got[0] != content[i] {
+			t.Fatalf("hit block %d = %v, %v", i, got, err)
+		}
+	}
+	// Re-read a transient/unretained block and verify it still works.
+	last := make([]byte, 1)
+	if _, err := c.ReadAt(context.Background(), "many", int64(len(content)), int64(blocks-1), last, src.fetch, 0); err != nil || last[0] != content[blocks-1] {
+		t.Fatalf("re-read last block = %v, %v", last, err)
+	}
+	c.mu.Lock()
+	retained := c.retainedFiles
+	c.mu.Unlock()
+	if retained > rangeCacheMaxOpenFiles {
+		t.Fatalf("retained handles = %d, want <= %d", retained, rangeCacheMaxOpenFiles)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Singleflight and cancellation
 // ---------------------------------------------------------------------------
