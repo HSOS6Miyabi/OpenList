@@ -247,8 +247,10 @@ func runMount(cmd *cobra.Command, args []string) error {
 	if err := mount.ValidateMountSettings(mount.MountSettings{MountPoint: opts.MountPoint, NetworkMode: opts.NetworkMode}); err != nil {
 		return err
 	}
-	if err := validateMountCacheDir(opts.CacheDir); err != nil {
-		return err
+	if mountCacheDirNeeded(opts.CacheMode, opts.ReadOnly, c.dryRun) {
+		if err := validateMountCacheDir(opts.CacheDir); err != nil {
+			return err
+		}
 	}
 	bootstrap.Init()
 	defer bootstrap.Release()
@@ -284,8 +286,10 @@ func runMount(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := validateMountCacheDir(effective.CacheDir); err != nil {
-		return err
+	if mountCacheDirNeeded(effective.CacheMode, effective.ReadOnly, c.dryRun) {
+		if err := validateMountCacheDir(effective.CacheDir); err != nil {
+			return err
+		}
 	}
 	settings := mount.MountSettings{
 		MountPoint:  opts.MountPoint,
@@ -372,6 +376,15 @@ func runMount(cmd *cobra.Command, args []string) error {
 // validateMountCacheDir rejects an existing non-directory cache path (and
 // non-directory existing ancestors) before a dry-run reports success. It does
 // not create directories; real startup creates missing ones as needed.
+func mountCacheDirNeeded(mode mount.CacheMode, readOnly, dryRun bool) bool {
+	if mode != mount.CacheModeOff {
+		return true
+	}
+	// Off mode only needs the cache directory for write staging; read-only
+	// or dry-run off mounts must not reject an otherwise unused path.
+	return !readOnly && !dryRun
+}
+
 func validateMountCacheDir(path string) error {
 	path = strings.TrimSpace(path)
 	if path == "" {
@@ -425,30 +438,38 @@ func parseMountSize(s string) (int64, error) {
 	}
 	numStr := lower[:i]
 	suffix := strings.TrimSpace(lower[i:])
+	multI := int64(1)
+	switch suffix {
+	case "", "k", "kb", "ki", "kib":
+		// rclone's SizeSuffix treats a bare number as KiB.
+		multI = 1 << 10
+	case "b", "byte", "bytes":
+		multI = 1
+	case "m", "mb", "mi", "mib":
+		multI = 1 << 20
+	case "g", "gb", "gi", "gib":
+		multI = 1 << 30
+	case "t", "tb", "ti", "tib":
+		multI = 1 << 40
+	case "p", "pb", "pi", "pib":
+		multI = 1 << 50
+	case "e", "eb", "ei", "eib":
+		multI = 1 << 60
+	default:
+		return 0, fmt.Errorf("unknown size suffix %q", suffix)
+	}
+	if !strings.Contains(numStr, ".") {
+		n, err := strconv.ParseUint(numStr, 10, 64)
+		if err != nil || n > uint64(math.MaxInt64)/uint64(multI) {
+			return 0, fmt.Errorf("size %q out of range", s)
+		}
+		return int64(n) * multI, nil
+	}
 	num, err := strconv.ParseFloat(numStr, 64)
 	if err != nil || math.IsNaN(num) || math.IsInf(num, 0) {
 		return 0, fmt.Errorf("invalid size %q", s)
 	}
-	mult := float64(1)
-	switch suffix {
-	case "", "k", "kb", "ki", "kib":
-		// rclone's SizeSuffix treats a bare number as KiB.
-		mult = 1 << 10
-	case "b", "byte", "bytes":
-		mult = 1
-	case "m", "mb", "mi", "mib":
-		mult = 1 << 20
-	case "g", "gb", "gi", "gib":
-		mult = 1 << 30
-	case "t", "tb", "ti", "tib":
-		mult = 1 << 40
-	case "p", "pb", "pi", "pib":
-		mult = 1 << 50
-	case "e", "eb", "ei", "eib":
-		mult = 1 << 60
-	default:
-		return 0, fmt.Errorf("unknown size suffix %q", suffix)
-	}
+	mult := float64(multI)
 	val := num * mult
 	// float64(math.MaxInt64) rounds up to 2^63; conversion of exactly 2^63
 	// to int64 is out of range and produces MinInt64 on amd64.
@@ -482,6 +503,8 @@ func parseMountDuration(s string) (time.Duration, error) {
 		return 0, fmt.Errorf("invalid duration %q", s)
 	}
 	var total float64
+	var exactTotal int64
+	allInteger := true
 	for len(body) > 0 {
 		i := 0
 		for i < len(body) && (unicode.IsDigit(rune(body[i])) || body[i] == '.') {
@@ -490,7 +513,8 @@ func parseMountDuration(s string) (time.Duration, error) {
 		if i == 0 {
 			return 0, fmt.Errorf("invalid duration %q", s)
 		}
-		v, err := strconv.ParseFloat(body[:i], 64)
+		numPart := body[:i]
+		v, err := strconv.ParseFloat(numPart, 64)
 		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
 			return 0, fmt.Errorf("invalid duration %q", s)
 		}
@@ -529,7 +553,28 @@ func parseMountDuration(s string) (time.Duration, error) {
 		default:
 			return 0, fmt.Errorf("unknown duration unit %q", unit)
 		}
-		total += v * float64(mult)
+		if strings.Contains(numPart, ".") {
+			allInteger = false
+			total += v * float64(mult)
+		} else {
+			n, err := strconv.ParseUint(numPart, 10, 64)
+			if err != nil || n > uint64(math.MaxInt64)/uint64(mult) {
+				return 0, fmt.Errorf("duration %q out of range", s)
+			}
+			ns := int64(n) * int64(mult)
+			if exactTotal > math.MaxInt64-ns {
+				return 0, fmt.Errorf("duration %q out of range", s)
+			}
+			exactTotal += ns
+			total += v * float64(mult)
+		}
+	}
+	if allInteger {
+		d := time.Duration(exactTotal)
+		if neg {
+			d = -d
+		}
+		return d, nil
 	}
 	if total >= float64(math.MaxInt64) {
 		return 0, fmt.Errorf("duration %q out of range", s)

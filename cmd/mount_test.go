@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -14,17 +15,19 @@ import (
 
 func TestParseMountSize(t *testing.T) {
 	good := map[string]int64{
-		"0":      0,
-		"off":    0,
-		"512":    512 << 10,
-		"512B":   512,
-		"1K":     1024,
-		"1Ki":    1024,
-		"1.5Mi":  1572864,
-		"2G":     2 << 30,
-		"3GiB":   3 << 30,
-		"1.5TiB": 1649267441664,
-		"1E":     1 << 60,
+		"0":                    0,
+		"off":                  0,
+		"512":                  512 << 10,
+		"512B":                 512,
+		"1K":                   1024,
+		"1Ki":                  1024,
+		"1.5Mi":                1572864,
+		"2G":                   2 << 30,
+		"3GiB":                 3 << 30,
+		"1.5TiB":               1649267441664,
+		"1E":                   1 << 60,
+		"9007199254740993b":    9007199254740993,
+		"9223372036854775807b": math.MaxInt64,
 	}
 	for input, want := range good {
 		got, err := parseMountSize(input)
@@ -32,7 +35,7 @@ func TestParseMountSize(t *testing.T) {
 			t.Errorf("parseMountSize(%q) = %d, %v; want %d", input, got, err, want)
 		}
 	}
-	for _, input := range []string{"", "-1", "abc", "1XB", "10QQ", "NaNM", "Mi", "1.2.3Gi", "1..5M", "NaNMi", "InfG", "8E", "8.0E", "8Ei", "8192P", "0.4B", "0.5B", "0.9B", "0.01B", "0.0001K"} {
+	for _, input := range []string{"", "-1", "abc", "1XB", "10QQ", "NaNM", "Mi", "1.2.3Gi", "1..5M", "NaNMi", "InfG", "8E", "8.0E", "8Ei", "8192P", "0.4B", "0.5B", "0.9B", "0.01B", "0.0001K", "9223372036854775808b"} {
 		if got, err := parseMountSize(input); err == nil {
 			t.Errorf("parseMountSize(%q) = %d, want error", input, got)
 		}
@@ -41,17 +44,19 @@ func TestParseMountSize(t *testing.T) {
 
 func TestParseMountDuration(t *testing.T) {
 	good := map[string]time.Duration{
-		"0":        0,
-		"off":      0,
-		"500ms":    500 * time.Millisecond,
-		"1µs":      time.Microsecond,
-		"1μs":      time.Microsecond,
-		"30s":      30 * time.Second,
-		"1.5m":     90 * time.Second,
-		"2h":       2 * time.Hour,
-		"1d":       24 * time.Hour,
-		"1w":       7 * 24 * time.Hour,
-		"1d12h30m": 36*time.Hour + 30*time.Minute,
+		"0":                     0,
+		"off":                   0,
+		"500ms":                 500 * time.Millisecond,
+		"1µs":                   time.Microsecond,
+		"1μs":                   time.Microsecond,
+		"30s":                   30 * time.Second,
+		"1.5m":                  90 * time.Second,
+		"2h":                    2 * time.Hour,
+		"1d":                    24 * time.Hour,
+		"1w":                    7 * 24 * time.Hour,
+		"1d12h30m":              36*time.Hour + 30*time.Minute,
+		"9007199254740993ns":    9007199254740993 * time.Nanosecond,
+		"9223372036854775807ns": time.Duration(math.MaxInt64),
 	}
 	for input, want := range good {
 		got, err := parseMountDuration(input)
@@ -59,7 +64,7 @@ func TestParseMountDuration(t *testing.T) {
 			t.Errorf("parseMountDuration(%q) = %s, %v; want %s", input, got, err, want)
 		}
 	}
-	for _, input := range []string{"", "1", "day", "1x", "1d2", "m", "106751d23h47m16.854775808s", "0.4ns", "0.9ns"} {
+	for _, input := range []string{"", "1", "day", "1x", "1d2", "m", "106751d23h47m16.854775808s", "0.4ns", "0.9ns", "9223372036854775808ns"} {
 		if got, err := parseMountDuration(input); err == nil {
 			t.Errorf("parseMountDuration(%q) = %s, want error", input, got)
 		}
@@ -146,6 +151,27 @@ func TestValidateMountCacheDirMissingVolumeRoot(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "does not exist") || !strings.Contains(err.Error(), missing) {
 		t.Fatalf("missing volume root error = %v; want root %q does not exist", err, missing)
+	}
+}
+
+func TestMountCacheDirNeeded(t *testing.T) {
+	cases := []struct {
+		mode     mount.CacheMode
+		readOnly bool
+		dryRun   bool
+		want     bool
+	}{
+		{mount.CacheModeOff, true, false, false},
+		{mount.CacheModeOff, false, true, false},
+		{mount.CacheModeOff, true, true, false},
+		{mount.CacheModeOff, false, false, true},
+		{mount.CacheModeFull, true, true, true},
+		{mount.CacheModeAuto, true, false, true},
+	}
+	for _, tc := range cases {
+		if got := mountCacheDirNeeded(tc.mode, tc.readOnly, tc.dryRun); got != tc.want {
+			t.Errorf("mountCacheDirNeeded(%q, readOnly=%v, dryRun=%v) = %v, want %v", tc.mode, tc.readOnly, tc.dryRun, got, tc.want)
+		}
 	}
 }
 
