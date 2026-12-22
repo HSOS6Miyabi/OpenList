@@ -645,6 +645,7 @@ func (c *rangeCache) Close() error {
 		// removing files they may still be reading.
 		c.wg.Wait()
 		c.readWG.Wait()
+		c.releaseQueuedPrefetch()
 		close(c.heartbeatStop)
 		c.heartbeatWG.Wait()
 		c.mu.Lock()
@@ -701,6 +702,17 @@ func (c *rangeCache) Close() error {
 		c.closeErr = errors.Join(errs...)
 	}
 	return c.closeErr
+}
+
+func (c *rangeCache) releaseQueuedPrefetch() {
+	for {
+		select {
+		case task := <-c.prefetchCh:
+			c.releasePrefetchRef(task.ks)
+		default:
+			return
+		}
+	}
 }
 
 func (c *rangeCache) removeSessionDir() error {

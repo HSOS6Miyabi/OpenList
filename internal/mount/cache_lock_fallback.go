@@ -52,7 +52,7 @@ func acquireCacheSessionLease(path string) (*cacheSessionLease, error) {
 		}
 		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 		if err == nil {
-			record := strconv.Itoa(os.Getpid()) + " " + fallbackLeaseInstanceToken
+			record := fmt.Sprintf("%d %s %d", os.Getpid(), fallbackLeaseInstanceToken, time.Now().UnixNano())
 			if _, werr := f.WriteString(record); werr != nil {
 				_ = f.Close()
 				_ = os.Remove(path)
@@ -144,7 +144,16 @@ func fallbackLeaseOwnerDead(path string) (string, bool) {
 		}
 		return record, false
 	}
-	return record, !fallbackLeaseOwnerAlive(pid)
+	if !fallbackLeaseOwnerAlive(pid) {
+		return record, true
+	}
+	// Heartbeat also updates the payload timestamp, so a live owner with a
+	// reused PID stays protected; a dead owner's directory is reclaimable
+	// once the lease stops heartbeating even if its old PID is now alive.
+	if age, ok := fallbackLeaseFileAge(path); ok && age > fallbackLeaseStaleAge {
+		return record, true
+	}
+	return record, false
 }
 
 func fallbackLeaseFileAge(path string) (time.Duration, bool) {
@@ -152,7 +161,18 @@ func fallbackLeaseFileAge(path string) (time.Duration, bool) {
 	if err != nil {
 		return 0, false
 	}
-	return time.Since(info.ModTime()), true
+	age := time.Since(info.ModTime())
+	if data, readErr := os.ReadFile(path); readErr == nil {
+		fields := strings.Fields(string(data))
+		if len(fields) >= 3 {
+			if ns, parseErr := strconv.ParseInt(fields[2], 10, 64); parseErr == nil {
+				if payloadAge := time.Since(time.Unix(0, ns)); payloadAge < age {
+					age = payloadAge
+				}
+			}
+		}
+	}
+	return age, true
 }
 
 func firstFallbackField(fields []string) string {
@@ -217,6 +237,13 @@ func (l *cacheSessionLease) heartbeat() {
 	if len(fields) < 2 || fields[1] != fallbackLeaseInstanceToken {
 		return
 	}
-	now := time.Now()
-	_ = os.Chtimes(l.path, now, now)
+	if err := l.f.Truncate(0); err != nil {
+		return
+	}
+	if _, err := l.f.Seek(0, 0); err != nil {
+		return
+	}
+	record := fmt.Sprintf("%d %s %d", os.Getpid(), fallbackLeaseInstanceToken, time.Now().UnixNano())
+	_, _ = l.f.WriteString(record)
+	_ = l.f.Sync()
 }
