@@ -415,6 +415,9 @@ func TestVFSReadOnlyAndPermissions(t *testing.T) {
 	if _, err := v.OpenFile("/a", os.O_RDWR, 0); !errors.Is(err, os.ErrPermission) {
 		t.Fatalf("write open on read-only: %v", err)
 	}
+	if _, err := v.OpenFile("/a", os.O_RDONLY|os.O_TRUNC, 0); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("read-only truncate open on read-only mount: %v", err)
+	}
 	if err := v.Mkdir("/d", 0777); !errors.Is(err, os.ErrPermission) {
 		t.Fatalf("mkdir on read-only: %v", err)
 	}
