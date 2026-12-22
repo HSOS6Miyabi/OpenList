@@ -2025,9 +2025,10 @@ func TestRangeCacheFailedDeletionKeepsBudgetAccountingAndRetries(t *testing.T) {
 		entries += len(ks.blocks)
 	}
 	removedFailed := c.removed[pathA].failed
+	failedTracked := len(c.failedRemoved)
 	c.mu.Unlock()
-	if total != 0 || entries != 0 || orphan != block || !removedFailed {
-		t.Fatalf("after failed eviction deletion: total=%d entries=%d orphan=%d removedFailed=%v", total, entries, orphan, removedFailed)
+	if total != 0 || entries != 0 || orphan != block || !removedFailed || failedTracked != 1 {
+		t.Fatalf("after failed eviction deletion: total=%d entries=%d orphan=%d removedFailed=%v failedTracked=%d", total, entries, orphan, removedFailed, failedTracked)
 	}
 	if _, err := os.Stat(pathA); err != nil {
 		t.Fatalf("injected failed delete removed the file anyway: %v", err)
@@ -2043,9 +2044,10 @@ func TestRangeCacheFailedDeletionKeepsBudgetAccountingAndRetries(t *testing.T) {
 		entries += len(ks.blocks)
 	}
 	_, stillTracked := c.removed[pathA]
+	failedLeft := len(c.failedRemoved)
 	c.mu.Unlock()
-	if total != block || orphan != 0 || entries != 1 || stillTracked {
-		t.Fatalf("after orphan retry: total=%d entries=%d orphan=%d stillTracked=%v", total, entries, orphan, stillTracked)
+	if total != block || orphan != 0 || entries != 1 || stillTracked || failedLeft != 0 {
+		t.Fatalf("after orphan retry: total=%d entries=%d orphan=%d stillTracked=%v failedLeft=%d", total, entries, orphan, stillTracked, failedLeft)
 	}
 	if got := src.callCount(); got != callsBefore+1 {
 		t.Fatalf("second block fetch count after orphan retry = %d, want %d", got, callsBefore+1)
