@@ -530,7 +530,7 @@ func parseMountDuration(s string) (time.Duration, error) {
 		return 0, fmt.Errorf("duration %q out of range", s)
 	}
 	if total > 0 && total < 1 {
-		return 0, fmt.Errorf("duration %q is positive but smaller than 1ns; use 0 or off to disable", s)
+		return 0, fmt.Errorf("duration %q is non-zero but smaller than 1ns; use 0 or off to disable", s)
 	}
 	d := time.Duration(total)
 	if neg {
