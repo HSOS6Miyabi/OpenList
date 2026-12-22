@@ -9,3 +9,7 @@ func resolveExistingFinalPath(string) (string, error) {
 }
 
 func normalizeWindowsLocalAdminShare(path string) string { return path }
+
+func normalizeWindowsFinalPath(path string) string { return path }
+
+func normalizeWindowsUNCAuthority(path string) string { return path }
