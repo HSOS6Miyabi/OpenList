@@ -878,7 +878,7 @@ func (c *rangeCache) acquireBlock(hash string, size, blockIdx, want int64, fetch
 	}
 	ks, stale := c.keyForReadLocked(hash, size, now)
 	if existing := ks.blocks[blockIdx]; existing != nil {
-		if c.validBlockEntry(existing, want, size, now) {
+		if !existing.forceRevalidate && c.validBlockEntry(existing, want, size, now) {
 			existing.pins++
 			existing.lastUsed = now
 			if existing.lruElem != nil {
@@ -944,15 +944,6 @@ func (c *rangeCache) readBlock(ctx context.Context, hash string, size, blockIdx 
 			return 0, err
 		}
 		if entry != nil {
-			if entry.forceRevalidate {
-				c.mu.Lock()
-				p := c.removeEntryLocked(entry)
-				c.maybePruneEmptyKeyLocked(entry.ks)
-				c.mu.Unlock()
-				c.removePaths([]string{p})
-				c.unpinEntry(entry)
-				continue
-			}
 			// For unknown-size reads any cached full block may outlive an
 			// in-place truncation. Revalidate aged blocks on the same window.
 			if size == math.MaxInt64 && entry.length == want && c.now().Sub(entry.cachedAt) >= rangeCacheUnknownFullBlockRevalidate {

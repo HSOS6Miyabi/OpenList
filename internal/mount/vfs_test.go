@@ -3898,6 +3898,22 @@ func TestVFSInvalidateSubtreeDropsUnknownRangeIdentity(t *testing.T) {
 	}
 }
 
+func TestVFSUnknownRangeIdentityPrunedWhenNoCacheKey(t *testing.T) {
+	v, _ := newTestVFS(t, CacheModeFull, Capabilities{RangeReads: true, RandomWrites: true})
+	defer v.Close()
+	for i := 0; i < 100; i++ {
+		rel := fmt.Sprintf("evicted-%d", i)
+		v.noteUnknownRangeIdentity(rel, Entry{Name: rel, ID: rel, Size: -1, ModTime: time.Unix(1700000000, 0)})
+	}
+	v.cacheKeyMu.Lock()
+	v.pruneRangeCacheKeysLocked("")
+	remaining := len(v.unknownRangeIdent)
+	v.cacheKeyMu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("unknown range identities remaining without cache keys = %d, want 0", remaining)
+	}
+}
+
 func TestUnknownScanBufferSizeBounded(t *testing.T) {
 	const maxSize = int64(32 << 20)
 	cases := []struct {
@@ -4050,6 +4066,81 @@ func TestVFSUnknownSizeStatRevalidatesOnTTL(t *testing.T) {
 	}
 	if off, err := f.Seek(0, io.SeekEnd); err != nil || off != 8 {
 		t.Fatalf("SeekEnd after TTL shrink = %d, %v; want 8", off, err)
+	}
+}
+
+func TestVFSUnknownSizeStatAttachesToWriterSession(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["session-stat.bin"] = []byte("01234")
+	eff := testEffective(CacheModeOff, t.TempDir())
+	eff.AttrTimeout = 0
+	eff.DirCacheTime = 0
+	v, err := NewVFS(&stableUnknownSizeBackend{memBackend: mb}, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	reader, err := v.OpenFile("/session-stat.bin", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	rf := reader.(*vfsFile)
+	if st, err := rf.Stat(); err != nil || st.Size() != 5 {
+		t.Fatalf("initial reader Stat = %v, %v; want 5", st, err)
+	}
+	writer, err := v.OpenFile("/session-stat.bin", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.WriteAt([]byte("ABCDE"), 5); err != nil {
+		t.Fatal(err)
+	}
+	rf.sizeDiscoveredAt = time.Now().Add(-time.Second)
+	if st, err := rf.Stat(); err != nil || st.Size() != 10 {
+		t.Fatalf("reader Stat while writer session active = %v, %v; want live size 10", st, err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestVFSUnknownSizeStatShrinkClearsDirectBuffer(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["direct-shrink.bin"] = []byte("0123456789")
+	eff := testEffective(CacheModeOff, t.TempDir())
+	eff.ReadChunkSize = 8
+	eff.ReadAhead = 0
+	eff.BufferSize = 64
+	eff.AttrTimeout = 0
+	eff.DirCacheTime = 0
+	v, err := NewVFS(&stableUnknownSizeBackend{memBackend: mb}, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	opened, err := v.OpenFile("/direct-shrink.bin", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer opened.Close()
+	f := opened.(*vfsFile)
+	if st, err := f.Stat(); err != nil || st.Size() != 10 {
+		t.Fatalf("initial Stat = %v, %v; want 10", st, err)
+	}
+	buf := make([]byte, 10)
+	if n, rerr := f.ReadAt(buf, 0); n != 10 || rerr != nil || string(buf) != "0123456789" {
+		t.Fatalf("initial full read = %q n=%d err=%v", buf[:n], n, rerr)
+	}
+	mb.mu.Lock()
+	mb.files["direct-shrink.bin"] = []byte("01234")
+	mb.mu.Unlock()
+	f.sizeDiscoveredAt = time.Now().Add(-time.Second)
+	if st, err := f.Stat(); err != nil || st.Size() != 5 {
+		t.Fatalf("Stat after shrink = %v, %v; want 5", st, err)
+	}
+	if n, rerr := f.ReadAt(buf, 0); n != 5 || !errors.Is(rerr, io.EOF) || string(buf[:n]) != "01234" {
+		t.Fatalf("read after shrink = %q n=%d err=%v; want 01234/EOF", buf[:n], n, rerr)
 	}
 }
 

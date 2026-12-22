@@ -2907,12 +2907,16 @@ func TestRangeCacheTrimPreservesExpiryOrder(t *testing.T) {
 	c, _ := newRCTestCache(t, block, 0, 10*time.Minute)
 	clock := newRCTestClock()
 	c.now = clock.Now
-	src := newRCTestSource(rcTestContent(int(block)))
+	src := newRCTestSource(rcTestContent(int(2 * block)))
 	rcTestMustRead(t, c, "b", block, 0, int(block), src.fetch, 0)
 	clock.Advance(time.Minute)
-	rcTestMustRead(t, c, "a", block, 0, int(block), src.fetch, 0)
-	c.TrimBlocksToSize("a", block)
+	rcTestMustRead(t, c, "a", 2*block, 0, int(2*block), src.fetch, 0)
+	c.TrimBlocksToSize("a", block+1)
 	c.mu.Lock()
+	if got := len(c.keys[rangeCacheKeyHash("a")].blocks); got != 1 {
+		c.mu.Unlock()
+		t.Fatalf("blocks retained after trimming terminal block = %d, want 1", got)
+	}
 	var prev time.Time
 	first := true
 	for f := c.expOrder.Front(); f != nil; f = f.Next() {

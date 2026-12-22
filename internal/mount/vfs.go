@@ -1472,20 +1472,34 @@ func (v *VFS) pruneRangeCacheKeysLocked(keep string) {
 	if v.cacheKeyPruneAt < 64 {
 		v.cacheKeyPruneAt = 64
 	}
-	if len(v.cacheKeys) < v.cacheKeyPruneAt {
-		return
-	}
-	for key := range v.cacheKeys {
-		if key == keep || v.cacheKeyActive[key] > 0 {
-			continue
+	pruned := false
+	if len(v.cacheKeys) >= v.cacheKeyPruneAt {
+		for key := range v.cacheKeys {
+			if key == keep || v.cacheKeyActive[key] > 0 {
+				continue
+			}
+			if !v.rangeCache.HasKey(key) {
+				delete(v.cacheKeys, key)
+			}
 		}
-		if !v.rangeCache.HasKey(key) {
-			delete(v.cacheKeys, key)
-		}
+		pruned = true
 	}
-	v.cacheKeyPruneAt = len(v.cacheKeys) * 2
-	if v.cacheKeyPruneAt < 64 {
-		v.cacheKeyPruneAt = 64
+	if v.rangeCache != nil && len(v.unknownRangeIdent) >= v.cacheKeyPruneAt {
+		for key := range v.unknownRangeIdent {
+			if key == keep || v.cacheKeyActive[key] > 0 {
+				continue
+			}
+			if !v.rangeCache.HasKeyHash(rangeCacheKeyHash(key)) {
+				delete(v.unknownRangeIdent, key)
+			}
+		}
+		pruned = true
+	}
+	if pruned {
+		v.cacheKeyPruneAt = len(v.cacheKeys) * 2
+		if v.cacheKeyPruneAt < 64 {
+			v.cacheKeyPruneAt = 64
+		}
 	}
 }
 
@@ -2168,6 +2182,7 @@ func (f *vfsFile) readAtLocked(p []byte, off int64) (int, error) {
 		// length; Stat rescans.
 		f.sizeDiscovered = false
 		f.entry.Size = -1
+		f.direct = directReadBuf{}
 		f.info = f.v.infoFor(f.rel, f.entry)
 		f.metaRefreshDeadline = time.Time{}
 	}
@@ -2243,6 +2258,7 @@ func (f *vfsFile) refreshReadMetadataLocked() {
 			f.entry = live
 			f.info = f.v.infoFor(actual, live)
 			f.session = s
+			f.sizeDiscovered = false
 			f.direct = directReadBuf{}
 			f.metaEpoch = f.v.metaEpochValue()
 			f.metaRefreshDeadline = time.Time{}
@@ -2498,25 +2514,12 @@ func (f *vfsFile) statLocked() (os.FileInfo, error) {
 		return f.info, nil
 	}
 	if f.session != nil {
-		f.session.mu.Lock()
-		defer f.session.mu.Unlock()
-		if f.session.f == nil {
-			return nil, os.ErrClosed
-		}
-		st, err := f.session.f.Stat()
-		if err != nil {
-			return nil, err
-		}
-		e := f.entry
-		e.Size = st.Size()
-		e.ModTime = st.ModTime()
-		e.IsDir = false
-		// A rename may have rebound the session to a new name/path while this
-		// handle is still open; report the live session identity.
-		e.Name = stdpath.Base(f.session.rel)
-		return &fileInfo{entry: e, readOnly: f.v.readOnly(), path: f.session.rel}, nil
+		return f.sessionStatLocked()
 	}
 	f.refreshReadMetadataLocked()
+	if f.session != nil {
+		return f.sessionStatLocked()
+	}
 	rescanSize := f.entry.Size < 0
 	revalidateDelay := f.sizeRevalidateDelay
 	if revalidateDelay < rangeCacheUnknownEOFRevalidate {
@@ -2540,6 +2543,7 @@ func (f *vfsFile) statLocked() (os.FileInfo, error) {
 		f.discoveredModTime = f.entry.ModTime
 		f.entry.Size = size
 		f.sizeDiscoveredAt = time.Now()
+		f.direct = directReadBuf{}
 		f.sizeRevalidateDelay = 2 * time.Since(scanStarted)
 		if f.sizeRevalidateDelay < rangeCacheUnknownEOFRevalidate {
 			f.sizeRevalidateDelay = rangeCacheUnknownEOFRevalidate
@@ -2559,6 +2563,26 @@ func (f *vfsFile) statLocked() (os.FileInfo, error) {
 		}
 	}
 	return f.info, nil
+}
+
+func (f *vfsFile) sessionStatLocked() (os.FileInfo, error) {
+	f.session.mu.Lock()
+	defer f.session.mu.Unlock()
+	if f.session.f == nil {
+		return nil, os.ErrClosed
+	}
+	st, err := f.session.f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	e := f.entry
+	e.Size = st.Size()
+	e.ModTime = st.ModTime()
+	e.IsDir = false
+	// A rename may have rebound the session to a new name/path while this
+	// handle is still open; report the live session identity.
+	e.Name = stdpath.Base(f.session.rel)
+	return &fileInfo{entry: e, readOnly: f.v.readOnly(), path: f.session.rel}, nil
 }
 
 func (f *vfsFile) Sync() error {
