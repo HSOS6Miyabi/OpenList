@@ -100,7 +100,17 @@ func fallbackLeaseOwnerDead(path string) (string, bool) {
 		// unparseable file after a grace period so a creator that has opened
 		// the file but not yet written its PID is not treated as stale.
 		info, statErr := os.Stat(path)
-		return record, statErr == nil && time.Since(info.ModTime()) > 5*time.Second
+		if statErr != nil || time.Since(info.ModTime()) <= 5*time.Second {
+			return record, false
+		}
+		if err == nil && pid > 0 {
+			if pid == os.Getpid() {
+				// Registry was already checked and does not hold this record.
+				return record, true
+			}
+			return record, !fallbackLeaseOwnerAlive(pid)
+		}
+		return record, true
 	}
 	if pid <= 0 {
 		// Browser wasm_exec supplies process.pid = -1. Tokenized records are
