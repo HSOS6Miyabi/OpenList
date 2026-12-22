@@ -1139,7 +1139,7 @@ func (v *VFS) afterMutationWrite(rel string, size int64) {
 	delete(v.dirs, parent)
 	delete(v.attrs, parent)
 	delete(v.attrs, ".")
-	if len(v.fileEpoch) > 4096 && time.Since(v.lastFileEpochPrune) >= 30*time.Second {
+	if len(v.fileEpoch) > 4096 {
 		// File epochs exist only to detect opens racing an upload. Bound the
 		// map on very long-lived mounts; bumping namespaceEpoch makes any
 		// in-flight write open retry against the cleared map.

@@ -744,6 +744,19 @@ func TestVFSFileEpochMapIsBounded(t *testing.T) {
 	if v.writeOpenTokenCurrent("x", token) {
 		t.Fatal("stale write-open token still current after fileEpoch prune")
 	}
+	v.metaMu.Lock()
+	for i := 0; i < 5000; i++ {
+		v.fileEpoch[fmt.Sprintf("burst-%d", i)] = 1
+	}
+	v.metaMu.Unlock()
+	beforeBurst := v.writeOpenNamespaceEpoch()
+	v.afterMutationWrite("y", 1)
+	if got := len(v.fileEpoch); got > 4096 {
+		t.Fatalf("fileEpoch burst map after prune = %d entries, want bounded", got)
+	}
+	if v.writeOpenNamespaceEpoch() == beforeBurst {
+		t.Fatal("namespaceEpoch did not advance on burst prune")
+	}
 }
 
 func TestVFSReadAtEOFWithNearMaxOffset(t *testing.T) {
