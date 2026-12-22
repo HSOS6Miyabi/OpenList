@@ -691,6 +691,61 @@ func TestVFSMetadataCachesSweepExpiredEntries(t *testing.T) {
 	}
 }
 
+func TestVFSMetadataCachesHardCap(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	eff := testEffective(CacheModeOff, t.TempDir())
+	eff.AttrTimeout = time.Hour
+	eff.DirCacheTime = time.Hour
+	v, err := NewVFS(mb, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	v.metaMu.Lock()
+	future := time.Now().Add(time.Hour)
+	for i := 0; i < 5000; i++ {
+		v.attrs[fmt.Sprintf("a-%d", i)] = attrCacheEntry{expires: future}
+	}
+	for i := 0; i < 1500; i++ {
+		v.dirs[fmt.Sprintf("d-%d", i)] = dirCacheEntry{expires: future}
+	}
+	v.metaMu.Unlock()
+	v.rememberEntry("fresh", Entry{Name: "fresh"})
+	v.metaMu.RLock()
+	attrs, dirs := len(v.attrs), len(v.dirs)
+	v.metaMu.RUnlock()
+	if attrs > 4096 || dirs > 1024 {
+		t.Fatalf("metadata hard cap exceeded: attrs=%d dirs=%d", attrs, dirs)
+	}
+}
+
+func TestVFSFileEpochMapIsBounded(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	v, err := NewVFS(mb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	v.metaMu.Lock()
+	for i := 0; i < 5000; i++ {
+		v.fileEpoch[fmt.Sprintf("old-%d", i)] = 1
+	}
+	v.fileEpoch["x"] = 7
+	v.metaMu.Unlock()
+	beforeNamespace := v.writeOpenNamespaceEpoch()
+	token := v.writeOpenToken("x")
+	v.afterMutationWrite("x", 10)
+	if got := len(v.fileEpoch); got > 4096 {
+		t.Fatalf("fileEpoch map after prune = %d entries, want bounded", got)
+	}
+	if v.writeOpenNamespaceEpoch() == beforeNamespace {
+		t.Fatal("namespaceEpoch did not advance when pruning fileEpoch")
+	}
+	if v.writeOpenTokenCurrent("x", token) {
+		t.Fatal("stale write-open token still current after fileEpoch prune")
+	}
+}
+
 func TestVFSReadAtEOFWithNearMaxOffset(t *testing.T) {
 	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
 	mb.files["huge"] = []byte("x")
@@ -2235,8 +2290,27 @@ func TestVFSStagingCleanupFailureDeferredToClose(t *testing.T) {
 	if pending != 1 {
 		t.Fatalf("pending staging paths = %d, want 1", pending)
 	}
+	w2, err := v.OpenFile("/g.txt", os.O_CREATE|os.O_RDWR, 0o666)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w2.Write([]byte("second")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(stagingPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("pending staging path after next successful cleanup: %v; want removed by drain", err)
+	}
+	v.closeRetryMu.Lock()
+	pending = len(v.closePendingStaging)
+	v.closeRetryMu.Unlock()
+	if pending != 0 {
+		t.Fatalf("pending staging paths after drain = %d, want 0", pending)
+	}
 	if err := v.Close(); err != nil {
-		t.Fatalf("VFS.Close retry: %v", err)
+		t.Fatalf("VFS.Close: %v", err)
 	}
 	if _, err := os.Stat(stagingPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("staging path after VFS.Close retry: %v; want not exist", err)

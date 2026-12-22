@@ -93,7 +93,8 @@ type VFS struct {
 	dirs   map[string]dirCacheEntry
 	// lastMetaSweep rate-limits opportunistic eviction of expired metadata so
 	// long-lived mounts do not retain every path ever visited.
-	lastMetaSweep time.Time
+	lastMetaSweep      time.Time
+	lastFileEpochPrune time.Time
 	// metaEpoch increases on every metadata mutation. Loads capture it before
 	// contacting the backend and refuse to repopulate the caches if a
 	// concurrent Remove/Rename/upload completed in the meantime.
@@ -143,12 +144,13 @@ type VFS struct {
 	// without making ordinary writes wait for rename/remove backend I/O.
 	lifeMu sync.RWMutex
 
-	closeOnce           sync.Once
-	closed              atomic.Bool
-	closeRetryMu        sync.Mutex
-	closeBaseErr        error
-	closePendingStaging []string
-	closeCacheRetry     bool
+	closeOnce               sync.Once
+	closed                  atomic.Bool
+	closeRetryMu            sync.Mutex
+	closeBaseErr            error
+	closePendingStaging     []string
+	closeCacheRetry         bool
+	lastPendingStagingRetry time.Time
 }
 
 // NewVFS builds a portable filesystem over backend. opts must be the result
@@ -329,7 +331,29 @@ func (v *VFS) cleanupStagingPath(path string) {
 			v.closePendingStaging = append(v.closePendingStaging, path)
 		}
 		v.closeRetryMu.Unlock()
+		return
 	}
+	v.drainPendingStaging()
+}
+
+func (v *VFS) drainPendingStaging() {
+	v.closeRetryMu.Lock()
+	defer v.closeRetryMu.Unlock()
+	if len(v.closePendingStaging) == 0 {
+		return
+	}
+	now := time.Now()
+	if !v.lastPendingStagingRetry.IsZero() && now.Sub(v.lastPendingStagingRetry) < 5*time.Second {
+		return
+	}
+	v.lastPendingStagingRetry = now
+	kept := v.closePendingStaging[:0]
+	for _, path := range v.closePendingStaging {
+		if err := v.removeStagingFile(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			kept = append(kept, path)
+		}
+	}
+	v.closePendingStaging = kept
 }
 
 func cleanRel(name string) (string, error) {
@@ -441,6 +465,20 @@ func (v *VFS) sweepExpiredMetaLocked(now time.Time) {
 	const attrThreshold = 1024
 	const dirThreshold = 256
 	const sweepInterval = 30 * time.Second
+	const maxAttrs = 4096
+	const maxDirs = 1024
+	for len(v.attrs) > maxAttrs {
+		for rel := range v.attrs {
+			delete(v.attrs, rel)
+			break
+		}
+	}
+	for len(v.dirs) > maxDirs {
+		for rel := range v.dirs {
+			delete(v.dirs, rel)
+			break
+		}
+	}
 	if len(v.attrs) < attrThreshold && len(v.dirs) < dirThreshold {
 		return
 	}
@@ -1101,6 +1139,14 @@ func (v *VFS) afterMutationWrite(rel string, size int64) {
 	delete(v.dirs, parent)
 	delete(v.attrs, parent)
 	delete(v.attrs, ".")
+	if len(v.fileEpoch) > 4096 && time.Since(v.lastFileEpochPrune) >= 30*time.Second {
+		// File epochs exist only to detect opens racing an upload. Bound the
+		// map on very long-lived mounts; bumping namespaceEpoch makes any
+		// in-flight write open retry against the cleared map.
+		clear(v.fileEpoch)
+		v.namespaceEpoch++
+		v.lastFileEpochPrune = time.Now()
+	}
 	v.metaMu.Unlock()
 	v.invalidateRangeCachePath(rel)
 }
