@@ -198,6 +198,10 @@ const (
 	// not exhaust OS file-descriptor tables. Beyond the cap new handles are
 	// opened transiently and closed after serving the hit.
 	rangeCacheMaxOpenFiles = 256
+	// rangeCacheUnknownEOFRevalidate bounds how long a cached zero-length
+	// unknown-size terminal marker may satisfy EOF reads before re-probing
+	// the backend for in-place growth.
+	rangeCacheUnknownEOFRevalidate = 200 * time.Millisecond
 )
 
 var errRangeCacheClosed = errors.New("mount: range cache is closed")
@@ -849,7 +853,7 @@ func (c *rangeCache) validBlockEntry(e *rangeBlockEntry, want, size int64, now t
 	if e.length == want {
 		return true
 	}
-	return size == math.MaxInt64 && e.length > 0 && e.length < want
+	return size == math.MaxInt64 && e.length >= 0 && e.length < want
 }
 
 // readBlock serves the part of one block described by blockOff and dst from
@@ -874,6 +878,12 @@ func (c *rangeCache) readBlock(ctx context.Context, hash string, size, blockIdx 
 			// observation. If this read reaches or crosses its cached end,
 			// refetch to detect in-place growth instead of returning stale EOF.
 			if entry.length < want && entry.length-int64(blockOff) < int64(len(dst)) {
+				if entry.length == 0 && c.now().Sub(entry.cachedAt) < rangeCacheUnknownEOFRevalidate {
+					// An empty terminal marker may briefly satisfy EOF probes;
+					// after the revalidation interval it is refetched.
+					c.unpinEntry(entry)
+					return 0, io.EOF
+				}
 				c.mu.Lock()
 				p := c.removeEntryLocked(entry)
 				c.maybePruneEmptyKeyLocked(entry.ks)
@@ -1093,7 +1103,7 @@ func (c *rangeCache) fetchBlock(fl *rangeBlockFlight, fetch rangeFetchFunc) (dat
 	case io.EOF, io.ErrUnexpectedEOF:
 		// For unknown-size reads the backend EOF defines the terminal block;
 		// cache the short block so repeated reads in the tail stay local.
-		if fl.size == math.MaxInt64 && len(data) > 0 {
+		if fl.size == math.MaxInt64 {
 			return data, true, nil
 		}
 		return data, false, nil
@@ -1108,7 +1118,7 @@ func (c *rangeCache) fetchBlock(fl *rangeBlockFlight, fetch rangeFetchFunc) (dat
 // c.mu; only index updates and budget checks hold it.
 func (c *rangeCache) commitBlock(fl *rangeBlockFlight, data []byte) {
 	dataLen := int64(len(data))
-	if dataLen <= 0 || dataLen > fl.want || (dataLen != fl.want && fl.size != math.MaxInt64) {
+	if dataLen > fl.want || (dataLen != fl.want && fl.size != math.MaxInt64) {
 		return
 	}
 	// A transient delete failure may have left orphan files counted against
@@ -1292,7 +1302,7 @@ func (c *rangeCache) schedulePrefetch(hash string, size, after, readAhead int64,
 	terminalBlock := int64(-1)
 	if size == math.MaxInt64 {
 		for idx, e := range ks.blocks {
-			if idx > terminalBlock && e.length > 0 && e.length < rangeBlockLength(size, idx, c.blockSize) &&
+			if idx > terminalBlock && e.length >= 0 && e.length < rangeBlockLength(size, idx, c.blockSize) &&
 				(c.maxAge <= 0 || now.Sub(e.cachedAt) < c.maxAge) {
 				terminalBlock = idx
 			}

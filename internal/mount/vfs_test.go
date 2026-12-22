@@ -3676,6 +3676,73 @@ func TestVFSUnknownSizeStatKeepsCacheReuse(t *testing.T) {
 	}
 }
 
+func expireRangeCacheEOFMarkers(v *VFS) {
+	v.rangeCache.mu.Lock()
+	for _, ks := range v.rangeCache.keys {
+		for _, e := range ks.blocks {
+			if e.length == 0 {
+				e.cachedAt = time.Now().Add(-time.Second)
+			}
+		}
+	}
+	v.rangeCache.mu.Unlock()
+}
+
+func TestVFSUnknownSizeEmptyEOFMarkerCached(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		initial []byte
+		offset  int64
+		grown   []byte
+		want    string
+	}{
+		{name: "empty-file", initial: nil, offset: 0, grown: []byte("Z"), want: "Z"},
+		{name: "block-aligned", initial: []byte("01234567"), offset: 8, grown: []byte("0123456789ab"), want: "89ab"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+			mb.files["eof.bin"] = append([]byte(nil), tc.initial...)
+			cb := &countingRangeBackend{Backend: &stableUnknownSizeBackend{memBackend: mb}}
+			eff := testEffective(CacheModeFull, t.TempDir())
+			eff.ReadChunkSize = 4
+			eff.ReadAhead = 0
+			eff.AttrTimeout = 0
+			eff.DirCacheTime = 0
+			v, err := NewVFS(cb, eff)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer v.Close()
+			f, err := v.OpenFile("/eof.bin", os.O_RDONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer f.Close()
+			buf := make([]byte, 4)
+			for i := 0; i < 2; i++ {
+				if n, rerr := f.ReadAt(buf[:1], tc.offset); n != 0 || !errors.Is(rerr, io.EOF) {
+					t.Fatalf("EOF probe #%d = n=%d err=%v; want 0/EOF", i, n, rerr)
+				}
+			}
+			if n := cb.fetchCount(); n != 1 {
+				t.Fatalf("repeated EOF probes fetched %d times, want 1", n)
+			}
+			mb.mu.Lock()
+			mb.files["eof.bin"] = append([]byte(nil), tc.grown...)
+			mb.mu.Unlock()
+			// Within the revalidation interval the cached EOF marker may serve.
+			if n, rerr := f.ReadAt(buf[:1], tc.offset); n != 0 || !errors.Is(rerr, io.EOF) {
+				t.Fatalf("cached EOF probe = n=%d err=%v; want 0/EOF", n, rerr)
+			}
+			expireRangeCacheEOFMarkers(v)
+			n, rerr := f.ReadAt(buf[:len(tc.want)], tc.offset)
+			if n != len(tc.want) || rerr != nil || string(buf[:n]) != tc.want {
+				t.Fatalf("revalidated EOF read = %q n=%d err=%v; want %q", buf[:n], n, rerr, tc.want)
+			}
+		})
+	}
+}
+
 func (b *delayedStatBackend) Stat(ctx context.Context, rel string) (Entry, error) {
 	if rel == b.blockRel {
 		b.mu.Lock()
