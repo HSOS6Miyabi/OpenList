@@ -826,8 +826,12 @@ func mapHTTPStatusError(code int, err error) error {
 func httpStatusFromErrorText(text string) int {
 	msg := strings.ToLower(text)
 	if reason, ok := osErrorReason(msg); ok {
-		msg = reason
+		return scanStatusText(reason)
 	}
+	return scanStatusText(msg)
+}
+
+func scanStatusText(msg string) int {
 	msg = strings.ReplaceAll(stripURLSpans(msg), "|", " ")
 	bestPos, bestCode := len(msg)+1, 0
 	consider := func(pos, code int) {
@@ -873,8 +877,8 @@ func httpStatusFromErrorText(text string) int {
 }
 
 // osErrorReason avoids treating status-shaped path components as HTTP status
-// tokens: for os.PathError-style messages only the reason after the final
-// ": " is classified.
+// tokens: for os.PathError-style messages the path before the first ": " is
+// skipped, while later status tokens in the reason are still classified.
 func osErrorReason(msg string) (string, bool) {
 	for _, verb := range []string{"open ", "stat ", "lstat ", "read ", "write ", "remove ", "rename ", "mkdir ", "chdir ", "access ", "create "} {
 		for search := 0; ; {
@@ -884,8 +888,8 @@ func osErrorReason(msg string) (string, bool) {
 			}
 			i += search
 			if i == 0 || strings.HasSuffix(msg[:i], ": ") {
-				if last := strings.LastIndex(msg, ": "); last >= i {
-					return msg[last+2:], true
+				if first := strings.Index(msg[i:], ": "); first >= 0 {
+					return msg[i+first+2:], true
 				}
 				break
 			}
@@ -922,13 +926,21 @@ func stripURLSpans(text string) string {
 				j++
 				break
 			}
-			if c == ',' && (strings.HasPrefix(text[j+1:], "status") || strings.HasPrefix(text[j+1:], "code")) {
-				// A comma can be a query-list separator (fields=status,code=500)
-				// or a delimiter before an adjacent status token. Only end the
-				// URL when the rest of the token has no prose/whitespace, as in
-				// "...?status=404,status:403"; otherwise keep it inside the URL.
-				if !strings.ContainsAny(text[j+1:], " \t\n\r") {
+			if c == ',' {
+				tail := text[j+1:]
+				// A colon-form status token after a comma is a real status-list
+				// delimiter even if prose follows (...?status=404,status:403").
+				// Equals-form fields whose left side is a bare value
+				// (fields=status,code=500) are a query list and stay inside.
+				// Otherwise an equals-form token starts a status list.
+				if strings.HasPrefix(tail, "status:") || strings.HasPrefix(tail, "code:") {
 					break
+				}
+				if strings.HasPrefix(tail, "status=") || strings.HasPrefix(tail, "code=") {
+					left := strings.TrimRight(text[:j], " ")
+					if !strings.HasSuffix(left, "=status") && !strings.HasSuffix(left, "=code") {
+						break
+					}
 				}
 			}
 			j++
