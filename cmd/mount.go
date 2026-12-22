@@ -389,9 +389,10 @@ func mountCacheDirNeeded(mode mount.CacheMode, readOnly, dryRun bool) bool {
 }
 
 func mountCacheDirNeededEarly(mode mount.CacheMode, readOnly, dryRun bool) bool {
-	// Auto may resolve to off (especially for read-only/local backends), so
-	// defer its cache-dir validation until the effective profile is known.
-	return mode != mount.CacheModeAuto && mountCacheDirNeeded(mode, readOnly, dryRun)
+	// Auto may resolve to off and off may become read-only due to backend
+	// capabilities, so defer both until the effective profile is known.
+	return mode != mount.CacheModeAuto && mode != mount.CacheModeOff &&
+		mountCacheDirNeeded(mode, readOnly, dryRun)
 }
 
 func validateMountCacheDir(path string) error {
@@ -482,12 +483,9 @@ func parseMountSize(s string) (int64, error) {
 	if num.Sign() > 0 && num.Cmp(big.NewRat(1, 1)) < 0 {
 		return 0, fmt.Errorf("size %q is positive but smaller than 1 byte; use 0 or off to disable", s)
 	}
-	if num.Cmp(new(big.Rat).SetInt64(math.MaxInt64)) > 0 {
-		return 0, fmt.Errorf("size %q out of range", s)
-	}
 	num.Add(num, big.NewRat(1, 2))
 	q := new(big.Int).Quo(num.Num(), num.Denom())
-	if !q.IsInt64() {
+	if !q.IsInt64() || q.Cmp(big.NewInt(math.MaxInt64)) > 0 {
 		return 0, fmt.Errorf("size %q out of range", s)
 	}
 	return q.Int64(), nil

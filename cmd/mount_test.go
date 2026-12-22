@@ -21,6 +21,8 @@ func TestParseMountSize(t *testing.T) {
 		"512B":                   512,
 		"1K":                     1024,
 		"1Ki":                    1024,
+		"1.K":                    1024,
+		".5K":                    512,
 		"1.5Mi":                  1572864,
 		"2G":                     2 << 30,
 		"3GiB":                   3 << 30,
@@ -31,6 +33,7 @@ func TestParseMountSize(t *testing.T) {
 		"9007199254740993.5b":    9007199254740994,
 		"9223372036854775806.5b": math.MaxInt64,
 		"9223372036854775807.0b": math.MaxInt64,
+		"9223372036854775807.4b": math.MaxInt64,
 	}
 	for input, want := range good {
 		got, err := parseMountSize(input)
@@ -54,6 +57,8 @@ func TestParseMountDuration(t *testing.T) {
 		"1μs":                        time.Microsecond,
 		"30s":                        30 * time.Second,
 		"1.5m":                       90 * time.Second,
+		"1.s":                        time.Second,
+		".5s":                        500 * time.Millisecond,
 		"2h":                         2 * time.Hour,
 		"1d":                         24 * time.Hour,
 		"1w":                         7 * 24 * time.Hour,
@@ -190,7 +195,7 @@ func TestMountCacheDirNeeded(t *testing.T) {
 		{mount.CacheModeAuto, false, true, false},
 		{mount.CacheModeAuto, true, false, false},
 		{mount.CacheModeOff, true, false, false},
-		{mount.CacheModeOff, false, false, true},
+		{mount.CacheModeOff, false, false, false},
 		{mount.CacheModeFull, true, true, true},
 	}
 	for _, tc := range early {
