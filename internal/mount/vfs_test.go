@@ -1870,6 +1870,52 @@ func TestVFSReadAtRequiresReadPermission(t *testing.T) {
 	}
 }
 
+func TestVFSFileTruncateAndConstrainedWrite(t *testing.T) {
+	v, b := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
+	b.files["trunc.bin"] = []byte("abcdefgh")
+	f, err := v.OpenFile("/trunc.bin", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(-1); !errors.Is(err, os.ErrInvalid) {
+		t.Fatalf("Truncate(-1) = %v, want invalid", err)
+	}
+	if err := f.Truncate(4); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := f.ConstrainedWriteAt([]byte("XYZZ"), 3); err != nil || n != 1 {
+		t.Fatalf("ConstrainedWriteAt within tail = %d, %v; want 1, nil", n, err)
+	}
+	if n, err := f.ConstrainedWriteAt([]byte("WXYZ"), 4); err != nil || n != 0 {
+		t.Fatalf("ConstrainedWriteAt at EOF = %d, %v; want 0, nil", n, err)
+	}
+	if err := f.Truncate(8); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := f.ConstrainedWriteAt([]byte("123456"), 5); err != nil || n != 3 {
+		t.Fatalf("ConstrainedWriteAt after grow = %d, %v; want 3, nil", n, err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b.mu.Lock()
+	got := string(b.files["trunc.bin"])
+	b.mu.Unlock()
+	want := "abcX\x00123"
+	if got != want {
+		t.Fatalf("truncated/constrained content = %q, want %q", got, want)
+	}
+
+	ro, err := v.OpenFile("/trunc.bin", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ro.Truncate(2); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("Truncate on read-only handle = %v, want permission", err)
+	}
+	_ = ro.Close()
+}
+
 func TestVFSOpenExclusiveConcurrentCreates(t *testing.T) {
 	v, _ := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
 	const n = 8
