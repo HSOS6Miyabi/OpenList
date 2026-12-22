@@ -794,7 +794,10 @@ func (v *VFS) acquireWrite(req writeOpenRequest) (*writeSession, error) {
 			return nil, lookupErr
 		case fresh.IsDir:
 			abandon()
-			return nil, os.ErrInvalid
+			// A directory appeared where OpenFile expected a file (or a
+			// missing path). Retry the whole open so directory/O_EXCL rules
+			// are evaluated by openFileRel again.
+			return nil, errWriteOpenStale
 		case actual != rel:
 			abandon()
 			return nil, errWriteOpenStale

@@ -1813,3 +1813,27 @@ func TestVFSWriteOpenRevalidatesEntryAfterConcurrentUpload(t *testing.T) {
 		t.Fatalf("release session: %v", err)
 	}
 }
+
+func TestVFSWriteOpenRetriesWhenDirectoryAppears(t *testing.T) {
+	b := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	b.dirs["appeared-dir"] = true
+	v, err := NewVFS(b, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	_, err = v.acquireWrite(writeOpenRequest{
+		rel:       "appeared-dir",
+		create:    true,
+		exclusive: true,
+		namespace: v.writeOpenNamespaceEpoch(),
+	})
+	if !errors.Is(err, errWriteOpenStale) {
+		t.Fatalf("acquireWrite on concurrently appeared directory = %v, want errWriteOpenStale", err)
+	}
+	// A retried OpenFile handles the directory normally and still enforces
+	// O_EXCL for plain files.
+	if _, err := v.OpenFile("/appeared-dir", os.O_CREATE|os.O_EXCL, 0o666); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("O_CREATE|O_EXCL on directory = %v, want ErrExist", err)
+	}
+}
