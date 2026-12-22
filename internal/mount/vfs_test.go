@@ -2314,7 +2314,7 @@ func TestVFSLateReadHandleFollowsConsecutiveRenames(t *testing.T) {
 	if err := v.Rename("/mid.txt", "/new.txt"); err != nil {
 		t.Fatal(err)
 	}
-	v.trackFileHandle(f, lookupEpoch, lookupGen, lookupGen, lookupActive, false)
+	v.trackFileHandle(f, lookupEpoch, lookupGen, lookupGen, lookupActive, false, false)
 	defer f.Close()
 	if f.rel != "new.txt" {
 		t.Fatalf("late handle rel = %q, want new.txt", f.rel)
@@ -2385,7 +2385,7 @@ func TestVFSRenameAliasGenerationHandlesRecreatedPath(t *testing.T) {
 	if err := nw.Close(); err != nil {
 		t.Fatal(err)
 	}
-	v.trackFileHandle(f, lookupEpoch, lookupGen, lookupGen, lookupActive, false)
+	v.trackFileHandle(f, lookupEpoch, lookupGen, lookupGen, lookupActive, false, false)
 	defer f.Close()
 	if f.rel != "c" {
 		t.Fatalf("handle for pre-rename object rel = %q, want c (old path was recreated)", f.rel)
@@ -2426,7 +2426,7 @@ func TestVFSRenameAliasDoesNotRedirectNewRemovedOccupant(t *testing.T) {
 	if err := v.Remove("/a"); err != nil {
 		t.Fatal(err)
 	}
-	v.trackFileHandle(f, lookupEpoch, lookupGen, lookupGen, lookupActive, false)
+	v.trackFileHandle(f, lookupEpoch, lookupGen, lookupGen, lookupActive, false, false)
 	if f.rel != "a" {
 		t.Fatalf("new occupant handle rel = %q, want a (must not redirect to historical alias)", f.rel)
 	}
@@ -2585,7 +2585,7 @@ func TestVFSRenameAliasHistoryWhenSourceReused(t *testing.T) {
 	if err := v.Rename("/a", "/c"); err != nil {
 		t.Fatal(err)
 	}
-	v.trackFileHandle(f, lookupEpoch, lookupGen, lookupGen, lookupActive, false)
+	v.trackFileHandle(f, lookupEpoch, lookupGen, lookupGen, lookupActive, false, false)
 	defer f.Close()
 	if f.rel != "b" {
 		t.Fatalf("reused source handle rel = %q, want b (earliest alias)", f.rel)
@@ -2620,7 +2620,7 @@ func TestVFSRenameAliasPrefersEarliestNotLongest(t *testing.T) {
 	if err := v.Rename("/a/x", "/z"); err != nil {
 		t.Fatal(err)
 	}
-	v.trackFileHandle(f, lookupEpoch, lookupGen, lookupGen, lookupActive, false)
+	v.trackFileHandle(f, lookupEpoch, lookupGen, lookupGen, lookupActive, false, false)
 	defer f.Close()
 	if f.rel != "y/x" {
 		t.Fatalf("subpath handle rel = %q, want y/x (earliest parent rename)", f.rel)
@@ -2655,7 +2655,7 @@ func TestVFSRenameTwiceDuringLookupFollowsAliasChain(t *testing.T) {
 	}
 	// Simulate a lookup that started before both renames and returned after
 	// them with the old path now missing.
-	v.trackFileHandle(f, lookupEpoch, preSeq, observedSeq, true, false)
+	v.trackFileHandle(f, lookupEpoch, preSeq, observedSeq, true, false, false)
 	defer f.Close()
 	if f.rel != "c" {
 		t.Fatalf("handle rel after two in-flight renames = %q, want c", f.rel)
@@ -2663,6 +2663,68 @@ func TestVFSRenameTwiceDuringLookupFollowsAliasChain(t *testing.T) {
 	buf := make([]byte, 3)
 	if _, err := f.ReadAt(buf, 0); err != nil || string(buf) != "OLD" {
 		t.Fatalf("handle content after two in-flight renames = %q err=%v; want OLD", buf, err)
+	}
+}
+
+func TestVFSRenameAliasDoesNotReplayCompletedPreSeqAlias(t *testing.T) {
+	v, b := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
+	defer v.Close()
+	b.files["a"] = []byte("OLD")
+	if err := v.Rename("/a", "/c"); err != nil {
+		t.Fatal(err)
+	}
+	nw, err := v.OpenFile("/a", os.O_CREATE|os.O_RDWR, 0o666)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nw.Write([]byte("O2")); err != nil {
+		t.Fatal(err)
+	}
+	if err := nw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	preState := v.renameState.Load()
+	preSeq := preState.seq
+	preActive := preState.active
+	lookupEpoch := v.metaEpochValue()
+	actual, e, err := v.lookup(v.ctx, "a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &vfsFile{v: v, rel: actual, entry: e, info: v.infoFor(actual, e), allowRead: true,
+		metaEpoch: v.metaEpochValue(), metaRefreshDeadline: v.attrExpiry(actual)}
+	if err := v.Rename("/a", "/b"); err != nil {
+		t.Fatal(err)
+	}
+	observedSeq := v.renameSeq.Load()
+	v.trackFileHandle(f, lookupEpoch, preSeq, observedSeq, true, false, preActive)
+	defer f.Close()
+	if f.rel != "b" {
+		t.Fatalf("new occupant handle rel = %q, want b (not stale a->c alias)", f.rel)
+	}
+	buf := make([]byte, 2)
+	if _, err := f.ReadAt(buf, 0); err != nil || string(buf) != "O2" {
+		t.Fatalf("new occupant content = %q err=%v; want O2", buf, err)
+	}
+}
+
+func TestVFSRenameAliasHistoryIsBounded(t *testing.T) {
+	v, _ := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
+	defer v.Close()
+	total := maxRenameAliasHistory + 100
+	for i := 0; i < total; i++ {
+		v.recordRenameAliasLocked(fmt.Sprintf("old-%d", i), fmt.Sprintf("new-%d", i), uint64(i+1))
+	}
+	if len(v.renameAliases) != maxRenameAliasHistory {
+		t.Fatalf("alias history length = %d, want %d", len(v.renameAliases), maxRenameAliasHistory)
+	}
+	first := v.renameAliases[0]
+	last := v.renameAliases[len(v.renameAliases)-1]
+	if first.oldRel != fmt.Sprintf("old-%d", total-maxRenameAliasHistory) || last.oldRel != fmt.Sprintf("old-%d", total-1) {
+		t.Fatalf("alias history bounds = first %q last %q", first.oldRel, last.oldRel)
+	}
+	if got, ok := v.resolveRenameAliasesLocked(last.oldRel, last.seq, true); !ok || got != last.newRel {
+		t.Fatalf("latest alias lookup = %q, %v; want %q", got, ok, last.newRel)
 	}
 }
 
@@ -3083,6 +3145,54 @@ func TestVFSUnknownSizeDiscoveryClearsAfterKnownMetadata(t *testing.T) {
 	}
 }
 
+func TestVFSUnknownSizeFullCacheInvalidatesOnReplacement(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["replace.bin"] = []byte("AAAAAAAA")
+	eff := testEffective(CacheModeFull, t.TempDir())
+	eff.ReadChunkSize = 4
+	eff.AttrTimeout = 0
+	eff.DirCacheTime = 0
+	v, err := NewVFS(&unknownSizeBackend{memBackend: mb}, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	reader, err := v.OpenFile("/replace.bin", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	if got, err := io.ReadAll(reader); err != nil || string(got) != "AAAAAAAA" {
+		t.Fatalf("initial unknown-size cached read = %q, err=%v", got, err)
+	}
+	mb.mu.Lock()
+	mb.files["replace.bin"] = []byte("BBBBBBBBBBBB")
+	mb.mu.Unlock()
+	if _, err := reader.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := io.ReadAll(reader); err != nil || string(got) != "BBBBBBBBBBBB" {
+		t.Fatalf("existing reader after replacement = %q, err=%v; want BBBBBBBBBBBB", got, err)
+	}
+	fresh, err := v.OpenFile("/replace.bin", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fresh.Close()
+	if got, err := io.ReadAll(fresh); err != nil || string(got) != "BBBBBBBBBBBB" {
+		t.Fatalf("fresh reader after replacement = %q, err=%v; want BBBBBBBBBBBB", got, err)
+	}
+	mb.mu.Lock()
+	mb.files["replace.bin"] = []byte("XYZ")
+	mb.mu.Unlock()
+	if _, err := reader.Seek(0, io.SeekStart); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := io.ReadAll(reader); err != nil || string(got) != "XYZ" {
+		t.Fatalf("existing reader after truncation = %q, err=%v; want XYZ", got, err)
+	}
+}
+
 func (b *delayedStatBackend) Stat(ctx context.Context, rel string) (Entry, error) {
 	if rel == b.blockRel {
 		b.mu.Lock()
@@ -3341,6 +3451,57 @@ func TestVFSWriterSyncAfterSuccessfulCloseIsNoop(t *testing.T) {
 	b.mu.Unlock()
 	if got != "data" {
 		t.Fatalf("backend after close+sync = %q, want data", got)
+	}
+}
+
+func TestVFSWriterSyncRetryAfterFailedCloseRetiresSession(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	fb := &failCreateBackend{memBackend: mb, fail: true}
+	v, err := NewVFS(fb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	w, err := v.OpenFile("/retry.txt", os.O_CREATE|os.O_RDWR, 0o666)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("retry data")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err == nil {
+		t.Fatal("Close should fail while backend create is failing")
+	}
+	v.writeMu.Lock()
+	session := v.writes["retry.txt"]
+	v.writeMu.Unlock()
+	if session == nil {
+		t.Fatal("failed Close did not retain staging session")
+	}
+	session.mu.Lock()
+	stagingPath := session.path
+	session.mu.Unlock()
+	fb.setFail(false)
+	if err := w.Sync(); err != nil {
+		t.Fatalf("Sync retry after failed Close: %v", err)
+	}
+	mb.mu.Lock()
+	got := string(mb.files["retry.txt"])
+	mb.mu.Unlock()
+	if got != "retry data" {
+		t.Fatalf("backend after Sync retry = %q", got)
+	}
+	v.writeMu.Lock()
+	stillIndexed := v.writes["retry.txt"] != nil
+	v.writeMu.Unlock()
+	if stillIndexed {
+		t.Fatal("clean session remained in write overlay after Sync retry")
+	}
+	if _, err := os.Stat(stagingPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("staging file after Sync retry: %v; want not exist", err)
+	}
+	if err := w.Sync(); err != nil {
+		t.Fatalf("second Sync after retired session = %v", err)
 	}
 }
 

@@ -103,6 +103,7 @@ type VFS struct {
 	renameMu      sync.Mutex
 	renameSeq     atomic.Uint64
 	renameActive  atomic.Bool
+	renameState   atomic.Pointer[renameState]
 	renameTarget  atomic.Pointer[renameTarget]
 	renameAliases []renameAlias
 	// lifeMu excludes VFS.Close from in-flight file mutations (Write/Truncate)
@@ -136,6 +137,7 @@ func NewVFS(backend Backend, opts EffectiveOptions) (*VFS, error) {
 		readHandles:    make(map[*vfsFile]struct{}),
 	}
 	v.publishWriteViewLocked()
+	v.renameState.Store(&renameState{})
 	useReadCache := opts.CacheMode == CacheModeFull
 	if !useReadCache && (opts.CacheMode == CacheModeMinimal || opts.CacheMode == CacheModeWrites) {
 		// These modes bypass the read cache on backends with normal range
@@ -876,6 +878,10 @@ func (v *VFS) afterMutationWrite(rel string, size int64) {
 	delete(v.attrs, parent)
 	delete(v.attrs, ".")
 	v.metaMu.Unlock()
+	v.invalidateRangeCachePath(rel)
+}
+
+func (v *VFS) invalidateRangeCachePath(rel string) {
 	v.cacheKeyMu.Lock()
 	if v.cacheKeyActive[rel] == 0 {
 		delete(v.cacheKeys, rel)
@@ -1447,8 +1453,13 @@ func (v *VFS) openFileRel(rel string, flag int, perm os.FileMode) (File, error) 
 	openNamespace := v.writeOpenNamespaceEpoch()
 	lookupEpoch := v.metaEpochValue()
 	preSeq := v.renameSeq.Load()
+	preSeqActive := v.renameActive.Load()
+	if state := v.renameState.Load(); state != nil {
+		preSeq = state.seq
+		preSeqActive = state.active
+	}
 	preCachedEntry, preCached := v.cachedEntrySnapshot(rel)
-	wasRenameActive := v.renameActive.Load()
+	wasRenameActive := preSeqActive
 	actual, e, err := v.lookup(v.ctx, rel)
 	observedSeq := v.renameSeq.Load()
 	observedInFlight := wasRenameActive || v.renameActive.Load() || observedSeq != preSeq
@@ -1487,7 +1498,7 @@ func (v *VFS) openFileRel(rel string, flag int, perm os.FileMode) (File, error) 
 			infos = append(infos, v.infoFor(childRel, child))
 		}
 		sort.Slice(infos, func(i, j int) bool { return strings.ToLower(infos[i].Name()) < strings.ToLower(infos[j].Name()) })
-		return v.trackFileHandle(&vfsFile{v: v, rel: actual, entry: e, info: v.infoFor(actual, e), dir: true, dirEnts: infos, allowRead: true}, lookupEpoch, preSeq, observedSeq, observedInFlight, observedCached), nil
+		return v.trackFileHandle(&vfsFile{v: v, rel: actual, entry: e, info: v.infoFor(actual, e), dir: true, dirEnts: infos, allowRead: true}, lookupEpoch, preSeq, observedSeq, observedInFlight, observedCached, preSeqActive), nil
 	}
 	if exists && flag&os.O_TRUNC != 0 {
 		// truncate is a write even if an unusual caller combined O_RDONLY.
@@ -1532,7 +1543,7 @@ func (v *VFS) openFileRel(rel string, flag int, perm os.FileMode) (File, error) 
 		if !exists {
 			info = &fileInfo{entry: Entry{Name: e.Name, ModTime: e.ModTime}, readOnly: false, path: actual}
 		}
-		return v.trackFileHandle(&vfsFile{v: v, rel: actual, entry: e, info: info, allowRead: allowRead, allowWrite: allowWrite, appendMode: flag&os.O_APPEND != 0, session: s}, lookupEpoch, preSeq, observedSeq, observedInFlight, observedCached), nil
+		return v.trackFileHandle(&vfsFile{v: v, rel: actual, entry: e, info: info, allowRead: allowRead, allowWrite: allowWrite, appendMode: flag&os.O_APPEND != 0, session: s}, lookupEpoch, preSeq, observedSeq, observedInFlight, observedCached, preSeqActive), nil
 	}
 	info := v.infoFor(actual, e)
 	var activeSession *writeSession
@@ -1549,9 +1560,14 @@ func (v *VFS) openFileRel(rel string, flag int, perm os.FileMode) (File, error) 
 		s.mu.Unlock()
 		if serr == nil {
 			live := Entry{Name: stdpath.Base(actual), Size: st.Size(), ModTime: st.ModTime()}
-			return v.trackFileHandle(&vfsFile{v: v, rel: actual, entry: live, info: v.infoFor(actual, live), allowRead: allowRead, allowWrite: false, session: s}, lookupEpoch, preSeq, observedSeq, observedInFlight, observedCached), nil
+			return v.trackFileHandle(&vfsFile{v: v, rel: actual, entry: live, info: v.infoFor(actual, live), allowRead: allowRead, allowWrite: false, session: s}, lookupEpoch, preSeq, observedSeq, observedInFlight, observedCached, preSeqActive), nil
 		}
 		_ = v.releaseWrite(s, false)
+	}
+	if e.Size < 0 {
+		// Unknown-size cache blocks are keyed by MaxInt64, so a fresh handle
+		// must not inherit blocks cached for an earlier identity at this path.
+		v.invalidateRangeCachePath(actual)
 	}
 	finalEpoch := v.metaEpochValue()
 	deadline := v.attrExpiry(actual)
@@ -1561,7 +1577,7 @@ func (v *VFS) openFileRel(rel string, flag int, perm os.FileMode) (File, error) 
 		deadline = time.Time{}
 	}
 	return v.trackFileHandle(&vfsFile{v: v, rel: actual, entry: e, info: info, allowRead: allowRead, allowWrite: false,
-		metaEpoch: finalEpoch, metaRefreshDeadline: deadline}, lookupEpoch, preSeq, observedSeq, observedInFlight, observedCached), nil
+		metaEpoch: finalEpoch, metaRefreshDeadline: deadline}, lookupEpoch, preSeq, observedSeq, observedInFlight, observedCached, preSeqActive), nil
 }
 
 func (v *VFS) lookupEntry(rel string) (Entry, error) {
@@ -1591,6 +1607,22 @@ type renameAlias struct {
 	oldRel string
 	newRel string
 	seq    uint64
+}
+
+type renameState struct {
+	seq    uint64
+	active bool
+}
+
+const maxRenameAliasHistory = 4096
+
+func (v *VFS) recordRenameAliasLocked(oldRel, newRel string, seq uint64) {
+	if len(v.renameAliases) >= maxRenameAliasHistory {
+		drop := len(v.renameAliases) - maxRenameAliasHistory + 1
+		copy(v.renameAliases, v.renameAliases[drop:])
+		v.renameAliases = v.renameAliases[:len(v.renameAliases)-drop]
+	}
+	v.renameAliases = append(v.renameAliases, renameAlias{oldRel: oldRel, newRel: newRel, seq: seq})
 }
 
 type renameTarget struct {
@@ -1634,7 +1666,7 @@ func (f *vfsFile) rebindPathLocked(newRel string) {
 	f.direct = directReadBuf{}
 }
 
-func (v *VFS) trackFileHandle(f *vfsFile, lookupEpoch, preSeq, observedSeq uint64, observedInFlight, observedCached bool) *vfsFile {
+func (v *VFS) trackFileHandle(f *vfsFile, lookupEpoch, preSeq, observedSeq uint64, observedInFlight, observedCached, preSeqActive bool) *vfsFile {
 	f.renameGen = observedSeq
 	f.renameObservedCached = observedCached
 	v.readMu.Lock()
@@ -1679,7 +1711,7 @@ func (v *VFS) trackFileHandle(f *vfsFile, lookupEpoch, preSeq, observedSeq uint6
 		if oldView && observedInFlight {
 			// Replays must start at the pre-lookup sequence so a rename that
 			// completed during the lookup is not skipped.
-			lower, allowSame = preSeq, true
+			lower, allowSame = preSeq, preSeqActive
 		}
 		if newRel, ok := v.resolveRenameAliasesLocked(f.rel, lower, allowSame); ok {
 			f.rebindPathLocked(newRel)
@@ -1689,7 +1721,7 @@ func (v *VFS) trackFileHandle(f *vfsFile, lookupEpoch, preSeq, observedSeq uint6
 		// replay from before the lookup so all chained renames are followed.
 		lower, allowSame := observedSeq, false
 		if observedInFlight || observedSeq != preSeq {
-			lower, allowSame = preSeq, true
+			lower, allowSame = preSeq, preSeqActive
 		}
 		if newRel, ok := v.resolveRenameAliasesLocked(f.rel, lower, allowSame); ok {
 			f.rebindPathLocked(newRel)
@@ -1962,6 +1994,8 @@ func (f *vfsFile) refreshReadMetadataLocked() {
 	if err != nil || e.IsDir {
 		return
 	}
+	identityChanged := actual != f.rel || e.ID != f.entry.ID || e.Name != f.entry.Name ||
+		!e.ModTime.Equal(f.entry.ModTime)
 	if e.Size >= 0 {
 		// Backend now reports a known size; any previously discovered
 		// unknown-size identity must not be reused if metadata becomes
@@ -2023,6 +2057,11 @@ func (f *vfsFile) refreshReadMetadataLocked() {
 	}
 	if changed {
 		f.direct = directReadBuf{}
+	}
+	if identityChanged {
+		// An unknown-size object has no declared size to change the range
+		// cache key; identity changes must invalidate old blocks explicitly.
+		f.v.invalidateRangeCachePath(actual)
 	}
 }
 
@@ -2307,8 +2346,40 @@ func (f *vfsFile) Sync() error {
 	// unrelated reads and concurrent uploads (shared RLock). Otherwise Sync
 	// could upload to the old path between the backend move and rebind.
 	f.v.writeMu.RLock()
-	defer f.v.writeMu.RUnlock()
-	return f.session.sync()
+	err := f.session.sync()
+	f.v.writeMu.RUnlock()
+	if err == nil && f.closed {
+		f.v.retireClosedSession(f.session)
+	}
+	return err
+}
+
+// retireClosedSession removes a clean zero-ref session after a successful
+// Sync retry on an already closed handle, closing its staging file and
+// removing it from the write overlay.
+func (v *VFS) retireClosedSession(s *writeSession) {
+	v.writeMu.Lock()
+	s.mu.Lock()
+	if s.refs.Load() != 0 || s.dirty || s.discarded || s.f == nil {
+		s.mu.Unlock()
+		v.writeMu.Unlock()
+		return
+	}
+	staging := s.f
+	stagingPath := s.path
+	s.f = nil
+	if v.writes[s.rel] == s {
+		delete(v.writes, s.rel)
+		v.publishWriteViewLocked()
+	}
+	s.mu.Unlock()
+	v.writeMu.Unlock()
+	_ = staging.Close()
+	if stagingPath != "" {
+		if err := os.Remove(stagingPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Warnf("mount: remove retired staging file %s: %v", stagingPath, err)
+		}
+	}
 }
 
 func (f *vfsFile) Truncate(size int64) error {
@@ -2443,10 +2514,12 @@ func (v *VFS) Rename(source, target string) error {
 	}
 	v.renameMu.Lock()
 	defer v.renameMu.Unlock()
-	v.renameActive.Store(true)
 	renameGen := v.renameSeq.Add(1)
+	v.renameActive.Store(true)
+	v.renameState.Store(&renameState{seq: renameGen, active: true})
 	defer func() {
 		v.renameTarget.Store(nil)
+		v.renameState.Store(&renameState{seq: renameGen, active: false})
 		v.renameActive.Store(false)
 	}()
 	oldRel, err := cleanRel(source)
@@ -2532,7 +2605,7 @@ func (v *VFS) Rename(source, target string) error {
 	// be waiting for writeMu.RLock in its metadata refresh path.
 	v.writeMu.Unlock()
 	v.rebindReadHandles(oldActual, newRel, renameGen)
-	v.renameAliases = append(v.renameAliases, renameAlias{oldRel: oldActual, newRel: newRel, seq: renameGen})
+	v.recordRenameAliasLocked(oldActual, newRel, renameGen)
 	if cleanupErr != nil {
 		// The namespace change happened. Keep VFS session/metadata state in
 		// sync with it and surface the leftover-backup problem via logs; a
