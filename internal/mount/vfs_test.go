@@ -585,6 +585,27 @@ func TestVFSInvalidOperationErrorsWrapErrInvalid(t *testing.T) {
 	_ = rw.Close()
 }
 
+func TestEffectiveReadAheadClampedByWindowLimit(t *testing.T) {
+	const (
+		mi = int64(1 << 20)
+	)
+	cases := []struct {
+		chunk, ahead, limit, want int64
+	}{
+		{4 * mi, 16 * mi, 0, 16 * mi},
+		{4 * mi, 16 * mi, 64 * mi, 16 * mi},
+		{4 * mi, 128 * mi, 64 * mi, 60 * mi},
+		{16, 256, 16, 0},
+		{4 * mi, 16 * mi, 4 * mi, 0},
+		{4 * mi, -1, 0, 0},
+	}
+	for _, tc := range cases {
+		if got := effectiveReadAhead(tc.chunk, tc.ahead, tc.limit); got != tc.want {
+			t.Errorf("effectiveReadAhead(%d, %d, %d) = %d, want %d", tc.chunk, tc.ahead, tc.limit, got, tc.want)
+		}
+	}
+}
+
 func TestVFSReaddirAndStat(t *testing.T) {
 	v, b := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
 	b.files["d/a.txt"] = []byte("a")

@@ -113,7 +113,7 @@ IEC 后缀均按 1024 进制），也接受小数和 `off`。与 rclone 的 `Siz
 | `--vfs-cache-dir` | `<系统临时目录>/openlist-vfs` | 本次挂载的块缓存与待上传暂存目录。块缓存使用独立会话目录；写入暂存位于 `openlist-vfs-writes`，正常卸载时清理。异常终止可能残留，需要手动删除。 |
 | `--vfs-read-chunk-size` | 随 profile | 读块大小，也是 `full` 模式稀疏块缓存的文件块大小。 |
 | `--vfs-read-ahead` | 随 profile | 每次请求结束后异步预读的字节数；`0` 关闭预读。 |
-| `--vfs-read-chunk-size-limit` | 随 profile | 预读窗口上限；`0` 不限。 |
+| `--vfs-read-chunk-size-limit` | 随 profile | 预读窗口上限（读块 + 预读总大小）；`0` 不限。读块大小固定为 `--vfs-read-chunk-size`，该上限不会让块自动增长。 |
 | `--buffer-size` | 随 profile | 非 `full` 模式的单句柄内存读窗口；`0` 表示使用读块大小。 |
 | `--dir-cache-time` | 随 profile | 目录列表缓存时间；`0` 禁用。 |
 | `--attr-timeout` | 随 profile | 文件属性缓存时间；`0` 禁用。 |

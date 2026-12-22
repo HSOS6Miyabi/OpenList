@@ -90,8 +90,10 @@ type Options struct {
 	// ReadChunkSize is the initial/read block size in bytes. When explicit it
 	// must be greater than zero; otherwise the profile value is used.
 	ReadChunkSize int64
-	// ReadChunkSizeLimit bounds the grown read chunk size. 0 means unlimited;
-	// when nonzero it must be at least ReadChunkSize.
+	// ReadChunkSizeLimit bounds the read-ahead window (ReadChunkSize plus
+	// ReadAhead) for full-cache reads. The block size itself stays fixed at
+	// ReadChunkSize. 0 means unlimited; when nonzero it must be at least
+	// ReadChunkSize.
 	ReadChunkSizeLimit int64
 	// BufferSize is the per-stream in-memory direct-read window in bytes.
 	// 0 falls back to ReadChunkSize for that window.
@@ -130,7 +132,8 @@ type EffectiveOptions struct {
 	ReadAhead int64
 	// ReadChunkSize is the initial/read block size; always greater than 0.
 	ReadChunkSize int64
-	// ReadChunkSizeLimit bounds chunk growth; 0 means unlimited.
+	// ReadChunkSizeLimit bounds the read-ahead window (block + ahead); 0 means
+	// unlimited. Block size is fixed at ReadChunkSize.
 	ReadChunkSizeLimit int64
 	// BufferSize is the per-stream in-memory direct-read window; 0 falls back
 	// to ReadChunkSize.
@@ -374,7 +377,7 @@ func profileForCaps(caps Capabilities) (string, profileTuning) {
 // CacheMaxSize 0 is unlimited, CacheMaxAge 0 never expires, DirCacheTime 0
 // disables the directory cache, AttrTimeout 0 disables the attribute cache,
 // BufferSize 0 falls back to ReadChunkSize for the direct-read window and
-// ReadChunkSizeLimit 0 means unlimited.
+// ReadChunkSizeLimit bounds the read-ahead window; 0 means unlimited.
 // An explicit ReadChunkSize must be greater than zero. Fields absent from
 // Explicit always take their profile value, even if the Options field holds a
 // nonzero value. CacheMode is the exception: a concrete non-auto mode selects

@@ -1356,14 +1356,7 @@ func (v *VFS) rangeRead(ctx context.Context, rel string, size, off int64, p []by
 			// blocks past the final short block and never cache them.
 			readAhead = 0
 		}
-		if v.opts.ReadChunkSizeLimit > 0 {
-			if maxAhead := v.opts.ReadChunkSizeLimit - v.opts.ReadChunkSize; maxAhead < readAhead {
-				readAhead = maxAhead
-			}
-		}
-		if readAhead < 0 {
-			readAhead = 0
-		}
+		readAhead = effectiveReadAhead(v.opts.ReadChunkSize, readAhead, v.opts.ReadChunkSizeLimit)
 		hash := rangeCacheKeyHash(rel)
 		v.beginRangeCacheRead(rel)
 		n, err := v.rangeCache.ReadAtHash(v.ctx, hash, size, off, p, fetch, readAhead)
@@ -1430,6 +1423,21 @@ func (v *VFS) rangeRead(ctx context.Context, rel string, size, off int64, p []by
 		return got, io.EOF
 	}
 	return got, nil
+}
+
+// effectiveReadAhead keeps the block plus read-ahead window within the
+// configured limit. The range-cache block size itself is fixed at
+// ReadChunkSize; this limit bounds the total in-flight read-ahead window.
+func effectiveReadAhead(chunkSize, readAhead, limit int64) int64 {
+	if limit > 0 {
+		if maxAhead := limit - chunkSize; maxAhead < readAhead {
+			readAhead = maxAhead
+		}
+	}
+	if readAhead < 0 {
+		return 0
+	}
+	return readAhead
 }
 
 func (v *VFS) fetchDirect(rel string, size, off int64, p []byte, direct *directReadBuf) (int, error) {
