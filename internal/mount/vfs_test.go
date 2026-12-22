@@ -2281,6 +2281,24 @@ func TestVFSOpenReadOnlyTruncateRemainsReadable(t *testing.T) {
 	if terr := f.Truncate(1); !errors.Is(terr, os.ErrPermission) {
 		t.Fatalf("truncate on O_RDONLY|O_TRUNC = %v; want os.ErrPermission", terr)
 	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	b.mu.Lock()
+	data := append([]byte(nil), b.files["truncate-read.bin"]...)
+	_, exists := b.files["truncate-read.bin"]
+	b.mu.Unlock()
+	if !exists || len(data) != 0 {
+		t.Fatalf("backend after O_RDONLY|O_TRUNC close = %q exists=%v; want empty existing file", data, exists)
+	}
+}
+
+func TestVFSOpenInvalidAccessModeBits(t *testing.T) {
+	v, b := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
+	b.files["x"] = []byte("abc")
+	if _, err := v.OpenFile("/x", os.O_WRONLY|os.O_RDWR, 0); !errors.Is(err, os.ErrInvalid) {
+		t.Fatalf("OpenFile with WRONLY|RDWR = %v, want os.ErrInvalid", err)
+	}
 }
 
 func TestVFSAppendModifierWithoutWriteAccessIsReadOnly(t *testing.T) {
