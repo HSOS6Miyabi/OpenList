@@ -253,6 +253,9 @@ func TestOpenListBackendOpenRangeZeroLength(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "range.txt"), []byte("hello world"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Mkdir(filepath.Join(root, "dir"), 0o700); err != nil {
+		t.Fatal(err)
+	}
 	backend := loadLocalTestStorage(t, root)
 	defer backend.Close()
 	ctx := context.Background()
@@ -266,6 +269,45 @@ func TestOpenListBackendOpenRangeZeroLength(t *testing.T) {
 		if err != nil || len(data) != 0 {
 			t.Fatalf("OpenRange(offset=%d,length=0) = %q, %v; want empty nil", off, data, err)
 		}
+	}
+	if _, err := backend.OpenRange(ctx, "missing.txt", 0, 0); err == nil {
+		t.Fatal("zero-length range on missing path returned nil error")
+	}
+	if _, err := backend.OpenRange(ctx, "dir", 0, 0); !errors.Is(err, os.ErrInvalid) {
+		t.Fatalf("zero-length range on directory error = %v, want os.ErrInvalid", err)
+	}
+	if _, err := backend.OpenRange(ctx, "range.txt", -1, 0); !errors.Is(err, os.ErrInvalid) {
+		t.Fatalf("negative offset error = %v, want os.ErrInvalid", err)
+	}
+}
+
+func TestOpenListBackendRootAliasesProtected(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "inside"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "inside", "f.txt"), []byte("abc"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	base := loadLocalTestStorage(t, root)
+	defer base.Close()
+	sub := NewOpenListBackend(base.storage, "/inside")
+	ctx := context.Background()
+	for _, alias := range []string{"/", "//", "./", ".\\"} {
+		if err := sub.Remove(ctx, alias); !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("Remove(%q) error = %v, want os.ErrPermission", alias, err)
+		}
+	}
+	for _, dest := range []string{".", "/", "./"} {
+		if err := sub.Rename(ctx, "f.txt", dest); !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("Rename(f.txt, %q) error = %v, want os.ErrPermission", dest, err)
+		}
+	}
+	if err := sub.Rename(ctx, ".", "moved"); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("Rename(root, moved) error = %v, want os.ErrPermission", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(root, "inside", "f.txt")); err != nil || string(data) != "abc" {
+		t.Fatalf("root alias operation damaged mounted root: data=%q err=%v", data, err)
 	}
 }
 

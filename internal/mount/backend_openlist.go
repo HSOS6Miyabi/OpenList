@@ -197,15 +197,12 @@ func joinCloseErrors(a, b error) error {
 // through OpenList's range-aware HTTP implementation (including multipart
 // download hints supplied by the driver).
 func (b *OpenListBackend) OpenRange(ctx context.Context, rel string, offset, length int64) (io.ReadCloser, error) {
-	if offset < 0 {
-		return nil, fmt.Errorf("negative range offset %d", offset)
-	}
 	full, err := b.fullPath(rel)
 	if err != nil {
 		return nil, err
 	}
-	if length == 0 {
-		return io.NopCloser(bytes.NewReader(nil)), nil
+	if offset < 0 {
+		return nil, fmt.Errorf("%w: negative range offset %d", os.ErrInvalid, offset)
 	}
 	obj, err := op.GetUnwrap(ctx, b.storage, full)
 	if err != nil {
@@ -213,6 +210,9 @@ func (b *OpenListBackend) OpenRange(ctx context.Context, rel string, offset, len
 	}
 	if obj.IsDir() {
 		return nil, fmt.Errorf("%w: %s is a directory", os.ErrInvalid, rel)
+	}
+	if length == 0 {
+		return io.NopCloser(bytes.NewReader(nil)), nil
 	}
 	size := obj.GetSize()
 	if size >= 0 && offset >= size {
@@ -425,6 +425,9 @@ func (b *OpenListBackend) Remove(ctx context.Context, rel string) error {
 	if err != nil {
 		return err
 	}
+	if full == b.basePath {
+		return os.ErrPermission
+	}
 	return mapBackendError(op.Remove(ctx, b.storage, full))
 }
 
@@ -440,11 +443,11 @@ func (b *OpenListBackend) Rename(ctx context.Context, oldRel, newRel string) err
 	if err != nil {
 		return err
 	}
+	if oldFull == b.basePath || newFull == b.basePath {
+		return os.ErrPermission
+	}
 	if oldFull == newFull {
 		return nil
-	}
-	if oldFull == b.basePath {
-		return os.ErrPermission
 	}
 	oldDir, oldBase := stdpath.Split(oldFull)
 	newDir, newBase := stdpath.Split(newFull)
