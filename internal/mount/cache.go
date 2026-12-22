@@ -318,7 +318,7 @@ func reapStaleRangeCacheSessions(dir string) {
 	if err != nil {
 		return
 	}
-	sessions := make(map[string]string)
+	sessions := make(map[string][]string)
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
@@ -333,15 +333,17 @@ func reapStaleRangeCacheSessions(dir string) {
 		default:
 			continue
 		}
-		sessions[suffix] = filepath.Join(dir, name)
+		sessions[suffix] = append(sessions[suffix], filepath.Join(dir, name))
 	}
-	for suffix, path := range sessions {
+	for suffix, paths := range sessions {
 		leasePath := filepath.Join(dir, ".rangecache-lease-"+suffix)
 		lease, err := acquireCacheSessionLease(leasePath)
 		if err != nil {
 			continue
 		}
-		_ = os.RemoveAll(path)
+		for _, path := range paths {
+			_ = os.RemoveAll(path)
+		}
 		_ = lease.release()
 		_ = os.Remove(leasePath)
 	}
