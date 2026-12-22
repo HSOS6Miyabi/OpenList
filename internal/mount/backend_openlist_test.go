@@ -247,6 +247,27 @@ func TestOpenListBackendSubPath(t *testing.T) {
 	}
 }
 
+func TestOpenListBackendOpenRangeZeroLength(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "range.txt"), []byte("hello world"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	backend := loadLocalTestStorage(t, root)
+	defer backend.Close()
+	ctx := context.Background()
+	for _, off := range []int64{0, 3, 11} {
+		rc, err := backend.OpenRange(ctx, "range.txt", off, 0)
+		if err != nil {
+			t.Fatalf("OpenRange(offset=%d,length=0): %v", off, err)
+		}
+		data, err := io.ReadAll(rc)
+		_ = rc.Close()
+		if err != nil || len(data) != 0 {
+			t.Fatalf("OpenRange(offset=%d,length=0) = %q, %v; want empty nil", off, data, err)
+		}
+	}
+}
+
 func TestResolveLinkURL(t *testing.T) {
 	tests := []struct {
 		raw, base, want string

@@ -917,8 +917,14 @@ func (c *rangeCache) schedulePrefetch(hash string, size, after, readAhead int64,
 	}
 	gen := ks.gen
 	for b := firstBlock; b <= lastBlock; b++ {
+		blockLen := rangeBlockLength(size, b, c.blockSize)
+		if c.maxSize > 0 && blockLen > c.maxSize {
+			// Blocks larger than the whole cache budget are never admitted
+			// by commitBlock; fetching them ahead would be pure churn.
+			continue
+		}
 		if e := ks.blocks[b]; e != nil {
-			if e.length == rangeBlockLength(size, b, c.blockSize) && (c.maxAge <= 0 || now.Sub(e.cachedAt) < c.maxAge) {
+			if e.length == blockLen && (c.maxAge <= 0 || now.Sub(e.cachedAt) < c.maxAge) {
 				continue
 			}
 		}

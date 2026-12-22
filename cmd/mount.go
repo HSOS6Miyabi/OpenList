@@ -183,6 +183,11 @@ func runMount(cmd *cobra.Command, args []string) error {
 	if _, err := backend.Stat(ctx, "."); err != nil {
 		return fmt.Errorf("remote path %s:%s is not accessible: %w", mount.StorageRemoteName(&resolved.Storage), resolved.SubPath, err)
 	}
+	// Backend.Stat(".") for a root mount is synthetic and does not touch the
+	// driver; list the root as the real accessibility preflight.
+	if _, err := backend.List(ctx, "."); err != nil {
+		return fmt.Errorf("remote path %s:%s is not accessible: %w", mount.StorageRemoteName(&resolved.Storage), resolved.SubPath, err)
+	}
 	caps := backend.Capabilities()
 	effective, err := opts.Resolve(caps)
 	if err != nil {

@@ -163,6 +163,9 @@ func (b *OpenListBackend) OpenRange(ctx context.Context, rel string, offset, len
 	if offset < 0 {
 		return nil, fmt.Errorf("negative range offset %d", offset)
 	}
+	if length == 0 {
+		return io.NopCloser(bytes.NewReader(nil)), nil
+	}
 	full := b.full(rel)
 	obj, err := op.GetUnwrap(ctx, b.storage, full)
 	if err != nil {
@@ -364,7 +367,7 @@ func (b *OpenListBackend) Rename(ctx context.Context, oldRel, newRel string) err
 		if err := op.Rename(ctx, b.storage, oldFull, newBase); err != nil {
 			restoreErr := op.Rename(ctx, b.storage, backupFull, newBase)
 			if restoreErr != nil {
-				return fmt.Errorf("rename %s -> %s: %w (restore target failed: %v)", oldFull, newFull, mapBackendError(err), mapBackendError(restoreErr))
+				return fmt.Errorf("rename %s -> %s: %w (restore target failed; original target backup retained at %s: %v)", oldFull, newFull, mapBackendError(err), backupFull, mapBackendError(restoreErr))
 			}
 			return mapBackendError(err)
 		}
@@ -399,7 +402,7 @@ func (b *OpenListBackend) Rename(ctx context.Context, oldRel, newRel string) err
 				}
 			}
 			if err := op.Rename(ctx, b.storage, bk.backup, stdpath.Base(bk.original)); err != nil {
-				restoreErrs = append(restoreErrs, fmt.Errorf("restore backup %s: %w", bk.original, mapBackendError(err)))
+				restoreErrs = append(restoreErrs, fmt.Errorf("restore backup %s (retained at %s): %w", bk.original, bk.backup, mapBackendError(err)))
 			}
 		}
 		return errors.Join(restoreErrs...)

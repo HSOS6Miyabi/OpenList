@@ -94,8 +94,10 @@ type winFSPHandle struct {
 	mountPoint string
 	isDrive    bool
 
-	unmountOnce sync.Once
-	unmountErr  error
+	teardownOnce sync.Once
+	waitMu       sync.Mutex
+	unmounted    bool
+	unmountErr   error
 }
 
 // Unmount stops the WinFsp dispatcher and releases the mount point (drive
@@ -110,14 +112,24 @@ func (h *winFSPHandle) Unmount() error {
 	if h == nil {
 		return nil
 	}
-	h.unmountOnce.Do(func() {
+	h.teardownOnce.Do(func() {
 		if h.fs == nil {
 			return
 		}
 		h.fs.Unmount()
 		h.fs = nil
-		h.unmountErr = waitForWinFSPGone(h.mountPoint, h.isDrive, winFSPUnmountTimeout)
 	})
+	h.waitMu.Lock()
+	defer h.waitMu.Unlock()
+	if h.unmounted {
+		return nil
+	}
+	if err := waitForWinFSPGone(h.mountPoint, h.isDrive, winFSPUnmountTimeout); err != nil {
+		h.unmountErr = err
+		return err
+	}
+	h.unmounted = true
+	h.unmountErr = nil
 	return h.unmountErr
 }
 
@@ -226,8 +238,11 @@ func mountWinFSP(fs *VFS, settings MountSettings) (*winFSPHandle, error) {
 
 	h := &winFSPHandle{fs: fspFS, mountPoint: mountPoint, isDrive: isDrive}
 	if err := waitForWinFSPReady(mountPoint, winFSPReadyTimeout); err != nil {
-		_ = h.Unmount()
-		return nil, fmt.Errorf("mount: WinFsp mounted %q but it did not become accessible: %w", mountPoint, err)
+		readyErr := fmt.Errorf("mount: WinFsp mounted %q but it did not become accessible: %w", mountPoint, err)
+		if unmountErr := h.Unmount(); unmountErr != nil {
+			return nil, errors.Join(readyErr, unmountErr)
+		}
+		return nil, readyErr
 	}
 	return h, nil
 }
@@ -239,11 +254,23 @@ func normalizeWinFSPMountPoint(raw string) (mountPoint string, isDrive bool, err
 	if s == "" {
 		return "", false, errors.New("mount: mount point is empty; pass a free drive letter such as X: or a directory path")
 	}
-	// Accept the \\?\X: spelling of a drive.
-	longUNCPath := false
+	// Accept the \\?\X: spelling of a drive. Extended volume/GUID paths must
+	// retain their prefix; stripping it would make them look relative to the
+	// current directory.
 	if strings.HasPrefix(s, `\\?\`) {
-		s = strings.TrimPrefix(s, `\\?\`)
-		longUNCPath = len(s) >= 4 && strings.EqualFold(s[:4], `UNC\`)
+		rest := strings.TrimPrefix(s, `\\?\`)
+		if len(rest) >= 4 && strings.EqualFold(rest[:4], `UNC\`) {
+			return "", false, fmt.Errorf("mount: %q is a UNC path; WinFsp mounts require a free drive letter (for example X:) or a local directory path (network volumes are additionally reachable at \\\\%s\\<share>)", raw, winFSPNetworkProvider)
+		}
+		if len(rest) >= 2 && rest[1] == ':' && isASCIIAlpha(rest[0]) {
+			s = rest
+		} else {
+			cleaned := filepath.Clean(s)
+			if cleaned == "." || cleaned == `\\?\` {
+				return "", false, fmt.Errorf("mount: %q is not a usable directory mount point", raw)
+			}
+			return cleaned, false, nil
+		}
 	}
 
 	if len(s) >= 2 && s[1] == ':' && isASCIIAlpha(s[0]) {
@@ -255,7 +282,7 @@ func normalizeWinFSPMountPoint(raw string) (mountPoint string, isDrive bool, err
 		// that drive, not a bare drive-letter mount. Fall through to the
 		// directory normalization below.
 	}
-	if longUNCPath || strings.HasPrefix(s, `\\`) || strings.HasPrefix(s, `//`) {
+	if strings.HasPrefix(s, `\\`) || strings.HasPrefix(s, `//`) {
 		return "", false, fmt.Errorf("mount: %q is a UNC path; WinFsp mounts require a free drive letter (for example X:) or a local directory path (network volumes are additionally reachable at \\\\%s\\<share>)", raw, winFSPNetworkProvider)
 	}
 

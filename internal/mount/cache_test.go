@@ -1474,6 +1474,22 @@ func TestRangeCacheBudgetUnlimitedAndTooSmall(t *testing.T) {
 		}
 	})
 
+	t.Run("oversized blocks are not prefetched", func(t *testing.T) {
+		src := newRCTestSource(content)
+		c, _ := newRCTestCache(t, block, 8, 0) // budget smaller than one 16-byte block
+		got := rcTestMustRead(t, c, "k", size, 0, int(block), src.fetch, 3*block)
+		if !bytes.Equal(got, content[:block]) {
+			t.Fatal("pass-through block returned wrong bytes")
+		}
+		time.Sleep(100 * time.Millisecond)
+		if calls := src.callCount(); calls != 1 {
+			t.Fatalf("oversized read-ahead blocks were still fetched: calls = %d, want 1", calls)
+		}
+		if files := rcTestBlockFiles(t, c.dir); len(files) != 0 {
+			t.Fatalf("oversized prefetched blocks left files: %v", files)
+		}
+	})
+
 	t.Run("last partial block can be cached when budget fits", func(t *testing.T) {
 		tailContent := rcTestContent(3*int(block) + 7) // 55 bytes: 3 full blocks + 7-byte tail
 		tailSize := int64(len(tailContent))
