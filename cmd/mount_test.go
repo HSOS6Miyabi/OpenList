@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -348,6 +349,24 @@ func TestNormalizeWindowsFinalPath(t *testing.T) {
 			}
 			if got := normalizeWindowsLocalAdminShare(`\\` + ip.String() + `\D$\dir`); got != `D:\dir` {
 				t.Errorf("normalizeWindowsLocalAdminShare(%s) = %q", ip, got)
+			}
+		}
+	}
+	if ifaces, err := net.Interfaces(); err == nil {
+		for _, iface := range ifaces {
+			addrs, aerr := iface.Addrs()
+			if aerr != nil {
+				continue
+			}
+			for _, addr := range addrs {
+				ip, _, perr := net.ParseCIDR(addr.String())
+				if perr != nil || ip == nil || !ip.IsLinkLocalUnicast() {
+					continue
+				}
+				scoped := `\\[` + ip.String() + `%` + strconv.Itoa(iface.Index) + `]\D$\dir`
+				if got := normalizeWindowsLocalAdminShare(scoped); got != `D:\dir` {
+					t.Errorf("normalizeWindowsLocalAdminShare(%s) = %q", scoped, got)
+				}
 			}
 		}
 	}

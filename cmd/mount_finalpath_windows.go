@@ -5,6 +5,7 @@ package cmd
 import (
 	"net"
 	"os"
+	"strconv"
 	"strings"
 
 	xsys "golang.org/x/sys/windows"
@@ -61,16 +62,25 @@ func normalizeWindowsLocalAdminShare(path string) string {
 	if host, err := os.Hostname(); err == nil && host != "" {
 		prefixes = append(prefixes, `\\`+strings.ToLower(host)+`\`)
 	}
-	if addrs, err := net.InterfaceAddrs(); err == nil {
-		for _, addr := range addrs {
-			ip, _, perr := net.ParseCIDR(addr.String())
-			if perr != nil || ip == nil {
+	if ifaces, err := net.Interfaces(); err == nil {
+		for _, iface := range ifaces {
+			addrs, aerr := iface.Addrs()
+			if aerr != nil {
 				continue
 			}
-			text := ip.String()
-			prefixes = append(prefixes, `\\`+text+`\`)
-			if strings.Contains(text, ":") {
-				prefixes = append(prefixes, `\\[`+text+`]\`)
+			for _, addr := range addrs {
+				ip, _, perr := net.ParseCIDR(addr.String())
+				if perr != nil || ip == nil {
+					continue
+				}
+				text := ip.String()
+				prefixes = append(prefixes, `\\`+text+`\`)
+				if strings.Contains(text, ":") {
+					prefixes = append(prefixes, `\\[`+text+`]\`)
+					if ip.IsLinkLocalUnicast() {
+						prefixes = append(prefixes, `\\[`+text+`%`+strconv.Itoa(iface.Index)+`]\`)
+					}
+				}
 			}
 		}
 	}
