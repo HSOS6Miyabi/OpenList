@@ -499,11 +499,10 @@ func (c *rangeCache) removePaths(paths []string) {
 // remove. The expiry list is in admission order (cachedAt is non-decreasing),
 // so the scan stops at the first block that is still valid. c.mu must be
 // held.
-func (c *rangeCache) expireLocked(now time.Time) []string {
+func (c *rangeCache) expireLocked(now time.Time) (paths []string, emptied []*rangeKeyState) {
 	if c.maxAge <= 0 {
-		return nil
+		return nil, nil
 	}
-	var paths []string
 	for f := c.expOrder.Front(); f != nil; {
 		next := f.Next()
 		e := f.Value.(*rangeBlockEntry)
@@ -513,20 +512,22 @@ func (c *rangeCache) expireLocked(now time.Time) []string {
 		if p := c.removeEntryLocked(e); p != "" {
 			paths = append(paths, p)
 		}
+		if len(e.ks.blocks) == 0 {
+			emptied = append(emptied, e.ks)
+		}
 		f = next
 	}
-	return paths
+	return paths, emptied
 }
 
 // evictForLocked removes least-recently-used unpinned entries until need more
 // bytes fit under maxSize. It never evicts a pinned entry. If all remaining
 // candidates are pinned, it stops; the caller checks the budget again. c.mu
 // must be held.
-func (c *rangeCache) evictForLocked(need int64) []string {
+func (c *rangeCache) evictForLocked(need int64) (paths []string, emptied []*rangeKeyState) {
 	if c.maxSize <= 0 {
-		return nil
+		return nil, nil
 	}
-	var paths []string
 	for c.totalSize+need > c.maxSize {
 		var victim *rangeBlockEntry
 		for f := c.lru.Front(); f != nil; f = f.Next() {
@@ -542,8 +543,11 @@ func (c *rangeCache) evictForLocked(need int64) []string {
 		if p := c.removeEntryLocked(victim); p != "" {
 			paths = append(paths, p)
 		}
+		if len(victim.ks.blocks) == 0 {
+			emptied = append(emptied, victim.ks)
+		}
 	}
-	return paths
+	return paths, emptied
 }
 
 // acquireBlock atomically resolves a block request to either a pinned cache
@@ -623,6 +627,9 @@ func (c *rangeCache) readBlock(ctx context.Context, hash string, size, blockIdx 
 			// either fetch the block or join someone else's fetch.
 			c.mu.Lock()
 			p := c.removeEntryLocked(entry)
+			if len(entry.ks.blocks) == 0 && c.keys[entry.ks.hash] == entry.ks {
+				delete(c.keys, entry.ks.hash)
+			}
 			c.mu.Unlock()
 			c.removePaths([]string{p})
 			c.unpinEntry(entry)
@@ -784,6 +791,7 @@ func (c *rangeCache) commitBlock(fl *rangeBlockFlight, data []byte) {
 
 	now := c.now()
 	var paths []string
+	var emptied []*rangeKeyState
 	c.mu.Lock()
 	if c.closed || c.keys[fl.keyHash] != fl.ks || fl.ks.gen != fl.gen || fl.ks.size != fl.size {
 		// Invalidate or a size change raced with the write; the filename is
@@ -793,6 +801,16 @@ func (c *rangeCache) commitBlock(fl *rangeBlockFlight, data []byte) {
 		return
 	}
 	ks := fl.ks
+	pruneEmptied := func(includeCurrent bool) {
+		for _, ek := range emptied {
+			if ek == nil || (!includeCurrent && ek == ks) {
+				continue
+			}
+			if len(ek.blocks) == 0 && c.keys[ek.hash] == ek {
+				delete(c.keys, ek.hash)
+			}
+		}
+	}
 	if old := ks.blocks[fl.block]; old != nil {
 		if old.length == fl.want && (c.maxAge <= 0 || now.Sub(old.cachedAt) < c.maxAge) {
 			// Another flight already admitted a valid block for this index.
@@ -803,23 +821,32 @@ func (c *rangeCache) commitBlock(fl *rangeBlockFlight, data []byte) {
 		if p := c.removeEntryLocked(old); p != "" {
 			paths = append(paths, p)
 		}
+		if len(ks.blocks) == 0 {
+			emptied = append(emptied, ks)
+		}
 	}
 	if c.maxAge > 0 {
-		paths = append(paths, c.expireLocked(now)...)
+		p, e := c.expireLocked(now)
+		paths = append(paths, p...)
+		emptied = append(emptied, e...)
 	}
 	if c.maxSize > 0 {
 		if fl.want > c.maxSize {
 			// A single block larger than the budget is passed through to the
 			// caller from flight memory but is never cached.
+			pruneEmptied(true)
 			c.mu.Unlock()
 			_ = os.Remove(final)
 			c.removePaths(paths)
 			return
 		}
-		paths = append(paths, c.evictForLocked(fl.want)...)
+		p, e := c.evictForLocked(fl.want)
+		paths = append(paths, p...)
+		emptied = append(emptied, e...)
 		if c.totalSize+fl.want > c.maxSize {
 			// Pinned blocks occupy the remaining budget; skip caching this
 			// block instead of exceeding maxSize or evicting a pinned block.
+			pruneEmptied(true)
 			c.mu.Unlock()
 			_ = os.Remove(final)
 			c.removePaths(paths)
@@ -850,6 +877,7 @@ func (c *rangeCache) commitBlock(fl *rangeBlockFlight, data []byte) {
 	}
 	ks.blocks[fl.block] = e
 	c.totalSize += e.length
+	pruneEmptied(false)
 	c.mu.Unlock()
 	c.removePaths(paths)
 }

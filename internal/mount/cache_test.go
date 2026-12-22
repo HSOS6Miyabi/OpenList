@@ -1775,6 +1775,30 @@ func TestRangeCacheExpiryOrderToleratesOutOfOrderClock(t *testing.T) {
 	}
 }
 
+func TestRangeCacheEvictionDropsEmptyKeyState(t *testing.T) {
+	const block = int64(16)
+	content := rcTestContent(int(block))
+	c, _ := newRCTestCache(t, block, block, 0)
+	src := newRCTestSource(content)
+	rcTestMustRead(t, c, "first", block, 0, int(block), src.fetch, 0)
+	c.mu.Lock()
+	if got := len(c.keys); got != 1 {
+		c.mu.Unlock()
+		t.Fatalf("keys after first read = %d, want 1", got)
+	}
+	c.mu.Unlock()
+	// Evicting the only block of "first" must also drop its empty key state.
+	rcTestMustRead(t, c, "second", block, 0, int(block), src.fetch, 0)
+	c.mu.Lock()
+	keyCount := len(c.keys)
+	firstGone := c.keys[rangeCacheKeyHash("first")] == nil
+	secondPresent := c.keys[rangeCacheKeyHash("second")] != nil
+	c.mu.Unlock()
+	if keyCount != 1 || !firstGone || !secondPresent {
+		t.Fatalf("key states after eviction: count=%d firstGone=%v secondPresent=%v", keyCount, firstGone, secondPresent)
+	}
+}
+
 func TestRangeCacheMaxAgeZeroNeverExpires(t *testing.T) {
 	const block = int64(16)
 	content := rcTestContent(2 * int(block))
