@@ -514,14 +514,28 @@ func (v *VFS) lookup(ctx context.Context, rel string) (string, Entry, error) {
 		return "", Entry{}, os.ErrClosed
 	}
 	if rel == "." {
-		e, err := v.backend.Stat(ctx, ".")
-		if err != nil {
-			return "", Entry{}, mapBackendError(err)
+		if e, ok := v.cachedAttr("."); ok {
+			e.Name = ""
+			e.Size = 0
+			e.IsDir = true
+			return ".", e, nil
 		}
-		e.Name = ""
-		e.IsDir = true
-		e.Size = 0
-		return ".", e, nil
+		epoch := v.metaEpochValue()
+		res, err, _ := v.statGroup.Do(".", func() (lookupResult, error) {
+			e, err := v.backend.Stat(ctx, ".")
+			if err != nil {
+				return lookupResult{}, mapBackendError(err)
+			}
+			e.Name = ""
+			e.Size = 0
+			e.IsDir = true
+			v.rememberEntryAt(".", e, epoch)
+			return lookupResult{actual: ".", entry: e}, nil
+		})
+		if err != nil {
+			return "", Entry{}, err
+		}
+		return ".", res.entry, nil
 	}
 	if e, ok := v.sessionEntry(rel); ok {
 		return rel, e, nil
@@ -776,6 +790,9 @@ func (v *VFS) afterMutationWrite(rel string, size int64) {
 		parent = "."
 	}
 	delete(v.dirs, parent)
+	if parent == "." {
+		delete(v.attrs, ".")
+	}
 	if v.cacheKeyActive[rel] == 0 {
 		delete(v.cacheKeys, rel)
 	}
@@ -1930,10 +1947,9 @@ func (v *VFS) Mkdir(name string, perm os.FileMode) error {
 	if err := v.backend.MakeDir(v.ctx, rel); err != nil {
 		return mapBackendError(err)
 	}
-	v.clearMeta()
-	if v.rangeCache != nil {
-		v.rangeCache.Invalidate(rel)
-	}
+	// Only the new directory's subtree and its parent listing changed; keep
+	// unrelated metadata/attr caches warm instead of clearing everything.
+	v.invalidateSubtree(rel)
 	return nil
 }
 
@@ -2080,6 +2096,9 @@ func (v *VFS) invalidateSubtree(rel string) {
 		if key == rel || strings.HasPrefix(key, prefix) {
 			delete(v.attrs, key)
 		}
+	}
+	if rel != "." {
+		delete(v.attrs, ".")
 	}
 	for key := range v.dirs {
 		if key == rel || strings.HasPrefix(key, prefix) {

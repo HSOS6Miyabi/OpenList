@@ -1926,6 +1926,77 @@ type delayedStatBackend struct {
 	release  chan struct{}
 }
 
+type countingStatBackend struct {
+	*memBackend
+	rootStats atomic.Int32
+}
+
+func (b *countingStatBackend) Stat(ctx context.Context, rel string) (Entry, error) {
+	if rel == "." {
+		b.rootStats.Add(1)
+	}
+	return b.memBackend.Stat(ctx, rel)
+}
+
+func TestVFSRootLookupCachesAndInvalidates(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	cb := &countingStatBackend{memBackend: mb}
+	eff := testEffective(CacheModeOff, t.TempDir())
+	eff.AttrTimeout = time.Hour
+	eff.DirCacheTime = time.Hour
+	v, err := NewVFS(cb, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	if st, err := v.Stat("/"); err != nil || !st.IsDir() {
+		t.Fatalf("root stat = %v, %v", st, err)
+	}
+	if st, err := v.Stat("/"); err != nil || !st.IsDir() {
+		t.Fatalf("second root stat = %v, %v", st, err)
+	}
+	if got := cb.rootStats.Load(); got != 1 {
+		t.Fatalf("root Stat backend calls = %d, want 1 cached", got)
+	}
+	if err := v.Mkdir("/newdir", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Stat("/"); err != nil {
+		t.Fatal(err)
+	}
+	if got := cb.rootStats.Load(); got != 2 {
+		t.Fatalf("root Stat backend calls after Mkdir = %d, want 2 (cache invalidated)", got)
+	}
+}
+
+func TestVFSMkdirKeepsUnrelatedMetadataCaches(t *testing.T) {
+	v, b := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
+	b.files["other.txt"] = []byte("keep")
+	b.dirs["docs"] = true
+	b.dirs["docs/sub"] = true
+	if _, err := v.Stat("/other.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.listDir(v.ctx, "docs"); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Mkdir("/newdir", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := v.cachedAttr("other.txt"); !ok {
+		t.Fatal("Mkdir wiped unrelated attribute cache")
+	}
+	if _, ok := v.cachedDir("docs"); !ok {
+		t.Fatal("Mkdir wiped unrelated directory cache")
+	}
+	if _, ok := v.cachedDir("."); ok {
+		t.Fatal("Mkdir did not invalidate the parent directory listing")
+	}
+	if _, err := v.Stat("/newdir"); err != nil {
+		t.Fatalf("new directory not visible: %v", err)
+	}
+}
+
 func (b *delayedStatBackend) Stat(ctx context.Context, rel string) (Entry, error) {
 	if rel == b.blockRel {
 		b.mu.Lock()
