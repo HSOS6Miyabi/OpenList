@@ -40,6 +40,8 @@ OpenList 可执行文件所在机器上运行：
 默认挂载是 **网络驱动器**。例如挂载到 `Z:` 时，`Get-PSDrive` 会显示
 `DisplayRoot = \\OpenList\OpenList-Z`，同时也可以通过该 UNC 路径访问。共享名
 包含盘符后缀，因此不同盘符可以同时挂载同一个存储而不会发生 WinFsp 前缀冲突。
+卷标会去除首尾空白并限制为 31 个 UTF-16 code unit（与 WinFsp 卷标缓冲区一致），
+网络模式的 UNC 共享名派生自该 effective 卷标；超长名称及其共享名都会按此截断。
 
 ### 运行要求
 
@@ -122,7 +124,7 @@ IEC 后缀均按 1024 进制），也接受小数和 `off`。与 rclone 的 `Siz
 | `--dir-cache-time` | 随 profile | 目录列表缓存时间；`0` 禁用。 |
 | `--attr-timeout` | 随 profile | 文件属性缓存时间；`0` 禁用。 |
 | `--network-mode` | `true` | 默认网络盘；`--network-mode=false` 挂成本地磁盘。 |
-| `--volname` | `OpenList` | 卷标；网络共享名的 UNC 后缀另含盘符。WinFsp 的“文件系统”名称固定为 `OpenList`。 |
+| `--volname` | `OpenList` | 卷标，去首尾空白并截断至 31 个 UTF-16 code unit；网络共享名的 UNC 后缀派生自该 effective 卷标并另含盘符。WinFsp 的“文件系统”名称固定为 `OpenList`。 |
 | `--read-only` | `false` | 强制只读。后端标记为 `NoUpload` 时自动只读。 |
 | `--dry-run` | `false` | 解析后端和参数并打印，不创建挂载；仍会执行 OpenList bootstrap（可能初始化/迁移数据库与配置）并调用 `LoadStorage` 加载驱动（驱动可能持久化刷新后的状态）。 |
 
@@ -172,8 +174,8 @@ IEC 后缀均按 1024 进制），也接受小数和 `off`。与 rclone 的 `Siz
   会话及临时文件会保留在 `--vfs-cache-dir` 下供后续打开/同步重试，最终
   `VFS.Close` 也会再尝试提交；日志会给出保留路径，不会静默丢弃唯一一份脏
   数据。进程退出后只能按日志路径手动恢复；同一 VFS 实例上再次调用
-  `VFS.Close` 会重试仍 pending 的上传，上传成功且 backend 关闭/清理无错误时
-  返回 nil。上传由驱动完成，
+  `VFS.Close` 会重试仍 pending 的上传，上传成功且 backend 关闭、暂存文件清理
+  与缓存关闭均无错误时返回 nil；backendClose 失败后不会重试。上传由驱动完成，
   因此只有实现 `Put`（及对应目录/重命名/删除接口）的存储才可写；只读存储
   自动变成只读挂载（只读挂载上的 `O_CREATE|O_RDONLY` 也只能打开已有文件）。
   已存在文件以 `O_RDWR` 打开但未发生写入/截断时不会重新上传；只有新建文件或
