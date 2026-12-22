@@ -2001,6 +2001,68 @@ func TestVFSReadOpenAfterCloseReturnsErrClosed(t *testing.T) {
 	}
 }
 
+func TestVFSRegularReadAndWriteOpenAfterCloseReturnErrClosed(t *testing.T) {
+	for _, mode := range []string{"read", "write"} {
+		t.Run(mode, func(t *testing.T) {
+			mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+			mb.files["victim"] = []byte("data")
+			bb := &blockingListBeforeBackend{memBackend: mb, blockRel: ".", started: make(chan struct{}), release: make(chan struct{})}
+			eff := testEffective(CacheModeOff, t.TempDir())
+			eff.AttrTimeout = 0
+			eff.DirCacheTime = 0
+			v, err := NewVFS(bb, eff)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var releaseOnce sync.Once
+			release := func() { releaseOnce.Do(func() { close(bb.release) }) }
+			defer release()
+			type openResult struct {
+				f   File
+				err error
+			}
+			openDone := make(chan openResult, 1)
+			go func() {
+				if mode == "read" {
+					f, err := v.OpenFile("/victim", os.O_RDONLY, 0)
+					openDone <- openResult{f: f, err: err}
+					return
+				}
+				f, err := v.OpenFile("/victim", os.O_CREATE|os.O_RDWR, 0o666)
+				openDone <- openResult{f: f, err: err}
+			}()
+			select {
+			case <-bb.started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("open did not reach blocked lookup")
+			}
+			if err := v.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			release()
+			res := <-openDone
+			if res.err == nil || !errors.Is(res.err, os.ErrClosed) || res.f != nil {
+				if res.f != nil {
+					_ = res.f.Close()
+				}
+				t.Fatalf("OpenFile after Close = (%v, %v), want (nil, os.ErrClosed)", res.f, res.err)
+			}
+			v.readMu.Lock()
+			readHandles := len(v.readHandles)
+			v.readMu.Unlock()
+			v.writeMu.Lock()
+			writeSessions := len(v.writes)
+			v.writeMu.Unlock()
+			if readHandles != 0 || writeSessions != 0 {
+				t.Fatalf("handles after Close: read=%d write=%d", readHandles, writeSessions)
+			}
+			if entries, err := os.ReadDir(stdpath.Join(eff.CacheDir, "openlist-vfs-writes")); err == nil && len(entries) != 0 {
+				t.Fatalf("staging leftovers after post-Close write open: %v", entries)
+			}
+		})
+	}
+}
+
 func TestWriteSessionSyncCleanRetiredIsNoop(t *testing.T) {
 	clean := &writeSession{}
 	if err := clean.sync(); err != nil {
