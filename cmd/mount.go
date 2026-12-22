@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -247,7 +248,9 @@ func runMount(cmd *cobra.Command, args []string) error {
 	if err := mount.ValidateMountSettings(mount.MountSettings{MountPoint: opts.MountPoint, NetworkMode: opts.NetworkMode}); err != nil {
 		return err
 	}
-	if mountCacheDirNeeded(opts.CacheMode, opts.ReadOnly, c.dryRun) {
+	// Auto may resolve to off (especially for read-only/local backends), so
+	// defer its cache-dir validation until the effective profile is known.
+	if mountCacheDirNeededEarly(opts.CacheMode, opts.ReadOnly, c.dryRun) {
 		if err := validateMountCacheDir(opts.CacheDir); err != nil {
 			return err
 		}
@@ -385,6 +388,12 @@ func mountCacheDirNeeded(mode mount.CacheMode, readOnly, dryRun bool) bool {
 	return !readOnly && !dryRun
 }
 
+func mountCacheDirNeededEarly(mode mount.CacheMode, readOnly, dryRun bool) bool {
+	// Auto may resolve to off (especially for read-only/local backends), so
+	// defer its cache-dir validation until the effective profile is known.
+	return mode != mount.CacheModeAuto && mountCacheDirNeeded(mode, readOnly, dryRun)
+}
+
 func validateMountCacheDir(path string) error {
 	path = strings.TrimSpace(path)
 	if path == "" {
@@ -465,22 +474,23 @@ func parseMountSize(s string) (int64, error) {
 		}
 		return int64(n) * multI, nil
 	}
-	num, err := strconv.ParseFloat(numStr, 64)
-	if err != nil || math.IsNaN(num) || math.IsInf(num, 0) {
+	num, ok := new(big.Rat).SetString(numStr)
+	if !ok {
 		return 0, fmt.Errorf("invalid size %q", s)
 	}
-	mult := float64(multI)
-	val := num * mult
-	// float64(math.MaxInt64) rounds up to 2^63; conversion of exactly 2^63
-	// to int64 is out of range and produces MinInt64 on amd64.
-	if val >= float64(math.MaxInt64) || val < 0 {
-		return 0, fmt.Errorf("size %q out of range", s)
-	}
-	bytes := int64(val + 0.5)
-	if val > 0 && val < 1 {
+	num.Mul(num, new(big.Rat).SetInt64(multI))
+	if num.Sign() > 0 && num.Cmp(big.NewRat(1, 1)) < 0 {
 		return 0, fmt.Errorf("size %q is positive but smaller than 1 byte; use 0 or off to disable", s)
 	}
-	return bytes, nil
+	if num.Cmp(new(big.Rat).SetInt64(math.MaxInt64)) > 0 {
+		return 0, fmt.Errorf("size %q out of range", s)
+	}
+	num.Add(num, big.NewRat(1, 2))
+	q := new(big.Int).Quo(num.Num(), num.Denom())
+	if !q.IsInt64() {
+		return 0, fmt.Errorf("size %q out of range", s)
+	}
+	return q.Int64(), nil
 }
 
 // parseMountDuration accepts Go durations plus day/week units commonly used
@@ -502,9 +512,7 @@ func parseMountDuration(s string) (time.Duration, error) {
 	if body == "" {
 		return 0, fmt.Errorf("invalid duration %q", s)
 	}
-	var total float64
-	var exactTotal int64
-	allInteger := true
+	total := new(big.Rat)
 	for len(body) > 0 {
 		i := 0
 		for i < len(body) && (unicode.IsDigit(rune(body[i])) || body[i] == '.') {
@@ -514,8 +522,8 @@ func parseMountDuration(s string) (time.Duration, error) {
 			return 0, fmt.Errorf("invalid duration %q", s)
 		}
 		numPart := body[:i]
-		v, err := strconv.ParseFloat(numPart, 64)
-		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		v, ok := new(big.Rat).SetString(numPart)
+		if !ok {
 			return 0, fmt.Errorf("invalid duration %q", s)
 		}
 		body = body[i:]
@@ -553,40 +561,26 @@ func parseMountDuration(s string) (time.Duration, error) {
 		default:
 			return 0, fmt.Errorf("unknown duration unit %q", unit)
 		}
-		if strings.Contains(numPart, ".") {
-			allInteger = false
-			total += v * float64(mult)
-		} else {
-			n, err := strconv.ParseUint(numPart, 10, 64)
-			if err != nil || n > uint64(math.MaxInt64)/uint64(mult) {
-				return 0, fmt.Errorf("duration %q out of range", s)
-			}
-			ns := int64(n) * int64(mult)
-			if exactTotal > math.MaxInt64-ns {
-				return 0, fmt.Errorf("duration %q out of range", s)
-			}
-			exactTotal += ns
-			total += v * float64(mult)
-		}
+		v.Mul(v, new(big.Rat).SetInt64(int64(mult)))
+		total.Add(total, v)
 	}
-	if allInteger {
-		d := time.Duration(exactTotal)
-		if neg {
-			d = -d
-		}
-		return d, nil
-	}
-	if total >= float64(math.MaxInt64) {
-		return 0, fmt.Errorf("duration %q out of range", s)
-	}
-	if total > 0 && total < 1 {
+	if total.Sign() > 0 && total.Cmp(big.NewRat(1, 1)) < 0 {
 		return 0, fmt.Errorf("duration %q is non-zero but smaller than 1ns; use 0 or off to disable", s)
 	}
-	d := time.Duration(total)
+	q := new(big.Int).Quo(total.Num(), total.Denom())
 	if neg {
-		d = -d
+		if q.Cmp(new(big.Int).Lsh(big.NewInt(1), 63)) > 0 {
+			return 0, fmt.Errorf("duration %q out of range", s)
+		}
+		if !q.IsInt64() {
+			return math.MinInt64, nil
+		}
+		return -time.Duration(q.Int64()), nil
 	}
-	return d, nil
+	if !q.IsInt64() {
+		return 0, fmt.Errorf("duration %q out of range", s)
+	}
+	return time.Duration(q.Int64()), nil
 }
 
 func formatMountBytes(v int64, zero string) string {
