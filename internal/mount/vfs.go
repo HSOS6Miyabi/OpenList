@@ -1118,6 +1118,9 @@ func (v *VFS) acquireWrite(req writeOpenRequest) (*writeSession, error) {
 			missing = true
 		case lookupErr != nil:
 			abandon()
+			if v.closed.Load() {
+				return nil, os.ErrClosed
+			}
 			return nil, lookupErr
 		case fresh.IsDir:
 			abandon()
@@ -1685,8 +1688,10 @@ func (v *VFS) OpenFile(name string, flag int, perm os.FileMode) (File, error) {
 		if errors.Is(err, errWriteOpenStale) {
 			continue
 		}
-		if err == nil && v.closed.Load() {
-			_ = f.Close()
+		if v.closed.Load() {
+			if f != nil {
+				_ = f.Close()
+			}
 			return nil, os.ErrClosed
 		}
 		return f, err

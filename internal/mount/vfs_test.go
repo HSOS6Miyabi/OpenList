@@ -2310,6 +2310,49 @@ func TestVFSWriteOpenWaiterAfterCloseReturnsErrClosed(t *testing.T) {
 	}
 }
 
+func TestVFSWriteOpenLookupAfterCloseMapsContextCanceledToErrClosed(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["victim"] = []byte("data")
+	cb := &contextCancelListBackend{memBackend: mb, started: make(chan struct{})}
+	v, err := NewVFS(cb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	type openResult struct {
+		f   File
+		err error
+	}
+	openDone := make(chan openResult, 1)
+	go func() {
+		f, err := v.OpenFile("/victim", os.O_CREATE|os.O_RDWR, 0o666)
+		openDone <- openResult{f: f, err: err}
+	}()
+	select {
+	case <-cb.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("write open did not reach blocked backend List")
+	}
+	if err := v.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	res := <-openDone
+	if res.err == nil || !errors.Is(res.err, os.ErrClosed) || res.f != nil {
+		if res.f != nil {
+			_ = res.f.Close()
+		}
+		t.Fatalf("OpenFile after Close lookup cancellation = (%v, %v), want (nil, os.ErrClosed)", res.f, res.err)
+	}
+	v.writeMu.Lock()
+	writeSessions := len(v.writes)
+	v.writeMu.Unlock()
+	v.readMu.Lock()
+	readHandles := len(v.readHandles)
+	v.readMu.Unlock()
+	if writeSessions != 0 || readHandles != 0 {
+		t.Fatalf("post-Close lookup failure left handles: write=%d read=%d", writeSessions, readHandles)
+	}
+}
+
 func TestWriteSessionSyncCleanRetiredIsNoop(t *testing.T) {
 	clean := &writeSession{}
 	if err := clean.sync(); err != nil {
@@ -2457,6 +2500,21 @@ func (b *contextAwareBackend) OpenRange(ctx context.Context, rel string, offset,
 		return nil, err
 	}
 	return b.memBackend.OpenRange(ctx, rel, offset, length)
+}
+
+type contextCancelListBackend struct {
+	*memBackend
+	once    sync.Once
+	started chan struct{}
+}
+
+func (b *contextCancelListBackend) List(ctx context.Context, rel string) ([]Entry, error) {
+	if rel == "." {
+		b.once.Do(func() { close(b.started) })
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return b.memBackend.List(ctx, rel)
 }
 
 type hugeSparseBackend struct {
