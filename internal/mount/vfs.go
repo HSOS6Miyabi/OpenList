@@ -1302,7 +1302,10 @@ func (v *VFS) materializeUnknownSize(rel string, dst *os.File) error {
 
 func isRangeNotSatisfiable(err error) bool {
 	var statusErr olnet.HttpStatusCodeError
-	return errors.As(err, &statusErr) && statusErr == http.StatusRequestedRangeNotSatisfiable
+	if errors.As(err, &statusErr) && statusErr == http.StatusRequestedRangeNotSatisfiable {
+		return true
+	}
+	return err != nil && httpStatusFromErrorText(err.Error()) == http.StatusRequestedRangeNotSatisfiable
 }
 
 // scanUnknownSize reads an unknown-size object to backend EOF, optionally

@@ -778,6 +778,9 @@ func TestMapBackendErrorHTTPStatusAndTextBoundaries(t *testing.T) {
 	}{
 		{"request failed: status=403 body=denied", os.ErrPermission},
 		{"request failed: status=404 body=missing", os.ErrNotExist},
+		{"request failed: status: 403.", os.ErrPermission},
+		{"request failed: status=404.", os.ErrNotExist},
+		{"request failed: status code: 404.", os.ErrNotExist},
 		{"upload file failed: 403 Forbidden", os.ErrPermission},
 		{"list failed: 404 Not Found", os.ErrNotExist},
 		{"operation failed: 405 Method Not Allowed", platformNotSupportedError()},
@@ -797,6 +800,9 @@ func TestMapBackendErrorHTTPStatusAndTextBoundaries(t *testing.T) {
 		"request failed, status: 500 Internal Server Error body: access denied",
 		"request failed: status: 500 Internal Server Error; upstream: code: 404",
 		"gateway error: status: 500; upstream status: 403 Forbidden",
+		"download failed: 500 Internal Server Error; upstream 404 Not Found",
+		"download failed: 500 Internal Server Error; upstream 403 Forbidden",
+		"open /mnt/403 Forbidden/file: no such file or directory",
 		"code: 404abc",
 	} {
 		if mapped := mapBackendError(errors.New(msg)); errors.Is(mapped, os.ErrPermission) {
@@ -809,9 +815,40 @@ func TestMapBackendErrorHTTPStatusAndTextBoundaries(t *testing.T) {
 	if mapped := mapBackendError(errors.New("open /mnt/barcode: 404.txt: permission denied")); !errors.Is(mapped, os.ErrPermission) {
 		t.Fatalf("barcode path misclassified: %v", mapped)
 	}
+	if mapped := mapBackendError(errors.New("open /mnt/404 Not Found/file: permission denied")); !errors.Is(mapped, os.ErrPermission) {
+		t.Fatalf("path with embedded status phrase masked permission: %v", mapped)
+	}
+	if mapped := mapBackendError(errors.New("open /mnt/403 Forbidden/file: no such file or directory")); errors.Is(mapped, os.ErrPermission) || !errors.Is(mapped, os.ErrNotExist) {
+		t.Fatalf("path with embedded 403 phrase = %v, want not-exist (not permission)", mapped)
+	}
+	if mapped := mapBackendError(errors.New("download failed: 500 Internal Server Error; upstream 404 Not Found")); errors.Is(mapped, os.ErrNotExist) || errors.Is(mapped, os.ErrPermission) {
+		t.Fatalf("outer 500 text overridden by upstream 404: %v", mapped)
+	}
 	gateway := fmt.Errorf("gateway failure: %w; upstream status: 403 Forbidden", olnet.HttpStatusCodeError(502))
-	if mapped := mapBackendError(gateway); !errors.Is(mapped, os.ErrPermission) {
-		t.Fatalf("unmapped structured 502 with embedded 403 = %v, want os.ErrPermission", mapped)
+	if mapped := mapBackendError(gateway); errors.Is(mapped, os.ErrPermission) {
+		t.Fatalf("outer structured 502 overridden by embedded 403: %v", mapped)
+	}
+	if mapped := mapBackendError(fmt.Errorf("gateway failure: %w: permission denied", olnet.HttpStatusCodeError(502))); errors.Is(mapped, os.ErrPermission) {
+		t.Fatalf("structured 502 with permission body text overridden: %v", mapped)
+	}
+	if mapped := mapBackendError(errors.New("open /mnt/404 Not Found.txt: permission denied")); !errors.Is(mapped, os.ErrPermission) {
+		t.Fatalf("path with status phrase and .txt suffix = %v, want os.ErrPermission", mapped)
+	}
+	if mapped := mapBackendError(errors.New("open /mnt/403 Forbidden/file: input/output error")); errors.Is(mapped, os.ErrPermission) {
+		t.Fatalf("path with 403 phrase and io error = %v, incorrectly permission", mapped)
+	}
+	urlCases := []struct {
+		msg  string
+		want error
+	}{
+		{"get size from url https://example.com/download?code=404 failed, status code: 403", os.ErrPermission},
+		{"get size from url https://example.com/download?status=404 failed, status code: 403", os.ErrPermission},
+		{"get size from url https://example.com/download?status=500 failed, status code: 404", os.ErrNotExist},
+	}
+	for _, tc := range urlCases {
+		if mapped := mapBackendError(errors.New(tc.msg)); !errors.Is(mapped, tc.want) {
+			t.Fatalf("mapBackendError(%q) = %v, want %v", tc.msg, mapped, tc.want)
+		}
 	}
 	if !isNotFoundBackendError(fmt.Errorf("probe: %w", olnet.HttpStatusCodeError(404))) ||
 		!isNotFoundBackendError(fmt.Errorf("probe: %w", olnet.HttpStatusCodeError(410))) {
@@ -819,5 +856,13 @@ func TestMapBackendErrorHTTPStatusAndTextBoundaries(t *testing.T) {
 	}
 	if isNotFoundBackendError(olnet.HttpStatusCodeError(403)) {
 		t.Fatal("structured 403 incorrectly recognized as not-found")
+	}
+	for _, msg := range []string{"unexpected status code: 416", "status: 416", "416 Range Not Satisfiable"} {
+		if !isRangeNotSatisfiable(errors.New(msg)) {
+			t.Fatalf("isRangeNotSatisfiable(%q) = false", msg)
+		}
+	}
+	if isRangeNotSatisfiable(errors.New("status: 403 Forbidden")) {
+		t.Fatal("403 incorrectly recognized as range-not-satisfiable")
 	}
 }

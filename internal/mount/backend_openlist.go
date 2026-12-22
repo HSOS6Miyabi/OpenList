@@ -261,8 +261,7 @@ func (b *OpenListBackend) OpenRange(ctx context.Context, rel string, offset, len
 		if rc != nil {
 			_ = rc.Close()
 		}
-		var statusErr olnet.HttpStatusCodeError
-		if size < 0 && errors.As(err, &statusErr) && statusErr == http.StatusRequestedRangeNotSatisfiable {
+		if size < 0 && isRangeNotSatisfiable(err) {
 			_ = link.Close()
 			return io.NopCloser(bytes.NewReader(nil)), nil
 		}
@@ -738,17 +737,43 @@ func mapBackendError(err error) error {
 		if mapped := mapHTTPStatusError(int(statusErr), err); mapped != nil {
 			return mapped
 		}
+		// A mapped outer HTTP status is authoritative; for an unmapped one
+		// keep the original error rather than letting response-body text
+		// override it, while still honoring explicit sentinel errors.
+		if errors.Is(err, os.ErrPermission) || errors.Is(err, errs.PermissionDenied) {
+			return fmt.Errorf("%w: %v", os.ErrPermission, err)
+		}
+		if errors.Is(err, os.ErrInvalid) {
+			return invalidOperation("%v", err)
+		}
+		return err
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return os.ErrNotExist
+	}
+	if errors.Is(err, os.ErrPermission) {
+		return fmt.Errorf("%w: %v", os.ErrPermission, err)
 	}
 	if code := httpStatusFromErrorText(err.Error()); code != 0 {
 		if mapped := mapHTTPStatusError(code, err); mapped != nil {
 			return mapped
 		}
+		if errorsIsPermission(err) {
+			return fmt.Errorf("%w: %v", os.ErrPermission, err)
+		}
+		if errors.Is(err, os.ErrInvalid) {
+			return invalidOperation("%v", err)
+		}
+		return err
 	}
 	if errorsIsPermission(err) {
 		return fmt.Errorf("%w: %v", os.ErrPermission, err)
 	}
 	if errors.Is(err, os.ErrInvalid) {
 		return invalidOperation("%v", err)
+	}
+	if strings.Contains(strings.ToLower(err.Error()), "no such file or directory") {
+		return os.ErrNotExist
 	}
 	return err
 }
@@ -798,7 +823,7 @@ func mapHTTPStatusError(code int, err error) error {
 // The earliest status-shaped token wins so an outer status is not overridden
 // by an upstream/body token later in the message.
 func httpStatusFromErrorText(text string) int {
-	msg := strings.ToLower(text)
+	msg := strings.ToLower(stripURLSpans(text))
 	bestPos, bestCode := len(msg)+1, 0
 	consider := func(pos, code int) {
 		if pos >= 0 && code >= 100 && code <= 599 && pos < bestPos {
@@ -813,17 +838,62 @@ func httpStatusFromErrorText(text string) int {
 		code int
 		text string
 	}{
+		{http.StatusBadRequest, "bad request"},
 		{http.StatusUnauthorized, "unauthorized"},
+		{http.StatusPaymentRequired, "payment required"},
 		{http.StatusForbidden, "forbidden"},
 		{http.StatusNotFound, "not found"},
 		{http.StatusMethodNotAllowed, "method not allowed"},
+		{http.StatusNotAcceptable, "not acceptable"},
+		{http.StatusRequestTimeout, "request timeout"},
+		{http.StatusConflict, "conflict"},
 		{http.StatusGone, "gone"},
+		{http.StatusRequestEntityTooLarge, "payload too large"},
+		{http.StatusUnsupportedMediaType, "unsupported media type"},
+		{http.StatusRequestedRangeNotSatisfiable, "range not satisfiable"},
+		{http.StatusUnprocessableEntity, "unprocessable entity"},
+		{http.StatusTooManyRequests, "too many requests"},
+		{http.StatusInternalServerError, "internal server error"},
 		{http.StatusNotImplemented, "not implemented"},
+		{http.StatusBadGateway, "bad gateway"},
+		{http.StatusServiceUnavailable, "service unavailable"},
+		{http.StatusGatewayTimeout, "gateway timeout"},
 	} {
 		pos, code := scanStatusPhrase(msg, phrase.code, phrase.text)
 		consider(pos, code)
 	}
 	return bestCode
+}
+
+func stripURLSpans(text string) string {
+	var out strings.Builder
+	for i := 0; i < len(text); {
+		next := -1
+		for _, scheme := range []string{"http://", "https://"} {
+			if j := strings.Index(text[i:], scheme); j >= 0 {
+				if next < 0 || i+j < next {
+					next = i + j
+				}
+			}
+		}
+		if next < 0 {
+			out.WriteString(text[i:])
+			break
+		}
+		out.WriteString(text[i:next])
+		j := next
+		for j < len(text) {
+			switch text[j] {
+			case ' ', '\t', '\n', '\r', ']', ')', '"', '\'':
+				goto urlDone
+			}
+			j++
+		}
+	urlDone:
+		out.WriteByte(' ')
+		i = j
+	}
+	return out.String()
 }
 
 func isStatusWordBoundary(ch byte) bool {
@@ -851,13 +921,9 @@ func scanStatusPrefix(msg, prefix string) (int, int) {
 			continue
 		}
 		k := j + 3
-		if k < len(msg) {
-			switch msg[k] {
-			case ' ', '\t', '\n', ',', ';', ')', '|', ':', '}':
-			default:
-				search = i + 1
-				continue
-			}
+		if k < len(msg) && !isStatusWordBoundary(msg[k]) {
+			search = i + 1
+			continue
 		}
 		return i, int(msg[j]-'0')*100 + int(msg[j+1]-'0')*10 + int(msg[j+2]-'0')
 	}
@@ -873,11 +939,32 @@ func scanStatusPhrase(msg string, code int, phrase string) (int, int) {
 		}
 		i += search
 		end := i + len(needle)
-		if (i == 0 || isStatusWordBoundary(msg[i-1])) &&
-			(end == len(msg) || isStatusWordBoundary(msg[end])) {
+		if (i == 0 || isStatusPhraseLeftBoundary(msg[i-1])) &&
+			isStatusPhraseRightBoundary(msg, end) {
 			return i, code
 		}
 		search = i + 1
 	}
 	return -1, 0
+}
+
+func isStatusPhraseLeftBoundary(ch byte) bool {
+	switch ch {
+	case ' ', '\t', '\n', ':', '=', '(', '[', '|', ';', ',':
+		return true
+	}
+	return false
+}
+
+func isStatusPhraseRightBoundary(msg string, end int) bool {
+	if end >= len(msg) {
+		return true
+	}
+	switch msg[end] {
+	case ' ', '\t', '\n', ',', ';', ')', ']', '}', ':', '|', '"', '\'':
+		return true
+	case '.':
+		return end+1 == len(msg) || msg[end+1] == ' ' || msg[end+1] == '\t' || msg[end+1] == '\n'
+	}
+	return false
 }
