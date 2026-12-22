@@ -155,6 +155,7 @@ type VFS struct {
 	closePendingFlush       map[*writeSession]error
 	closeBackendAttempted   bool
 	closeBackendErr         error
+	testCloseFlushTimeout   time.Duration
 }
 
 // NewVFS builds a portable filesystem over backend. opts must be the result
@@ -238,12 +239,12 @@ func (v *VFS) Close() error {
 		// Forced unmount should not discard a dirty staging file. Try to commit
 		// active write sessions before canceling the backend context.
 		v.writeMu.Lock()
-		flushCtx, cancelFlush := context.WithTimeout(context.WithoutCancel(v.ctx), 30*time.Second)
+		flushCtx, cancelFlush := context.WithTimeout(context.WithoutCancel(v.ctx), v.closeFlushTimeout())
 		defer cancelFlush()
 		for _, s := range v.writes {
 			err := s.syncContext(flushCtx)
 			if err != nil {
-				if flushCtx.Err() != nil {
+				if flushCtx.Err() != nil && !errors.Is(err, flushCtx.Err()) {
 					err = errors.Join(err, flushCtx.Err())
 				}
 				log.Errorf("mount: flushing %s during close failed: %v", s.rel, err)
@@ -332,7 +333,7 @@ func (v *VFS) retryClosePendingFlush(deferPending bool) error {
 	}
 	v.writeMu.Lock()
 	defer v.writeMu.Unlock()
-	flushCtx, cancelFlush := context.WithTimeout(context.WithoutCancel(v.ctx), 30*time.Second)
+	flushCtx, cancelFlush := context.WithTimeout(context.WithoutCancel(v.ctx), v.closeFlushTimeout())
 	defer cancelFlush()
 	var errs []error
 	for s := range v.closePendingFlush {
@@ -352,7 +353,7 @@ func (v *VFS) retryClosePendingFlush(deferPending bool) error {
 		s.mu.Unlock()
 		err := s.syncContext(flushCtx)
 		if err != nil {
-			if flushCtx.Err() != nil {
+			if flushCtx.Err() != nil && !errors.Is(err, flushCtx.Err()) {
 				err = errors.Join(err, flushCtx.Err())
 			}
 			s.mu.Lock()
@@ -394,6 +395,13 @@ func (v *VFS) retryClosePendingFlush(deferPending bool) error {
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func (v *VFS) closeFlushTimeout() time.Duration {
+	if v.testCloseFlushTimeout > 0 {
+		return v.testCloseFlushTimeout
+	}
+	return 30 * time.Second
 }
 
 func (v *VFS) retryCloseCleanupLocked() error {

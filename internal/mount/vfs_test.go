@@ -2398,6 +2398,55 @@ func TestVFSCloseRetryReportsMissingStaging(t *testing.T) {
 	}
 }
 
+func TestVFSCloseFlushTimeoutSharedRetryBudget(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	bb := &ctxBlockingBackend{memBackend: mb}
+	bb.block.Store(true)
+	v, err := NewVFS(bb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v.testCloseFlushTimeout = 120 * time.Millisecond
+	var handles []File
+	for i := 0; i < 6; i++ {
+		f, err := v.OpenFile(fmt.Sprintf("/slow-%d.txt", i), os.O_CREATE|os.O_RDWR, 0o666)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.Write([]byte("payload")); err != nil {
+			t.Fatal(err)
+		}
+		handles = append(handles, f)
+	}
+	start := time.Now()
+	if err := v.Close(); err == nil {
+		t.Fatal("first Close should time out")
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("first Close took %s, want one shared 120ms timeout budget", elapsed)
+	}
+	start = time.Now()
+	if err := v.Close(); err == nil {
+		t.Fatal("second Close should time out too")
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("second Close took %s, want one shared 120ms retry budget", elapsed)
+	}
+	bb.block.Store(false)
+	if err := v.Close(); err != nil {
+		t.Fatalf("Close after backend recovery: %v", err)
+	}
+	mb.mu.Lock()
+	uploaded := len(mb.files)
+	mb.mu.Unlock()
+	if uploaded != 6 {
+		t.Fatalf("uploaded %d/6 timed-out sessions after recovery", uploaded)
+	}
+	for _, f := range handles {
+		_ = f.Close()
+	}
+}
+
 func TestVFSRenameOverwriteKeepsOpenTargetHandlesUsable(t *testing.T) {
 	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
 	mb.files["src.txt"] = []byte("SOURCE")
@@ -3133,6 +3182,19 @@ func (b *closeAndUploadFailBackend) Close() error {
 	b.closeCalls++
 	b.mu.Unlock()
 	return b.closeErr
+}
+
+type ctxBlockingBackend struct {
+	*memBackend
+	block atomic.Bool
+}
+
+func (b *ctxBlockingBackend) Create(ctx context.Context, rel string, r io.Reader, size int64, modTime time.Time, overwrite bool) error {
+	if b.block.Load() {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return b.memBackend.Create(ctx, rel, r, size, modTime, overwrite)
 }
 
 type renameFaultBackend struct {
