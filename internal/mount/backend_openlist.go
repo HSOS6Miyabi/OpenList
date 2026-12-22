@@ -840,7 +840,7 @@ func scanStatusText(msg string) int {
 			bestPos, bestCode = pos, code
 		}
 	}
-	for _, prefix := range []string{"status:", "status=", "status ", "status code ", "statuscode:", "statuscode=", "status_code:", "status_code=", "status-code:", "status-code=", "code:", "code="} {
+	for _, prefix := range []string{"status:", "status=", "status ", "status is ", "status code ", "status code is ", "statuscode:", "statuscode=", "status_code:", "status_code=", "status-code:", "status-code=", "code:", "code="} {
 		pos, code := scanStatusPrefix(msg, prefix)
 		consider(pos, code)
 	}
@@ -1021,15 +1021,25 @@ func scanStatusPhrase(msg string, code int, phrase string) (int, int) {
 			continue
 		}
 		j := i + len(needle)
-		if j < len(msg) && (msg[j] == ':' || msg[j] == '-') {
-			j++
-		}
 		spaces := 0
-		for j < len(msg) && msg[j] == ' ' {
+		for j < len(msg) && (msg[j] == ' ' || msg[j] == '\t') {
 			j++
 			spaces++
 		}
-		if spaces == 0 || j+len(phrase) > len(msg) || msg[j:j+len(phrase)] != phrase {
+		hadSeparator := false
+		if j < len(msg) && (msg[j] == ':' || msg[j] == '-') {
+			j++
+			hadSeparator = true
+			for j < len(msg) && (msg[j] == ' ' || msg[j] == '\t') {
+				j++
+				spaces++
+			}
+		}
+		for j < len(msg) && (msg[j] == ' ' || msg[j] == '\t') {
+			j++
+			spaces++
+		}
+		if (!hadSeparator && spaces == 0) || j+len(phrase) > len(msg) || msg[j:j+len(phrase)] != phrase {
 			search = i + 1
 			continue
 		}
