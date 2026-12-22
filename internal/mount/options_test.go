@@ -1420,11 +1420,11 @@ func TestResolveCacheDirValidation(t *testing.T) {
 		},
 		{
 			name: "explicit empty dir with local auto is allowed", caps: optionsTestLocalCaps,
-			mode: CacheModeAuto, dir: "", wantMode: CacheModeOff, wantDir: "",
+			mode: CacheModeAuto, dir: "", wantMode: CacheModeOff, wantDir: os.TempDir(),
 		},
 		{
 			name: "explicit empty dir with cloud off is allowed", caps: optionsTestCloudCaps,
-			mode: CacheModeOff, dir: "", wantMode: CacheModeOff, wantDir: "",
+			mode: CacheModeOff, dir: "", wantMode: CacheModeOff, wantDir: os.TempDir(),
 		},
 		{
 			name: "explicit empty dir with local full is rejected", caps: optionsTestLocalCaps,
@@ -1463,7 +1463,7 @@ func TestResolveCacheDirValidation(t *testing.T) {
 				if tc.caps.Local {
 					optionsCheckEffective(t, "local empty dir", func() EffectiveOptions {
 						w := optionsLocalWant()
-						w.CacheDir = ""
+						w.CacheDir = os.TempDir()
 						return w
 					}(), got)
 				} else {
