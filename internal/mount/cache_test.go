@@ -1799,6 +1799,63 @@ func TestRangeCacheEvictionDropsEmptyKeyState(t *testing.T) {
 	}
 }
 
+func TestRangeCacheFailedDeletionKeepsBudgetAccountingAndRetries(t *testing.T) {
+	const block = int64(16)
+	content := rcTestContent(2 * int(block))
+	c, _ := newRCTestCache(t, block, block, 0)
+	src := newRCTestSource(content)
+	rcTestMustRead(t, c, "first", block, 0, int(block), src.fetch, 0)
+	c.mu.Lock()
+	pathA := c.keys[rangeCacheKeyHash("first")].blocks[0].path
+	c.mu.Unlock()
+
+	failOnce := &atomic.Bool{}
+	failOnce.Store(true)
+	origRemove := c.removeFile
+	c.removeFile = func(p string) error {
+		if p == pathA && failOnce.CompareAndSwap(true, false) {
+			return errors.New("injected delete failure")
+		}
+		return origRemove(p)
+	}
+	// Admitting the second block evicts the first; its delete fails, so the
+	// orphan bytes remain accounted in addition to the newly cached block.
+	rcTestMustRead(t, c, "second", block, 0, int(block), src.fetch, 0)
+	c.mu.Lock()
+	total, orphan, entries := c.totalSize, c.orphanSize, 0
+	for _, ks := range c.keys {
+		entries += len(ks.blocks)
+	}
+	removedFailed := c.removed[pathA].failed
+	c.mu.Unlock()
+	if total != block || entries != 1 || orphan != block || !removedFailed {
+		t.Fatalf("after failed eviction deletion: total=%d entries=%d orphan=%d removedFailed=%v", total, entries, orphan, removedFailed)
+	}
+	if _, err := os.Stat(pathA); err != nil {
+		t.Fatalf("injected failed delete removed the file anyway: %v", err)
+	}
+	// The next read retries the orphan removal; once it succeeds the budget and
+	// disk usage agree again without another fetch (the second block is cached).
+	callsBefore := src.callCount()
+	rcTestMustRead(t, c, "second", block, 0, int(block), src.fetch, 0)
+	c.mu.Lock()
+	total, orphan, entries = c.totalSize, c.orphanSize, 0
+	for _, ks := range c.keys {
+		entries += len(ks.blocks)
+	}
+	_, stillTracked := c.removed[pathA]
+	c.mu.Unlock()
+	if total != block || orphan != 0 || entries != 1 || stillTracked {
+		t.Fatalf("after orphan retry: total=%d entries=%d orphan=%d stillTracked=%v", total, entries, orphan, stillTracked)
+	}
+	if got := src.callCount(); got != callsBefore {
+		t.Fatalf("cached second block was refetched during orphan retry: calls %d -> %d", callsBefore, got)
+	}
+	if _, err := os.Stat(pathA); !os.IsNotExist(err) {
+		t.Fatalf("orphan file still exists after successful retry: %v", err)
+	}
+}
+
 func TestRangeCacheMaxAgeZeroNeverExpires(t *testing.T) {
 	const block = int64(16)
 	content := rcTestContent(2 * int(block))

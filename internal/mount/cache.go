@@ -13,6 +13,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	log "github.com/sirupsen/logrus"
 )
 
 // The range cache is a sparse, on-disk block cache for remote range reads.
@@ -98,6 +100,17 @@ type rangeCache struct {
 	inflight  map[rangeFlightID]*rangeBlockFlight
 	totalSize int64
 	nextGen   uint64
+	// removed tracks block files that were unlinked from the indexes but not
+	// yet successfully deleted from disk. orphanSize is the on-disk bytes of
+	// failed removals and counts against maxSize until a retry succeeds.
+	removeFile func(string) error
+	removed    map[string]removedCacheFile
+	orphanSize int64
+}
+
+type removedCacheFile struct {
+	size   int64
+	failed bool
 }
 
 // rangeFetchFunc fetches length bytes at offset. The returned reader is
@@ -223,6 +236,8 @@ func newRangeCache(dir string, blockSize, maxSize int64, maxAge time.Duration) (
 		lru:        list.New(),
 		expOrder:   list.New(),
 		inflight:   make(map[rangeFlightID]*rangeBlockFlight),
+		removed:    make(map[string]removedCacheFile),
+		removeFile: os.Remove,
 		nextGen:    1,
 	}
 	c.wg.Add(rangeCachePrefetchWorkers)
@@ -305,6 +320,9 @@ func (c *rangeCache) ReadAt(ctx context.Context, key string, size, off int64, ds
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
+	// Retry any block files whose earlier deletion failed before starting a
+	// new read; successful cleanup frees both disk space and orphanSize.
+	c.retryOrphans()
 
 	hash := rangeCacheKeyHash(key)
 	// Apply a pending size change (including a truncation to zero) before
@@ -421,6 +439,11 @@ func (c *rangeCache) Close() error {
 		c.readWG.Wait()
 		if err := os.RemoveAll(c.dir); err != nil {
 			c.closeErr = fmt.Errorf("mount: range cache: remove session directory: %w", err)
+		} else {
+			c.mu.Lock()
+			clear(c.removed)
+			c.orphanSize = 0
+			c.mu.Unlock()
 		}
 	})
 	return c.closeErr
@@ -487,6 +510,9 @@ func (c *rangeCache) removeEntryLocked(e *rangeBlockEntry) string {
 		c.expOrder.Remove(e.expElem)
 		e.expElem = nil
 	}
+	if e.path != "" {
+		c.removed[e.path] = removedCacheFile{size: e.length}
+	}
 	c.totalSize -= e.length
 	if e.pins == 0 {
 		return e.path
@@ -494,14 +520,66 @@ func (c *rangeCache) removeEntryLocked(e *rangeBlockEntry) string {
 	return ""
 }
 
-// removePaths removes files whose entries have already been unlinked. Removal
-// is best effort: Close removes the whole session directory afterwards and a
-// missing file is not an error.
+// removePaths removes files whose entries have already been unlinked and
+// retries files whose earlier removal failed. A failed delete remains counted
+// in orphanSize (and therefore against maxSize) until a later retry or Close
+// removes the session directory.
 func (c *rangeCache) removePaths(paths []string) {
+	retry := make([]string, 0, len(paths))
+	seen := make(map[string]bool, len(paths))
 	for _, p := range paths {
-		if p != "" {
-			_ = os.Remove(p)
+		if p != "" && !seen[p] {
+			seen[p] = true
+			retry = append(retry, p)
 		}
+	}
+	c.mu.Lock()
+	for p, info := range c.removed {
+		if info.failed && !seen[p] {
+			seen[p] = true
+			retry = append(retry, p)
+		}
+	}
+	c.mu.Unlock()
+	removeFile := c.removeFile
+	if removeFile == nil {
+		removeFile = os.Remove
+	}
+	for _, p := range retry {
+		err := removeFile(p)
+		if err == nil || errors.Is(err, os.ErrNotExist) {
+			c.mu.Lock()
+			if info, ok := c.removed[p]; ok {
+				delete(c.removed, p)
+				if info.failed {
+					c.orphanSize -= info.size
+					if c.orphanSize < 0 {
+						c.orphanSize = 0
+					}
+				}
+			}
+			c.mu.Unlock()
+			continue
+		}
+		c.mu.Lock()
+		if info, ok := c.removed[p]; ok && !info.failed {
+			info.failed = true
+			c.removed[p] = info
+			c.orphanSize += info.size
+		}
+		c.mu.Unlock()
+		log.Warnf("mount: range cache: remove cached block %s: %v", p, err)
+	}
+}
+
+// retryOrphans retries deletions of block files that previously failed to
+// unlink, freeing their orphanSize accounting when the filesystem recovers.
+func (c *rangeCache) retryOrphans() {
+	c.mu.Lock()
+	hasOrphans := c.orphanSize > 0
+	c.mu.Unlock()
+	if hasOrphans {
+		c.removePaths(nil)
 	}
 }
 
@@ -538,7 +616,7 @@ func (c *rangeCache) evictForLocked(need int64) (paths []string, emptied []*rang
 	if c.maxSize <= 0 {
 		return nil, nil
 	}
-	for c.totalSize+need > c.maxSize {
+	for c.totalSize+c.orphanSize+need > c.maxSize {
 		var victim *rangeBlockEntry
 		for f := c.lru.Front(); f != nil; f = f.Next() {
 			e := f.Value.(*rangeBlockEntry)
@@ -714,7 +792,7 @@ func (c *rangeCache) unpinEntry(e *rangeBlockEntry) {
 	}
 	c.mu.Unlock()
 	if path != "" {
-		_ = os.Remove(path)
+		c.removePaths([]string{path})
 	}
 }
 
@@ -780,6 +858,9 @@ func (c *rangeCache) commitBlock(fl *rangeBlockFlight, data []byte) {
 	if int64(len(data)) != fl.want || fl.want <= 0 {
 		return
 	}
+	// A transient delete failure may have left orphan files counted against
+	// the budget; try to reclaim them before deciding this block cannot fit.
+	c.retryOrphans()
 	// Cheap pre-check before allocating and writing a block that may already
 	// be stale.
 	c.mu.Lock()
@@ -853,7 +934,7 @@ func (c *rangeCache) commitBlock(fl *rangeBlockFlight, data []byte) {
 		p, e := c.evictForLocked(fl.want)
 		paths = append(paths, p...)
 		emptied = append(emptied, e...)
-		if c.totalSize+fl.want > c.maxSize {
+		if c.totalSize+c.orphanSize+fl.want > c.maxSize {
 			// Pinned blocks occupy the remaining budget; skip caching this
 			// block instead of exceeding maxSize or evicting a pinned block.
 			pruneEmptied(true)
