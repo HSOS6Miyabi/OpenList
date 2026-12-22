@@ -3089,6 +3089,12 @@ func TestRangeCacheStartupReapsStaleSessionsButKeepsLive(t *testing.T) {
 	if err := os.WriteFile(orphanLease, []byte(fmt.Sprintf("%d", os.Getpid())), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	legacyTime := time.Now().Add(-time.Minute)
+	for _, path := range []string{oldLease, orphanLease} {
+		if err := os.Chtimes(path, legacyTime, legacyTime); err != nil {
+			t.Fatal(err)
+		}
+	}
 	other, err := newRangeCache(root, 16, 64, 0)
 	if err != nil {
 		t.Fatal(err)
