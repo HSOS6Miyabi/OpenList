@@ -8,10 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 )
 
-func platformNotSupportedError() error { return syscall.ENOTSUP }
+func platformNotSupportedError() error { return errors.New("operation not supported on this platform") }
 
 // ValidateMountSettings performs the platform-independent part of mount-point
 // validation on non-Windows hosts (dry-run is still allowed there). It mirrors
