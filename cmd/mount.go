@@ -372,7 +372,8 @@ func runMount(cmd *cobra.Command, args []string) error {
 // non-directory existing ancestors) before a dry-run reports success. It does
 // not create directories; real startup creates missing ones as needed.
 func validateMountCacheDir(path string) error {
-	if strings.TrimSpace(path) == "" {
+	path = strings.TrimSpace(path)
+	if path == "" {
 		return nil
 	}
 	cur := filepath.Clean(path)

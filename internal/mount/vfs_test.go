@@ -1085,6 +1085,59 @@ func (b *blockingListBackend) List(ctx context.Context, rel string) ([]Entry, er
 	return entries, err
 }
 
+type blockingFirstListBackend struct {
+	*memBackend
+	mu      sync.Mutex
+	blocked bool
+	started chan struct{}
+	release chan struct{}
+}
+
+type blockingFirstStatEmptyListBackend struct {
+	*memBackend
+	mu       sync.Mutex
+	blocked  bool
+	blockRel string
+	started  chan struct{}
+	release  chan struct{}
+}
+
+func (b *blockingFirstStatEmptyListBackend) List(ctx context.Context, rel string) ([]Entry, error) {
+	return nil, nil
+}
+
+func (b *blockingFirstStatEmptyListBackend) Stat(ctx context.Context, rel string) (Entry, error) {
+	e, err := b.memBackend.Stat(ctx, rel)
+	if rel == b.blockRel {
+		b.mu.Lock()
+		block := !b.blocked
+		if block {
+			b.blocked = true
+		}
+		b.mu.Unlock()
+		if block {
+			close(b.started)
+			<-b.release
+		}
+	}
+	return e, err
+}
+
+func (b *blockingFirstListBackend) List(ctx context.Context, rel string) ([]Entry, error) {
+	entries, err := b.memBackend.List(ctx, rel)
+	b.mu.Lock()
+	block := !b.blocked
+	if block {
+		b.blocked = true
+	}
+	b.mu.Unlock()
+	if block {
+		close(b.started)
+		<-b.release
+	}
+	return entries, err
+}
+
 type blockingListBeforeBackend struct {
 	*memBackend
 	once     sync.Once
@@ -1130,6 +1183,60 @@ func TestVFSInFlightListDoesNotRepopulateAfterInvalidation(t *testing.T) {
 	}
 	if _, err := v.Stat("/gone.txt"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("stat after invalidation returned %v; stale in-flight listing was cached", err)
+	}
+}
+
+func TestVFSLookupDoesNotJoinPreMutationSingleflight(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["a"] = []byte("OLD")
+	bb := &blockingFirstStatEmptyListBackend{memBackend: mb, blockRel: "a", started: make(chan struct{}), release: make(chan struct{})}
+	v, err := NewVFS(bb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	type lookupOutcome struct {
+		actual string
+		err    error
+	}
+	oldLookup := make(chan lookupOutcome, 1)
+	go func() {
+		actual, _, err := v.lookup(v.ctx, "a")
+		oldLookup <- lookupOutcome{actual: actual, err: err}
+	}()
+	select {
+	case <-bb.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("pre-mutation lookup did not reach backend listing")
+	}
+	// Mutate the namespace while the old lookup is blocked after taking its
+	// backend listing snapshot.
+	mb.mu.Lock()
+	mb.files["b"] = mb.files["a"]
+	delete(mb.files, "a")
+	mb.mu.Unlock()
+	v.clearMeta()
+	newLookup := make(chan error, 1)
+	go func() {
+		_, _, err := v.lookup(v.ctx, "a")
+		newLookup <- err
+	}()
+	joinedStale := false
+	select {
+	case err := <-newLookup:
+		if !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("post-mutation lookup returned %v, want ErrNotExist", err)
+		}
+	case <-time.After(2 * time.Second):
+		joinedStale = true
+	}
+	close(bb.release)
+	if joinedStale {
+		t.Fatal("post-mutation lookup joined the pre-mutation singleflight")
+	}
+	old := <-oldLookup
+	if old.err != nil || old.actual != "a" {
+		t.Fatalf("pre-mutation lookup result = %q, %v; want stale a success", old.actual, old.err)
 	}
 }
 
@@ -3190,6 +3297,122 @@ func TestVFSUnknownSizeFullCacheInvalidatesOnReplacement(t *testing.T) {
 	}
 	if got, err := io.ReadAll(reader); err != nil || string(got) != "XYZ" {
 		t.Fatalf("existing reader after truncation = %q, err=%v; want XYZ", got, err)
+	}
+}
+
+type countingRangeBackend struct {
+	Backend
+	mu      sync.Mutex
+	offsets []int64
+}
+
+func (b *countingRangeBackend) OpenRange(ctx context.Context, rel string, offset, length int64) (io.ReadCloser, error) {
+	b.mu.Lock()
+	b.offsets = append(b.offsets, offset)
+	b.mu.Unlock()
+	return b.Backend.OpenRange(ctx, rel, offset, length)
+}
+
+func (b *countingRangeBackend) fetchCount() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.offsets)
+}
+
+func TestVFSUnknownSizeCacheReusedAcrossHandles(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["shared.bin"] = []byte("AAAAAAAA")
+	cb := &countingRangeBackend{Backend: &unknownSizeBackend{memBackend: mb}}
+	eff := testEffective(CacheModeFull, t.TempDir())
+	eff.ReadChunkSize = 4
+	eff.ReadAhead = 0
+	eff.AttrTimeout = 0
+	eff.DirCacheTime = 0
+	v, err := NewVFS(cb, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	readBlock := func(f File) string {
+		t.Helper()
+		buf := make([]byte, 4)
+		if n, err := f.ReadAt(buf, 0); err != nil || n != 4 {
+			t.Fatalf("ReadAt = %d, %v", n, err)
+		}
+		return string(buf)
+	}
+	a, err := v.OpenFile("/shared.bin", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	if got := readBlock(a); got != "AAAA" {
+		t.Fatalf("first read = %q", got)
+	}
+	if got := readBlock(a); got != "AAAA" {
+		t.Fatalf("cached read = %q", got)
+	}
+	if n := cb.fetchCount(); n != 1 {
+		t.Fatalf("backend fetches after cached read = %d, want 1", n)
+	}
+	b, err := v.OpenFile("/shared.bin", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if got := readBlock(b); got != "AAAA" {
+		t.Fatalf("second handle read = %q", got)
+	}
+	if n := cb.fetchCount(); n != 1 {
+		t.Fatalf("opening unchanged second handle invalidated cache: fetches=%d, want 1", n)
+	}
+	mb.mu.Lock()
+	mb.files["shared.bin"] = []byte("BBBBBBBBBBBB")
+	mb.mu.Unlock()
+	c, err := v.OpenFile("/shared.bin", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if got := readBlock(c); got != "BBBB" {
+		t.Fatalf("read after replacement = %q, want BBBB", got)
+	}
+	if n := cb.fetchCount(); n != 2 {
+		t.Fatalf("fetches after replacement = %d, want 2 (one refetch)", n)
+	}
+}
+
+func TestVFSUnknownSizeReadAheadDoesNotProbePastEOF(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["short.bin"] = []byte("ABCDEF")
+	cb := &countingRangeBackend{Backend: &unknownSizeBackend{memBackend: mb}}
+	eff := testEffective(CacheModeFull, t.TempDir())
+	eff.ReadChunkSize = 4
+	eff.ReadAhead = 12
+	v, err := NewVFS(cb, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	f, err := v.OpenFile("/short.bin", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	buf := make([]byte, 2)
+	if _, err := f.ReadAt(buf, 0); err != nil || string(buf) != "AB" {
+		t.Fatalf("first read = %q, %v", buf, err)
+	}
+	if _, err := f.ReadAt(buf, 2); err != nil || string(buf) != "CD" {
+		t.Fatalf("second read = %q, %v", buf, err)
+	}
+	cb.mu.Lock()
+	offsets := append([]int64(nil), cb.offsets...)
+	cb.mu.Unlock()
+	for _, off := range offsets {
+		if off >= int64(len("ABCDEF")) {
+			t.Fatalf("unknown-size read-ahead fetched past EOF at offset %d; all=%v", off, offsets)
+		}
 	}
 }
 

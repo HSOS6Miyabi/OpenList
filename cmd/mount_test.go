@@ -66,6 +66,9 @@ func TestValidateMountCacheDir(t *testing.T) {
 	if err := validateMountCacheDir(dir); err != nil {
 		t.Fatalf("existing directory rejected: %v", err)
 	}
+	if err := validateMountCacheDir("  " + dir + "  "); err != nil {
+		t.Fatalf("cache directory with surrounding whitespace rejected: %v", err)
+	}
 	if err := validateMountCacheDir(filepath.Join(dir, "missing", "cache")); err != nil {
 		t.Fatalf("missing cache path with directory parent rejected: %v", err)
 	}
