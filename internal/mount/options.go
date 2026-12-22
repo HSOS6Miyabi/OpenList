@@ -235,10 +235,6 @@ func normalizeVolumeName(name string) string {
 // validateScalarValues checks value-level constraints that do not depend on
 // the backend capabilities or on the automatic profile.
 func (o Options) validateScalarValues(mode CacheMode) error {
-	return o.validateScalarValuesWithEmptyCacheDir(mode, false)
-}
-
-func (o Options) validateScalarValuesWithEmptyCacheDir(mode CacheMode, allowEmptyCacheDir bool) error {
 	if o.CacheMaxSize < 0 {
 		return optErrorf("vfs-cache-max-size must not be negative (got %d bytes)", o.CacheMaxSize)
 	}
@@ -269,17 +265,12 @@ func (o Options) validateScalarValuesWithEmptyCacheDir(mode CacheMode, allowEmpt
 	if strings.ContainsRune(o.VolumeName, '\x00') {
 		return optErrorf("volname must not contain NUL characters")
 	}
-	// An empty cache directory is unusable when disk caching is definitely
-	// enabled. Auto mode is resolved later, and off mode never needs a
-	// directory.
-	if !allowEmptyCacheDir && o.isExplicit("vfs-cache-dir") && strings.TrimSpace(o.CacheDir) == "" &&
-		mode != CacheModeAuto && mode != CacheModeOff {
-		// Full mode always needs the directory. Minimal/writes depend on
-		// backend capabilities (streaming vs range, read-only), so Resolve
-		// performs their empty-directory validation.
-		if mode == CacheModeFull {
-			return optErrorf("vfs-cache-dir must not be empty with vfs-cache-mode=%s", mode)
-		}
+	// Full mode always needs a cache directory. Minimal/writes depend on
+	// backend capabilities (streaming vs range, read-only), so Resolve
+	// performs their empty-directory validation; writable off falls back to
+	// the default directory there.
+	if o.isExplicit("vfs-cache-dir") && strings.TrimSpace(o.CacheDir) == "" && mode == CacheModeFull {
+		return optErrorf("vfs-cache-dir must not be empty with vfs-cache-mode=%s", mode)
 	}
 	return nil
 }
@@ -412,9 +403,7 @@ func (o Options) Resolve(caps Capabilities) (EffectiveOptions, error) {
 	usesRangeCache := effectiveMode == CacheModeFull ||
 		((effectiveMode == CacheModeMinimal || effectiveMode == CacheModeWrites) &&
 			(caps.StreamingOnly || !caps.RangeReads))
-	allowEmptyCacheDir := readOnly && !usesRangeCache &&
-		(effectiveMode == CacheModeMinimal || effectiveMode == CacheModeWrites)
-	if err := o.validateScalarValuesWithEmptyCacheDir(mode, allowEmptyCacheDir); err != nil {
+	if err := o.validateScalarValues(mode); err != nil {
 		return EffectiveOptions{}, err
 	}
 
