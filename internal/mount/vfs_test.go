@@ -562,6 +562,21 @@ func TestVFSInvalidOperationErrorsWrapErrInvalid(t *testing.T) {
 	checkInvalid("ReadAt on directory", rerr)
 	_, rerr = dir.Write(buf)
 	checkInvalid("Write on directory", rerr)
+	_, rerr = dir.WriteAt(buf, 0)
+	checkInvalid("WriteAt on directory", rerr)
+	if !strings.Contains(rerr.Error(), "write on directory") {
+		t.Fatalf("WriteAt on directory message = %q, want write on directory", rerr)
+	}
+	_, rerr = dir.Append(buf)
+	checkInvalid("Append on directory", rerr)
+	if !strings.Contains(rerr.Error(), "append on directory") {
+		t.Fatalf("Append on directory message = %q, want append on directory", rerr)
+	}
+	_, rerr = dir.ConstrainedWriteAt(buf, 0)
+	checkInvalid("ConstrainedWriteAt on directory", rerr)
+	if !strings.Contains(rerr.Error(), "write on directory") {
+		t.Fatalf("ConstrainedWriteAt on directory message = %q, want write on directory", rerr)
+	}
 	checkInvalid("Truncate on directory", dir.Truncate(0))
 	_ = dir.Close()
 	b.files["file"] = []byte("x")
@@ -612,6 +627,61 @@ func TestVFSReadAtNegativeOffsetInvalidWithSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestVFSAppendAdvancesHandleOffset(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	v, err := NewVFS(mb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	f, err := v.OpenFile("/append.log", os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o666)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write([]byte("ab")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Append([]byte("cd")); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 4)
+	if n, err := f.Read(buf); n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("Read after Append = %d, %q, %v; want 0, empty, io.EOF at advanced offset", n, buf[:n], err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	mb.mu.Lock()
+	data := string(mb.files["append.log"])
+	mb.mu.Unlock()
+	if data != "abcd" {
+		t.Fatalf("backend append data = %q, want abcd", data)
+	}
+}
+
+func TestVFSReadAtEOFWithNearMaxOffset(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["huge"] = []byte("x")
+	hb := &hugeSparseBackend{memBackend: mb, huge: "huge"}
+	v, err := NewVFS(hb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	f, err := v.OpenFile("/huge", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 2)
+	n, err := f.ReadAt(buf, math.MaxInt64-1)
+	if n != 1 || buf[0] != 'Z' || !errors.Is(err, io.EOF) {
+		t.Fatalf("ReadAt near MaxInt64 = n=%d data=%q err=%v; want 1, Z, io.EOF", n, buf[:n], err)
+	}
+	if err := f.Close(); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -2123,6 +2193,61 @@ func TestVFSRegularReadAndWriteOpenAfterCloseReturnErrClosed(t *testing.T) {
 	}
 }
 
+func TestVFSWriteOpenAfterCloseMapsContextCanceledToErrClosed(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["victim"] = []byte("data")
+	cb := &contextAwareBackend{memBackend: mb}
+	eff := testEffective(CacheModeOff, t.TempDir())
+	v, err := NewVFS(cb, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	v.testHookBeforeWriteSession = func() {
+		close(entered)
+		<-release
+	}
+	type openResult struct {
+		f   File
+		err error
+	}
+	openDone := make(chan openResult, 1)
+	go func() {
+		f, err := v.OpenFile("/victim", os.O_RDWR, 0)
+		openDone <- openResult{f: f, err: err}
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("write open did not reach session creation hook")
+	}
+	if err := v.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	close(release)
+	res := <-openDone
+	if res.err == nil || !errors.Is(res.err, os.ErrClosed) || res.f != nil {
+		if res.f != nil {
+			_ = res.f.Close()
+		}
+		t.Fatalf("OpenFile after Close with canceled backend = (%v, %v), want (nil, os.ErrClosed)", res.f, res.err)
+	}
+	v.writeMu.Lock()
+	writeSessions := len(v.writes)
+	v.writeMu.Unlock()
+	if writeSessions != 0 {
+		t.Fatalf("write sessions after post-Close open: %d", writeSessions)
+	}
+	entries, err := os.ReadDir(stdpath.Join(eff.CacheDir, "openlist-vfs-writes"))
+	if err != nil {
+		t.Fatalf("staging directory: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("staging leftovers after context-canceled open: %v", entries)
+	}
+}
+
 func TestWriteSessionSyncCleanRetiredIsNoop(t *testing.T) {
 	clean := &writeSession{}
 	if err := clean.sync(); err != nil {
@@ -2259,6 +2384,49 @@ type blockingAliasCleanupBackend struct {
 	release chan struct{}
 	mu      sync.Mutex
 	removed string
+}
+
+type contextAwareBackend struct {
+	*memBackend
+}
+
+func (b *contextAwareBackend) OpenRange(ctx context.Context, rel string, offset, length int64) (io.ReadCloser, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return b.memBackend.OpenRange(ctx, rel, offset, length)
+}
+
+type hugeSparseBackend struct {
+	*memBackend
+	huge string
+}
+
+func (b *hugeSparseBackend) Stat(ctx context.Context, rel string) (Entry, error) {
+	e, err := b.memBackend.Stat(ctx, rel)
+	if err == nil && rel == b.huge {
+		e.Size = math.MaxInt64
+	}
+	return e, err
+}
+
+func (b *hugeSparseBackend) List(ctx context.Context, rel string) ([]Entry, error) {
+	entries, err := b.memBackend.List(ctx, rel)
+	if err == nil {
+		for i := range entries {
+			if entries[i].Name == stdpath.Base(b.huge) && rel == "." {
+				entries[i].Size = math.MaxInt64
+			}
+		}
+	}
+	return entries, err
+}
+
+func (b *hugeSparseBackend) OpenRange(ctx context.Context, rel string, offset, length int64) (io.ReadCloser, error) {
+	if rel == b.huge {
+		return io.NopCloser(bytes.NewReader([]byte("Z"))), nil
+	}
+	return b.memBackend.OpenRange(ctx, rel, offset, length)
 }
 
 func (b *blockingAliasCleanupBackend) Remove(ctx context.Context, rel string) error {

@@ -1173,6 +1173,10 @@ func (v *VFS) acquireWrite(req writeOpenRequest) (*writeSession, error) {
 				v.writes[rel] = s
 				v.publishWriteViewLocked()
 			}
+		} else if v.closed.Load() {
+			// A concurrent Close canceled the backend context while
+			// materializing; report closure rather than context.Canceled.
+			err = os.ErrClosed
 		}
 		close(p.done)
 		v.writeMu.Unlock()
@@ -2211,7 +2215,7 @@ func (f *vfsFile) ReadAt(p []byte, off int64) (int, error) {
 		return 0, invalidOperation("mount: negative read offset %d", off)
 	}
 	n, err := f.readAtLocked(p, off)
-	if err == nil && f.session == nil && f.entry.Size >= 0 && off+int64(len(p)) > f.entry.Size && n < len(p) {
+	if err == nil && f.session == nil && f.entry.Size >= 0 && n < len(p) && int64(len(p)) > f.entry.Size-off {
 		err = io.EOF
 	}
 	return n, err
@@ -2453,7 +2457,10 @@ func (f *vfsFile) Append(p []byte) (int, error) {
 	if !f.allowWrite || f.session == nil {
 		return 0, os.ErrPermission
 	}
-	n, _, err := f.writeAtSession(p, 0, true)
+	n, usedOff, err := f.writeAtSession(p, 0, true)
+	if n > 0 {
+		f.off = usedOff + int64(n)
+	}
 	return n, err
 }
 
