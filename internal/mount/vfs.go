@@ -2922,6 +2922,17 @@ func (v *VFS) Rename(source, target string) error {
 	// Rename(old, "FOO") would create a new FOO and leave foo in place, so
 	// back the resolved alias target up first and remove it after success.
 	aliasTarget := targetExists && targetActual != newRel && targetActual != oldActual
+	if aliasTarget {
+		if _, serr := v.backend.Stat(v.ctx, targetActual); errors.Is(serr, os.ErrNotExist) {
+			// The alias target exists only in the write overlay; the normal
+			// target-session discard below replaces it, so there is nothing
+			// to back up in the backend.
+			aliasTarget = false
+		} else if serr != nil {
+			v.writeMu.Unlock()
+			return mapBackendError(serr)
+		}
+	}
 	var aliasBackup string
 	if aliasTarget {
 		backupRel, bkErr := v.uniqueRenameBackupRel(v.ctx, targetActual)
@@ -2947,8 +2958,20 @@ func (v *VFS) Rename(source, target string) error {
 			restoreErr := v.backend.Rename(restoreCtx, aliasBackup, targetActual)
 			cancelRestore()
 			if restoreErr != nil {
+				var restoreCleanup *renameCleanupError
+				if errors.As(restoreErr, &restoreCleanup) {
+					v.invalidateSubtree(targetActual)
+					v.invalidateSubtree(aliasBackup)
+					v.invalidateSubtree(newRel)
+					v.writeMu.Unlock()
+					return fmt.Errorf("rename %s -> %s: %w (restore case-alias target completed with cleanup error: %w)", oldActual, newRel, mapBackendError(renameErr), restoreCleanup.Err)
+				}
+				v.invalidateSubtree(oldActual)
+				v.invalidateSubtree(newRel)
+				v.invalidateSubtree(targetActual)
+				v.invalidateSubtree(aliasBackup)
 				v.writeMu.Unlock()
-				return fmt.Errorf("rename %s -> %s: %w (restore case-alias target failed; backup retained at %s: %v)", oldActual, newRel, mapBackendError(renameErr), aliasBackup, mapBackendError(restoreErr))
+				return fmt.Errorf("rename %s -> %s: %w (restore case-alias target failed; backup retained at %s: %w)", oldActual, newRel, mapBackendError(renameErr), aliasBackup, mapBackendError(restoreErr))
 			}
 		}
 		v.writeMu.Unlock()
@@ -3016,6 +3039,9 @@ func (v *VFS) uniqueRenameBackupRel(ctx context.Context, target string) (string,
 	for i := 0; i < 32; i++ {
 		name := fmt.Sprintf(".openlist-rename-%s-%d-%d", short, time.Now().UnixNano(), i)
 		rel := relFromParts(parent, name)
+		if v.writes[rel] != nil || len(v.sessionsUnderLocked(rel)) > 0 {
+			continue
+		}
 		if _, err := v.backend.Stat(ctx, rel); errors.Is(err, os.ErrNotExist) {
 			return rel, nil
 		} else if err != nil {
