@@ -12,7 +12,6 @@ import (
 	"syscall"
 	"time"
 	"unicode"
-	"unicode/utf16"
 	"unsafe"
 
 	"github.com/winfsp/go-winfsp"
@@ -208,7 +207,7 @@ func mountWinFSP(fs *VFS, settings MountSettings) (*winFSPHandle, error) {
 	// BehaviourSetVolumeLabel implementation only writes the in-memory label,
 	// so call it once with the freshly created FileSystemRef. This is what
 	// Windows reports as VolumeName / DriveInfo.VolumeLabel.
-	if label := winFSPVolumeLabel(settings.VolumeName); label != "" {
+	if label := WinFSPVolumeLabel(settings.VolumeName); label != "" {
 		if setter, ok := behaviour.(winfsp.BehaviourSetVolumeLabel); ok {
 			if err := setter.SetVolumeLabel(&fspFS.FileSystemRef, label, &winfsp.FSP_FSCTL_VOLUME_INFO{}); err != nil {
 				labelErr := fmt.Errorf("mount: set WinFsp volume label %q: %w", label, err)
@@ -363,31 +362,6 @@ func winFSPNetworkPrefix(volumeName, driveLetter string) string {
 		letter = "X"
 	}
 	return `\` + winFSPNetworkProvider + `\` + share + `-` + letter
-}
-
-// winFSPVolumeLabel prepares settings.VolumeName for the gofs label setter.
-// NTFS volume labels are limited to 32 UTF-16 code units; gofs copies the
-// label including its terminating NUL into a 32-unit buffer, so 31 units are
-// kept here.
-func winFSPVolumeLabel(name string) string {
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return ""
-	}
-	var out []rune
-	units := 0
-	for _, r := range name {
-		n := utf16.RuneLen(r)
-		if n < 0 {
-			continue
-		}
-		if units+n > 31 {
-			break
-		}
-		out = append(out, r)
-		units += n
-	}
-	return strings.TrimSpace(string(out))
 }
 
 var (

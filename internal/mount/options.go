@@ -222,10 +222,10 @@ func (o Options) isExplicit(name string) bool {
 	return false
 }
 
-// normalizeVolumeName trims surrounding whitespace and falls back to the
-// default label when the result is empty.
+// normalizeVolumeName normalizes the label to the same 31-UTF-16-unit form
+// that is applied to WinFsp, falling back to the default when empty.
 func normalizeVolumeName(name string) string {
-	name = strings.TrimSpace(name)
+	name = WinFSPVolumeLabel(name)
 	if name == "" {
 		return optDefaultVolumeName
 	}
