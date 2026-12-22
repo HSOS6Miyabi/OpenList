@@ -2917,6 +2917,75 @@ func TestVFSFreshNewOccupantRemovedBeforeRegistrationStays(t *testing.T) {
 	}
 }
 
+func TestVFSNewOccupantCachedMetadataDuringActiveRenameStays(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["a"] = []byte("OLD")
+	bb := &blockingRenameBackend{memBackend: mb, started: make(chan struct{}), release: make(chan struct{})}
+	eff := testEffective(CacheModeOff, t.TempDir())
+	eff.AttrTimeout = time.Hour
+	eff.DirCacheTime = time.Hour
+	v, err := NewVFS(bb, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	renameDone := make(chan error, 1)
+	go func() { renameDone <- v.Rename("/a", "/b") }()
+	select {
+	case <-bb.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("rename did not reach backend")
+	}
+	mb.mu.Lock()
+	mb.files["a"] = []byte("NEW")
+	mb.mu.Unlock()
+	// Expire older metadata and cache the recreated occupant while the
+	// rename is still active (blocked after its backend move).
+	v.clearMeta()
+	if st, err := v.Stat("/a"); err != nil || st.Size() != 3 {
+		t.Fatalf("Stat new occupant = %v, %v; want size 3", st, err)
+	}
+	type openResult struct {
+		f   File
+		err error
+	}
+	opened := make(chan openResult, 1)
+	go func() {
+		f, err := v.OpenFile("/a", os.O_RDONLY, 0)
+		opened <- openResult{f: f, err: err}
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		v.readMu.Lock()
+		n := len(v.readHandles)
+		v.readMu.Unlock()
+		if n > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(bb.release)
+			t.Fatal("open did not register handle")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	close(bb.release)
+	if err := <-renameDone; err != nil {
+		t.Fatalf("rename: %v", err)
+	}
+	res := <-opened
+	if res.err != nil {
+		t.Fatalf("open: %v", res.err)
+	}
+	defer res.f.Close()
+	if res.f.(*vfsFile).rel != "a" {
+		t.Fatalf("cached new-occupant handle rel = %q, want a", res.f.(*vfsFile).rel)
+	}
+	buf := make([]byte, 3)
+	if _, err := res.f.ReadAt(buf, 0); err != nil || string(buf) != "NEW" {
+		t.Fatalf("cached new-occupant content = %q err=%v; want NEW", buf, err)
+	}
+}
+
 func TestVFSFreshOldRenameStartedAfterPreSeqStillFollows(t *testing.T) {
 	v, b := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
 	defer v.Close()
@@ -3621,7 +3690,7 @@ func TestVFSUnknownSizeTailBlockCached(t *testing.T) {
 		t.Fatalf("tail fetches = %v, want one fetch at offset 8", fetches)
 	}
 	// A request crossing the cached short end revalidates EOF with one new
-	// fetch (so in-place growth can be observed).
+	// fetch after the revalidation window.
 	n, rerr = f.ReadAt(buf, 8)
 	if n != 2 || !errors.Is(rerr, io.EOF) || string(buf[:n]) != "89" {
 		t.Fatalf("crossing tail read = %q, n=%d, err=%v; want 89/EOF", buf[:n], n, rerr)
@@ -3629,8 +3698,56 @@ func TestVFSUnknownSizeTailBlockCached(t *testing.T) {
 	cb.mu.Lock()
 	fetches = append([]int64(nil), cb.offsets...)
 	cb.mu.Unlock()
+	if len(fetches) != 1 {
+		t.Fatalf("tail fetches within revalidation window = %v, want 1", fetches)
+	}
+	expireRangeCacheEOFMarkers(v)
+	n, rerr = f.ReadAt(buf, 8)
+	if n != 2 || !errors.Is(rerr, io.EOF) || string(buf[:n]) != "89" {
+		t.Fatalf("revalidated crossing tail read = %q, n=%d, err=%v; want 89/EOF", buf[:n], n, rerr)
+	}
+	cb.mu.Lock()
+	fetches = append([]int64(nil), cb.offsets...)
+	cb.mu.Unlock()
 	if len(fetches) != 2 || fetches[1] != 8 {
 		t.Fatalf("tail revalidation fetches = %v, want second fetch at offset 8", fetches)
+	}
+}
+
+func TestVFSUnknownSizeStatThenShrink(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["shrink.bin"] = []byte("0123456789")
+	cb := &countingRangeBackend{Backend: &stableUnknownSizeBackend{memBackend: mb}}
+	eff := testEffective(CacheModeFull, t.TempDir())
+	eff.ReadChunkSize = 4
+	eff.ReadAhead = 0
+	eff.AttrTimeout = 0
+	eff.DirCacheTime = 0
+	v, err := NewVFS(cb, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	f, err := v.OpenFile("/shrink.bin", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if st, err := f.Stat(); err != nil || st.Size() != 10 {
+		t.Fatalf("initial Stat = %v, %v; want 10", st, err)
+	}
+	mb.mu.Lock()
+	mb.files["shrink.bin"] = []byte("01234567")
+	mb.mu.Unlock()
+	buf := make([]byte, 4)
+	if n, rerr := f.ReadAt(buf, 8); n != 0 || !errors.Is(rerr, io.EOF) {
+		t.Fatalf("read past shrunk EOF = n=%d err=%v; want 0/EOF", n, rerr)
+	}
+	if st, err := f.Stat(); err != nil || st.Size() != 8 {
+		t.Fatalf("Stat after shrink = %v, %v; want 8", st, err)
+	}
+	if off, err := f.Seek(0, io.SeekEnd); err != nil || off != 8 {
+		t.Fatalf("SeekEnd after shrink = %d, %v; want 8", off, err)
 	}
 }
 
@@ -3691,6 +3808,7 @@ func TestVFSUnknownSizeTailRevalidatesGrowth(t *testing.T) {
 	mb.mu.Lock()
 	mb.files["grow-tail.bin"] = []byte("0123456789ab")
 	mb.mu.Unlock()
+	expireRangeCacheEOFMarkers(v)
 	n, rerr = f.ReadAt(buf, 8)
 	if n != 4 || rerr != nil || string(buf[:n]) != "89ab" {
 		t.Fatalf("tail read after same-identity growth = %q, n=%d, err=%v; want 89ab", buf[:n], n, rerr)
@@ -3771,9 +3889,7 @@ func expireRangeCacheEOFMarkers(v *VFS) {
 	v.rangeCache.mu.Lock()
 	for _, ks := range v.rangeCache.keys {
 		for _, e := range ks.blocks {
-			if e.length == 0 {
-				e.cachedAt = time.Now().Add(-time.Second)
-			}
+			e.cachedAt = time.Now().Add(-time.Second)
 		}
 	}
 	v.rangeCache.mu.Unlock()

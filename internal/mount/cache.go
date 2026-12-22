@@ -901,21 +901,17 @@ func (c *rangeCache) readBlock(ctx context.Context, hash string, size, blockIdx 
 		if entry != nil {
 			// A cached unknown-size terminal block is only a point-in-time EOF
 			// observation. If this read reaches or crosses its cached end,
-			// refetch to detect in-place growth instead of returning stale EOF.
+			// refetch after the revalidation window to detect in-place growth.
 			if entry.length < want && entry.length-int64(blockOff) < int64(len(dst)) {
-				if entry.length == 0 && c.now().Sub(entry.cachedAt) < rangeCacheUnknownEOFRevalidate {
-					// An empty terminal marker may briefly satisfy EOF probes;
-					// after the revalidation interval it is refetched.
+				if c.now().Sub(entry.cachedAt) >= rangeCacheUnknownEOFRevalidate {
+					c.mu.Lock()
+					p := c.removeEntryLocked(entry)
+					c.maybePruneEmptyKeyLocked(entry.ks)
+					c.mu.Unlock()
+					c.removePaths([]string{p})
 					c.unpinEntry(entry)
-					return 0, io.EOF
+					continue
 				}
-				c.mu.Lock()
-				p := c.removeEntryLocked(entry)
-				c.maybePruneEmptyKeyLocked(entry.ks)
-				c.mu.Unlock()
-				c.removePaths([]string{p})
-				c.unpinEntry(entry)
-				continue
 			}
 			// A cached unknown-size terminal block can be shorter than the
 			// nominal block length; serve its available prefix and report EOF.

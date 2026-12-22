@@ -45,15 +45,17 @@ type File interface {
 var _ File = (*vfsFile)(nil)
 
 type attrCacheEntry struct {
-	entry   Entry
-	expires time.Time
+	entry        Entry
+	expires      time.Time
+	activeRename bool
 }
 
 type dirCacheEntry struct {
-	entries []Entry
-	expires time.Time
-	exact   map[string]int
-	folded  map[string][]int
+	entries      []Entry
+	expires      time.Time
+	exact        map[string]int
+	folded       map[string][]int
+	activeRename bool
 }
 
 // VFS is the in-process filesystem exposed to WinFsp. It provides:
@@ -314,25 +316,34 @@ func (v *VFS) writeOpenTokenCurrent(rel string, token writeOpenToken) bool {
 
 func (v *VFS) rememberEntryAt(rel string, e Entry, epoch uint64) {
 	if v.opts.AttrTimeout > 0 {
+		activeRename := false
+		if state := v.renameState.Load(); state != nil {
+			activeRename = state.active
+		}
 		v.metaMu.Lock()
 		if v.metaEpoch == epoch {
-			v.attrs[rel] = attrCacheEntry{entry: e, expires: time.Now().Add(v.opts.AttrTimeout)}
+			v.attrs[rel] = attrCacheEntry{entry: e, expires: time.Now().Add(v.opts.AttrTimeout), activeRename: activeRename}
 		}
 		v.metaMu.Unlock()
 	}
 }
 
 func (v *VFS) cachedAttr(rel string) (Entry, bool) {
+	e, ok, _ := v.cachedAttrObserved(rel)
+	return e, ok
+}
+
+func (v *VFS) cachedAttrObserved(rel string) (Entry, bool, bool) {
 	if v.opts.AttrTimeout <= 0 {
-		return Entry{}, false
+		return Entry{}, false, false
 	}
 	v.metaMu.RLock()
 	a, ok := v.attrs[rel]
 	v.metaMu.RUnlock()
 	if !ok || time.Now().After(a.expires) {
-		return Entry{}, false
+		return Entry{}, false, false
 	}
-	return a.entry, true
+	return a.entry, true, a.activeRename
 }
 
 func (v *VFS) attrExpiry(rel string) time.Time {
@@ -346,44 +357,54 @@ func (v *VFS) attrExpiry(rel string) time.Time {
 }
 
 func (v *VFS) cachedDir(rel string) ([]Entry, bool) {
+	entries, ok, _ := v.cachedDirObserved(rel)
+	return entries, ok
+}
+
+func (v *VFS) cachedDirObserved(rel string) ([]Entry, bool, bool) {
 	if v.opts.DirCacheTime <= 0 {
-		return nil, false
+		return nil, false, false
 	}
 	v.metaMu.RLock()
 	d, ok := v.dirs[rel]
 	v.metaMu.RUnlock()
 	if !ok || time.Now().After(d.expires) {
-		return nil, false
+		return nil, false, false
 	}
-	return d.entries, true
+	return d.entries, true, d.activeRename
 }
 
 // cachedDirCandidate resolves one leaf from a live parent directory cache
 // without a linear scan. It preserves exact-case preference and falls back to
 // EqualFold groups for Unicode case variants.
 func (v *VFS) cachedDirCandidate(rel, base string) (Entry, bool) {
+	e, ok, _ := v.cachedDirCandidateObserved(rel, base)
+	return e, ok
+}
+
+func (v *VFS) cachedDirCandidateObserved(rel, base string) (Entry, bool, bool) {
 	if v.opts.DirCacheTime <= 0 {
-		return Entry{}, false
+		return Entry{}, false, false
 	}
 	v.metaMu.RLock()
 	d, ok := v.dirs[rel]
 	if !ok || time.Now().After(d.expires) {
 		v.metaMu.RUnlock()
-		return Entry{}, false
+		return Entry{}, false, false
 	}
 	if i, ok := d.exact[base]; ok {
 		e := d.entries[i]
 		v.metaMu.RUnlock()
-		return e, true
+		return e, true, d.activeRename
 	}
 	for _, i := range d.folded[strings.ToLower(base)] {
 		if e := d.entries[i]; strings.EqualFold(e.Name, base) {
 			v.metaMu.RUnlock()
-			return e, true
+			return e, true, d.activeRename
 		}
 	}
 	v.metaMu.RUnlock()
-	return Entry{}, false
+	return Entry{}, false, false
 }
 
 func (v *VFS) hasActiveWriteSessions() bool {
@@ -440,14 +461,18 @@ func (v *VFS) storeDir(rel string, entries []Entry, epoch uint64) {
 			key := strings.ToLower(e.Name)
 			folded[key] = append(folded[key], i)
 		}
-		v.dirs[rel] = dirCacheEntry{entries: cp, expires: expires, exact: exact, folded: folded}
+		activeRename := false
+		if state := v.renameState.Load(); state != nil {
+			activeRename = state.active
+		}
+		v.dirs[rel] = dirCacheEntry{entries: cp, expires: expires, exact: exact, folded: folded, activeRename: activeRename}
 		if v.opts.AttrTimeout > 0 {
 			for _, e := range entries {
 				if e.IsDir {
 					// Directory size is not meaningful; keep zero.
 					e.Size = 0
 				}
-				v.attrs[relFromParts(rel, e.Name)] = attrCacheEntry{entry: e, expires: now.Add(v.opts.AttrTimeout)}
+				v.attrs[relFromParts(rel, e.Name)] = attrCacheEntry{entry: e, expires: now.Add(v.opts.AttrTimeout), activeRename: activeRename}
 			}
 		}
 		v.metaMu.Unlock()
@@ -478,19 +503,19 @@ func (v *VFS) listDirSourced(ctx context.Context, rel string) ([]Entry, bool, ui
 	var lastSeq uint64
 	for attempt := 0; attempt < 3; attempt++ {
 		epoch := v.metaEpochValue()
-		if entries, ok := v.cachedDir(rel); ok {
+		if entries, ok, activeRename := v.cachedDirObserved(rel); ok {
 			out := v.overlayActiveWrites(rel, entries)
 			if v.metaEpochValue() == epoch {
-				return out, true, v.renameSeq.Load(), nil
+				return out, !activeRename, v.renameSeq.Load(), nil
 			}
 			last = out
-			lastCached = true
+			lastCached = !activeRename
 			lastSeq = v.renameSeq.Load()
 			continue
 		}
 		res, err, _ := v.dirGroup.Do(lookupFlightKey(epoch, rel), func() (dirListResult, error) {
-			if entries, ok := v.cachedDir(rel); ok {
-				return dirListResult{entries: entries, cached: true, seq: v.renameSeq.Load()}, nil
+			if entries, ok, activeRename := v.cachedDirObserved(rel); ok {
+				return dirListResult{entries: entries, cached: !activeRename, seq: v.renameSeq.Load()}, nil
 			}
 			listEpoch := v.metaEpochValue()
 			entries, err := v.backend.List(ctx, rel)
@@ -612,11 +637,11 @@ func (v *VFS) lookupSourced(ctx context.Context, rel string) (string, Entry, boo
 		return "", Entry{}, false, 0, os.ErrClosed
 	}
 	if rel == "." {
-		if e, ok := v.cachedAttr("."); ok {
+		if e, ok, activeRename := v.cachedAttrObserved("."); ok {
 			e.Name = ""
 			e.Size = 0
 			e.IsDir = true
-			return ".", e, true, v.renameSeq.Load(), nil
+			return ".", e, !activeRename, v.renameSeq.Load(), nil
 		}
 		epoch := v.metaEpochValue()
 		res, err, _ := v.statGroup.Do(lookupFlightKey(epoch, "."), func() (lookupResult, error) {
@@ -638,8 +663,8 @@ func (v *VFS) lookupSourced(ctx context.Context, rel string) (string, Entry, boo
 	if e, ok := v.sessionEntry(rel); ok {
 		return rel, e, false, v.renameSeq.Load(), nil
 	}
-	if e, ok := v.cachedAttr(rel); ok {
-		return rel, e, true, v.renameSeq.Load(), nil
+	if e, ok, activeRename := v.cachedAttrObserved(rel); ok {
+		return rel, e, !activeRename, v.renameSeq.Load(), nil
 	}
 	flightEpoch := v.metaEpochValue()
 	res, err, _ := v.statGroup.Do(lookupFlightKey(flightEpoch, rel), func() (lookupResult, error) {
@@ -652,8 +677,8 @@ func (v *VFS) lookupSourced(ctx context.Context, rel string) (string, Entry, boo
 		if e, ok := v.sessionEntry(rel); ok {
 			return result(rel, e, false), nil
 		}
-		if e, ok := v.cachedAttr(rel); ok {
-			return result(rel, e, true), nil
+		if e, ok, activeRename := v.cachedAttrObserved(rel); ok {
+			return result(rel, e, !activeRename), nil
 		}
 		epoch := v.metaEpochValue()
 		parent := stdpath.Dir(rel)
@@ -686,13 +711,13 @@ func (v *VFS) lookupSourced(ctx context.Context, rel string) (string, Entry, boo
 		var listErr error
 		if parentKnown {
 			if !v.hasActiveWriteSessions() {
-				if candidate, ok := v.cachedDirCandidate(parentActual, base); ok {
+				if candidate, ok, activeRename := v.cachedDirCandidateObserved(parentActual, base); ok {
 					if candidate.IsDir {
 						candidate.Size = 0
 					}
 					actual := relFromParts(parentActual, candidate.Name)
 					v.rememberEntryAt(actual, candidate, epoch)
-					return result(actual, candidate, true), nil
+					return result(actual, candidate, !activeRename), nil
 				}
 			}
 			entries, listCached, listSeq, derr := v.listDirSourced(ctx, parentActual)
@@ -2108,9 +2133,10 @@ func (f *vfsFile) readAtLocked(p []byte, off int64) (int, error) {
 		readEntry.Size = -1
 	}
 	n, err := f.v.readAt(f.v.ctx, f.rel, readEntry, off, p, &f.direct)
-	if f.sizeDiscovered && n > 0 && off+int64(n) > f.entry.Size {
-		// A read crossed the previously discovered end: the object grew or
-		// was replaced in place. Drop the stale length; Stat rescans.
+	if f.sizeDiscovered && ((n > 0 && off+int64(n) > f.entry.Size) || errors.Is(err, io.EOF)) {
+		// A read crossed the previously discovered end or observed EOF before
+		// it: the object grew/shrank or was replaced in place. Drop the stale
+		// length; Stat rescans.
 		f.sizeDiscovered = false
 		f.entry.Size = -1
 		f.info = f.v.infoFor(f.rel, f.entry)
