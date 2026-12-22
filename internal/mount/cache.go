@@ -247,25 +247,23 @@ func newRangeCache(dir string, blockSize, maxSize int64, maxAge time.Duration) (
 		return nil, fmt.Errorf("mount: range cache: create cache root: %w", err)
 	}
 	reapStaleRangeCacheSessions(dir)
-	var err error
-	var root string
-	var lease *cacheSessionLease
-	var leasePath string
-	for attempt := 0; attempt < 3; attempt++ {
-		root, err = os.MkdirTemp(dir, "rangecache-")
-		if err != nil {
-			return nil, fmt.Errorf("mount: range cache: create session directory: %w", err)
-		}
-		leasePath = filepath.Join(dir, ".rangecache-lease-"+strings.TrimPrefix(filepath.Base(root), "rangecache-"))
-		lease, err = acquireCacheSessionLease(leasePath)
-		if err == nil {
-			break
-		}
-		_ = os.RemoveAll(root)
-		root = ""
+	tempRoot, err := os.MkdirTemp(dir, ".rangecache-new-")
+	if err != nil {
+		return nil, fmt.Errorf("mount: range cache: create session directory: %w", err)
 	}
-	if root == "" || lease == nil {
+	suffix := strings.TrimPrefix(filepath.Base(tempRoot), ".rangecache-new-")
+	leasePath := filepath.Join(dir, ".rangecache-lease-"+suffix)
+	lease, err := acquireCacheSessionLease(leasePath)
+	if err != nil {
+		_ = os.RemoveAll(tempRoot)
 		return nil, fmt.Errorf("mount: range cache: lease session directory: %w", err)
+	}
+	root := filepath.Join(dir, "rangecache-"+suffix)
+	if err := os.Rename(tempRoot, root); err != nil {
+		_ = lease.release()
+		_ = os.Remove(leasePath)
+		_ = os.RemoveAll(tempRoot)
+		return nil, fmt.Errorf("mount: range cache: publish session directory: %w", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &rangeCache{
@@ -316,9 +314,9 @@ func reapStaleRangeCacheSessions(dir string) {
 		if err != nil {
 			continue
 		}
+		_ = os.RemoveAll(path)
 		_ = lease.release()
 		_ = os.Remove(leasePath)
-		_ = os.RemoveAll(path)
 	}
 }
 

@@ -719,6 +719,37 @@ func TestVFSMetadataCachesHardCap(t *testing.T) {
 	}
 }
 
+func TestVFSMetadataHardCapAllActiveEntries(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	eff := testEffective(CacheModeOff, t.TempDir())
+	eff.AttrTimeout = time.Hour
+	eff.DirCacheTime = time.Hour
+	v, err := NewVFS(mb, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	v.metaMu.Lock()
+	future := time.Now().Add(time.Hour)
+	for i := 0; i < 4096; i++ {
+		v.attrs[fmt.Sprintf("active-%d", i)] = attrCacheEntry{expires: future, activeRename: true}
+	}
+	for i := 0; i < 1024; i++ {
+		v.dirs[fmt.Sprintf("active-d-%d", i)] = dirCacheEntry{expires: future, activeRename: true}
+	}
+	v.metaMu.Unlock()
+	v.renameState.Store(&renameState{active: true, moving: true})
+	for i := 0; i < 100; i++ {
+		v.rememberEntry(fmt.Sprintf("new-%d", i), Entry{Name: fmt.Sprintf("new-%d", i)})
+	}
+	v.metaMu.RLock()
+	attrs, dirs := len(v.attrs), len(v.dirs)
+	v.metaMu.RUnlock()
+	if attrs > 4096 || dirs > 1024 {
+		t.Fatalf("all-active hard cap exceeded: attrs=%d dirs=%d", attrs, dirs)
+	}
+}
+
 func TestVFSFileEpochMapIsBounded(t *testing.T) {
 	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
 	v, err := NewVFS(mb, testEffective(CacheModeOff, t.TempDir()))
