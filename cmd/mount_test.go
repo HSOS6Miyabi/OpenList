@@ -273,6 +273,24 @@ func TestValidateMountCacheOverlap(t *testing.T) {
 	if err := validateMountCacheOverlap(mountPoint, eff, caps); err != nil {
 		t.Fatalf("read-only off unused cache path rejected: %v", err)
 	}
+	eff.ReadOnly = false
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(root, link); err == nil {
+		eff.CacheDir = filepath.Join(link, "mnt", "cache")
+		if err := validateMountCacheOverlap(mountPoint, eff, caps); err == nil {
+			t.Fatal("cache path through symlinked parent overlapping mount point accepted")
+		}
+	}
+	if runtime.GOOS == "windows" {
+		eff.CacheDir = filepath.Join(mountPoint, "cache")
+		if err := validateMountCacheOverlap(`\\?\`+mountPoint, eff, caps); err == nil {
+			t.Fatal("extended-length mount point overlap accepted")
+		}
+		eff.CacheDir = `\\?\` + filepath.Join(mountPoint, "cache")
+		if err := validateMountCacheOverlap(mountPoint, eff, caps); err == nil {
+			t.Fatal("extended-length cache path overlap accepted")
+		}
+	}
 }
 
 func TestMountOptionsValidatedBeforeRemoteAccess(t *testing.T) {

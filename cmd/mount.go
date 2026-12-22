@@ -496,20 +496,42 @@ func canonicalLocalPath(path string) (string, error) {
 	if path == "" {
 		return "", nil
 	}
+	if runtime.GOOS == "windows" {
+		if strings.HasPrefix(path, `\\?\UNC\`) {
+			path = `\\` + path[len(`\\?\UNC\`):]
+		} else if strings.HasPrefix(path, `\\?\`) || strings.HasPrefix(path, `\\.\`) {
+			path = path[4:]
+		}
+	}
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return "", err
 	}
 	abs = filepath.Clean(abs)
-	if resolved, rerr := filepath.EvalSymlinks(abs); rerr == nil {
-		return resolved, nil
-	}
-	if parent := filepath.Dir(abs); parent != abs {
-		if resolved, rerr := filepath.EvalSymlinks(parent); rerr == nil {
-			return filepath.Join(resolved, filepath.Base(abs)), nil
+	cur := abs
+	var tail []string
+	for {
+		if runtime.GOOS == "windows" {
+			if resolved, rerr := resolveExistingFinalPath(cur); rerr == nil {
+				for i := len(tail) - 1; i >= 0; i-- {
+					resolved = filepath.Join(resolved, tail[i])
+				}
+				return resolved, nil
+			}
 		}
+		if resolved, rerr := filepath.EvalSymlinks(cur); rerr == nil {
+			for i := len(tail) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, tail[i])
+			}
+			return resolved, nil
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return abs, nil
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
 	}
-	return abs, nil
 }
 
 func localPathWithin(parent, target string) bool {

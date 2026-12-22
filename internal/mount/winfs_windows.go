@@ -211,8 +211,11 @@ func mountWinFSP(fs *VFS, settings MountSettings) (*winFSPHandle, error) {
 	if label := winFSPVolumeLabel(settings.VolumeName); label != "" {
 		if setter, ok := behaviour.(winfsp.BehaviourSetVolumeLabel); ok {
 			if err := setter.SetVolumeLabel(&fspFS.FileSystemRef, label, &winfsp.FSP_FSCTL_VOLUME_INFO{}); err != nil {
-				_ = h.Unmount()
-				return nil, fmt.Errorf("mount: set WinFsp volume label %q: %w", label, err)
+				labelErr := fmt.Errorf("mount: set WinFsp volume label %q: %w", label, err)
+				if unmountErr := h.Unmount(); unmountErr != nil {
+					return nil, errors.Join(labelErr, unmountErr)
+				}
+				return nil, labelErr
 			}
 		}
 	}

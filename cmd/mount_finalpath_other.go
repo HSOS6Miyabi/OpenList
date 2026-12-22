@@ -1,0 +1,9 @@
+//go:build !windows
+
+package cmd
+
+import "os"
+
+func resolveExistingFinalPath(string) (string, error) {
+	return "", os.ErrInvalid
+}
