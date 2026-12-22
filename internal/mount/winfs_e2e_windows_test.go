@@ -367,3 +367,27 @@ func TestNormalizeWinFSPMountPoint(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateMountSettingsPreflight(t *testing.T) {
+	dir := t.TempDir()
+	freeTarget := filepath.Join(dir, "new-mount")
+	if err := ValidateMountSettings(MountSettings{MountPoint: freeTarget}); err != nil {
+		t.Fatalf("free directory target rejected: %v", err)
+	}
+	if err := ValidateMountSettings(MountSettings{MountPoint: freeTarget, NetworkMode: true}); err == nil {
+		t.Fatal("network mode at a directory mount point was accepted")
+	}
+	existing := filepath.Join(dir, "existing")
+	if err := os.Mkdir(existing, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateMountSettings(MountSettings{MountPoint: existing}); err == nil {
+		t.Fatal("existing directory mount point was accepted")
+	}
+	if err := ValidateMountSettings(MountSettings{MountPoint: filepath.Join(dir, "missing", "mount")}); err == nil {
+		t.Fatal("missing parent directory was accepted")
+	}
+	if err := ValidateMountSettings(MountSettings{MountPoint: ""}); err == nil {
+		t.Fatal("empty mount point was accepted")
+	}
+}

@@ -284,6 +284,16 @@ func runMount(cmd *cobra.Command, args []string) error {
 	if err := validateMountCacheDir(effective.CacheDir); err != nil {
 		return err
 	}
+	settings := mount.MountSettings{
+		MountPoint:  opts.MountPoint,
+		NetworkMode: effective.NetworkMode,
+		VolumeName:  effective.VolumeName,
+		Debug:       effective.Debug,
+		ReadOnly:    effective.ReadOnly,
+	}
+	if err := mount.ValidateMountSettings(settings); err != nil {
+		return err
+	}
 	out := cmd.OutOrStdout()
 	printEffective := func() {
 		fmt.Fprintf(out, "remote: %s (%s: %s, path %s)\n", opts.Remote, caps.Name, resolved.Storage.Driver, resolved.SubPath)
@@ -315,13 +325,6 @@ func runMount(cmd *cobra.Command, args []string) error {
 	vfs, err := mount.NewVFS(backend, effective)
 	if err != nil {
 		return err
-	}
-	settings := mount.MountSettings{
-		MountPoint:  opts.MountPoint,
-		NetworkMode: effective.NetworkMode,
-		VolumeName:  effective.VolumeName,
-		Debug:       effective.Debug,
-		ReadOnly:    effective.ReadOnly,
 	}
 	handle, err := mount.MountFS(vfs, settings)
 	if err != nil {

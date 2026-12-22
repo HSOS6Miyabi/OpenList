@@ -154,37 +154,14 @@ func mountWinFSP(fs *VFS, settings MountSettings) (*winFSPHandle, error) {
 		return nil, errors.New("mount: WinFsp mount requires a non-nil VFS")
 	}
 
-	mountPoint, isDrive, err := normalizeWinFSPMountPoint(settings.MountPoint)
+	mountPoint, isDrive, err := validateWinFSPMountSettings(settings)
 	if err != nil {
 		return nil, err
 	}
 
 	prefix := ""
 	if settings.NetworkMode {
-		if !isDrive {
-			return nil, fmt.Errorf("mount: WinFsp network mode needs a drive-letter mount point such as X:, got %q; use a free drive letter or pass --network-mode=false to mount at a directory", settings.MountPoint)
-		}
 		prefix = winFSPNetworkPrefix(settings.VolumeName, mountPoint)
-	}
-
-	if isDrive {
-		if winFSPDriveInUse(mountPoint) {
-			return nil, fmt.Errorf("mount: drive letter %s is already in use; choose a free drive letter (WinFsp would otherwise shadow the existing drive and not restore it on unmount)", mountPoint)
-		}
-	} else {
-		if _, statErr := os.Lstat(mountPoint); statErr == nil {
-			return nil, fmt.Errorf("mount: directory mount point %q already exists; WinFsp creates a temporary junction at the mount point, so it must not exist yet", mountPoint)
-		} else if !errors.Is(statErr, os.ErrNotExist) {
-			return nil, fmt.Errorf("mount: inspect mount point %q: %w", mountPoint, statErr)
-		}
-		parent := filepath.Dir(mountPoint)
-		parentInfo, perr := os.Stat(parent)
-		if perr != nil {
-			return nil, fmt.Errorf("mount: parent directory of mount point %q: %w", mountPoint, perr)
-		}
-		if !parentInfo.IsDir() {
-			return nil, fmt.Errorf("mount: parent %q of mount point %q is not a directory", parent, mountPoint)
-		}
 	}
 
 	// Load the WinFsp DLL explicitly so a missing installation produces an
@@ -245,6 +222,44 @@ func mountWinFSP(fs *VFS, settings MountSettings) (*winFSPHandle, error) {
 		return nil, readyErr
 	}
 	return h, nil
+}
+
+// ValidateMountSettings performs the mount-point/network-mode/occupancy
+// preflight without loading WinFsp. It is used for dry-run validation and
+// again by mountWinFSP before actually mounting.
+func ValidateMountSettings(settings MountSettings) error {
+	_, _, err := validateWinFSPMountSettings(settings)
+	return err
+}
+
+func validateWinFSPMountSettings(settings MountSettings) (string, bool, error) {
+	mountPoint, isDrive, err := normalizeWinFSPMountPoint(settings.MountPoint)
+	if err != nil {
+		return "", false, err
+	}
+	if settings.NetworkMode && !isDrive {
+		return "", false, fmt.Errorf("mount: WinFsp network mode needs a drive-letter mount point such as X:, got %q; use a free drive letter or pass --network-mode=false to mount at a directory", settings.MountPoint)
+	}
+	if isDrive {
+		if winFSPDriveInUse(mountPoint) {
+			return "", false, fmt.Errorf("mount: drive letter %s is already in use; choose a free drive letter (WinFsp would otherwise shadow the existing drive and not restore it on unmount)", mountPoint)
+		}
+	} else {
+		if _, statErr := os.Lstat(mountPoint); statErr == nil {
+			return "", false, fmt.Errorf("mount: directory mount point %q already exists; WinFsp creates a temporary junction at the mount point, so it must not exist yet", mountPoint)
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return "", false, fmt.Errorf("mount: inspect mount point %q: %w", mountPoint, statErr)
+		}
+		parent := filepath.Dir(mountPoint)
+		parentInfo, perr := os.Stat(parent)
+		if perr != nil {
+			return "", false, fmt.Errorf("mount: parent directory of mount point %q: %w", mountPoint, perr)
+		}
+		if !parentInfo.IsDir() {
+			return "", false, fmt.Errorf("mount: parent %q of mount point %q is not a directory", parent, mountPoint)
+		}
+	}
+	return mountPoint, isDrive, nil
 }
 
 // normalizeWinFSPMountPoint converts user input to the exact form WinFsp
