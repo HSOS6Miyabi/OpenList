@@ -3,6 +3,7 @@
 package cmd
 
 import (
+	"net"
 	"os"
 	"strings"
 
@@ -59,6 +60,19 @@ func normalizeWindowsLocalAdminShare(path string) string {
 	prefixes := []string{`\\localhost\`, `\\127.0.0.1\`}
 	if host, err := os.Hostname(); err == nil && host != "" {
 		prefixes = append(prefixes, `\\`+strings.ToLower(host)+`\`)
+	}
+	if addrs, err := net.InterfaceAddrs(); err == nil {
+		for _, addr := range addrs {
+			ip, _, perr := net.ParseCIDR(addr.String())
+			if perr != nil || ip == nil {
+				continue
+			}
+			text := ip.String()
+			prefixes = append(prefixes, `\\`+text+`\`)
+			if strings.Contains(text, ":") {
+				prefixes = append(prefixes, `\\[`+text+`]\`)
+			}
+		}
 	}
 	for _, prefix := range prefixes {
 		if !strings.HasPrefix(lower, prefix) {

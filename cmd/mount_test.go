@@ -3,6 +3,7 @@ package cmd
 import (
 	"errors"
 	"math"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -338,6 +339,17 @@ func TestNormalizeWindowsFinalPath(t *testing.T) {
 	}
 	if got := normalizeWindowsLocalAdminShare(`\\localhost\D$\dir\file`); got != `D:\dir\file` {
 		t.Errorf("normalizeWindowsLocalAdminShare admin share = %q", got)
+	}
+	if addrs, err := net.InterfaceAddrs(); err == nil {
+		for _, addr := range addrs {
+			ip, _, perr := net.ParseCIDR(addr.String())
+			if perr != nil || ip == nil {
+				continue
+			}
+			if got := normalizeWindowsLocalAdminShare(`\\` + ip.String() + `\D$\dir`); got != `D:\dir` {
+				t.Errorf("normalizeWindowsLocalAdminShare(%s) = %q", ip, got)
+			}
+		}
 	}
 }
 
