@@ -655,15 +655,26 @@ func (c *rangeCache) retryOrphans() {
 		return
 	}
 	c.mu.Lock()
-	hasOrphans := c.orphanSize > 0
+	hasFailed := false
+	for _, info := range c.removed {
+		if info.failed {
+			hasFailed = true
+			break
+		}
+	}
 	c.mu.Unlock()
-	if hasOrphans {
+	if hasFailed {
 		c.removePaths(nil)
 	}
 	c.mu.Lock()
-	if c.orphanSize == 0 {
-		c.orphanPending.Store(false)
+	pending := false
+	for _, info := range c.removed {
+		if info.failed {
+			pending = true
+			break
+		}
 	}
+	c.orphanPending.Store(pending)
 	c.mu.Unlock()
 }
 

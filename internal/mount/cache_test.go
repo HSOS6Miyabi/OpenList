@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -2020,6 +2021,55 @@ func TestRangeCacheFailedDeletionKeepsBudgetAccountingAndRetries(t *testing.T) {
 	}
 	if _, err := os.Stat(pathA); !os.IsNotExist(err) {
 		t.Fatalf("orphan file still exists after successful retry: %v", err)
+	}
+}
+
+func TestRangeCacheZeroLengthFailedDeletionRetried(t *testing.T) {
+	c, _ := newRCTestCache(t, 4, 0, 0)
+	emptyFetch := func(context.Context, int64, int64) (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(nil)), nil
+	}
+	dst := make([]byte, 1)
+	if n, err := c.ReadAt(context.Background(), "empty-eof", math.MaxInt64, 0, dst, emptyFetch, 0); n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("empty EOF read = (%d, %v), want (0, EOF)", n, err)
+	}
+	c.mu.Lock()
+	entry := c.keys[rangeCacheKeyHash("empty-eof")].blocks[0]
+	path := entry.path
+	c.mu.Unlock()
+	if entry.length != 0 {
+		t.Fatalf("empty EOF marker length = %d, want 0", entry.length)
+	}
+	fail := &atomic.Bool{}
+	fail.Store(true)
+	origRemove := c.removeFile
+	c.removeFile = func(p string) error {
+		if p == path && fail.Load() {
+			return errors.New("injected zero-length delete failure")
+		}
+		return origRemove(p)
+	}
+	c.Invalidate("empty-eof")
+	c.mu.Lock()
+	pending := c.orphanPending.Load()
+	failed := c.removed[path].failed
+	orphan := c.orphanSize
+	c.mu.Unlock()
+	if !pending || !failed || orphan != 0 {
+		t.Fatalf("zero-length failed delete state: pending=%v failed=%v orphan=%d", pending, failed, orphan)
+	}
+	fail.Store(false)
+	c.retryOrphans()
+	c.retryOrphans()
+	c.mu.Lock()
+	_, stillTracked := c.removed[path]
+	pending = c.orphanPending.Load()
+	c.mu.Unlock()
+	if stillTracked || pending {
+		t.Fatalf("zero-length orphan not retired: tracked=%v pending=%v", stillTracked, pending)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("zero-length orphan file exists after retry: %v", err)
 	}
 }
 
