@@ -110,18 +110,31 @@ func (h *winFSPHandle) MountPointActive() bool {
 		return false
 	}
 	if h.isDrive {
-		current := winFSPDriveDevice(h.mountPoint)
+		current, err := winFSPDriveDeviceResult(h.mountPoint)
+		if err != nil {
+			if errors.Is(err, xsys.ERROR_FILE_NOT_FOUND) || errors.Is(err, xsys.ERROR_PATH_NOT_FOUND) {
+				return false
+			}
+			// Transient query errors should not tear down a healthy mount.
+			return true
+		}
+		if current == "" {
+			return false
+		}
 		if h.driveTarget != "" {
 			return current == h.driveTarget
 		}
-		return current != ""
+		return true
 	}
 	if h.linkTarget != "" {
 		current, err := os.Readlink(h.mountPoint)
-		if err != nil {
+		if err == nil {
+			return current == h.linkTarget
+		}
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, xsys.ERROR_NOT_A_REPARSE_POINT) {
 			return false
 		}
-		return current == h.linkTarget
+		return true
 	}
 	_, err := os.Lstat(h.mountPoint)
 	if err == nil {
@@ -154,7 +167,7 @@ func (h *winFSPHandle) Unmount() error {
 	if h.unmounted {
 		return nil
 	}
-	if err := waitForWinFSPGone(h.mountPoint, h.isDrive, winFSPUnmountTimeout); err != nil {
+	if err := waitForWinFSPGone(h.mountPoint, h.isDrive, h.driveTarget, h.linkTarget, winFSPUnmountTimeout); err != nil {
 		h.unmountErr = err
 		return err
 	}
@@ -258,7 +271,9 @@ func mountWinFSP(fs *VFS, settings MountSettings) (*winFSPHandle, error) {
 		return nil, readyErr
 	}
 	if h.isDrive {
-		h.driveTarget = winFSPDriveDevice(mountPoint)
+		if target, err := winFSPDriveDeviceResult(mountPoint); err == nil {
+			h.driveTarget = target
+		}
 	} else if target, err := os.Readlink(mountPoint); err == nil {
 		h.linkTarget = target
 	}
@@ -410,27 +425,63 @@ var (
 // assigned, including drive letters that are not ready (empty CD-ROM drives),
 // which is why QueryDosDevice is used instead of os.Stat.
 func winFSPDriveInUse(letter string) bool {
-	return winFSPDriveDevice(letter) != ""
+	present, err := winFSPDrivePresence(letter)
+	if err != nil {
+		return true
+	}
+	return present
 }
 
 func winFSPDriveDevice(letter string) string {
+	dev, _ := winFSPDriveDeviceResult(letter)
+	return dev
+}
+
+func winFSPDriveDeviceResult(letter string) (string, error) {
 	name, err := syscall.UTF16PtrFromString(letter)
 	if err != nil {
-		return ""
+		return "", err
 	}
-	var buf [512]uint16
-	n, _, _ := winFSPQueryDosDeviceW.Call(
-		uintptr(unsafe.Pointer(name)),
-		uintptr(unsafe.Pointer(&buf[0])),
-		uintptr(len(buf)),
-	)
-	if n == 0 {
-		return ""
+	size := 512
+	for attempt := 0; attempt < 5; attempt++ {
+		buf := make([]uint16, size)
+		r1, _, lastErr := winFSPQueryDosDeviceW.Call(
+			uintptr(unsafe.Pointer(name)),
+			uintptr(unsafe.Pointer(&buf[0])),
+			uintptr(len(buf)),
+		)
+		n := int(r1)
+		if n == 0 {
+			if errors.Is(lastErr, xsys.ERROR_INSUFFICIENT_BUFFER) && size < 32768 {
+				size *= 2
+				continue
+			}
+			if lastErr != nil && lastErr != syscall.Errno(0) {
+				return "", lastErr
+			}
+			return "", nil
+		}
+		if n >= len(buf) {
+			if size >= 32768 {
+				return "", xsys.ERROR_INSUFFICIENT_BUFFER
+			}
+			size *= 2
+			continue
+		}
+		return syscall.UTF16ToString(buf[:n]), nil
 	}
-	if int(n) > len(buf) {
-		n = uintptr(len(buf))
+	return "", xsys.ERROR_INSUFFICIENT_BUFFER
+}
+
+func winFSPDrivePresence(letter string) (bool, error) {
+	dev, err := winFSPDriveDeviceResult(letter)
+	if err == nil {
+		return dev != "", nil
 	}
-	return syscall.UTF16ToString(buf[:n])
+	if errors.Is(err, xsys.ERROR_FILE_NOT_FOUND) || errors.Is(err, xsys.ERROR_PATH_NOT_FOUND) {
+		return false, nil
+	}
+	return false, err
 }
 
 // waitForWinFSPReady waits until the mounted root answers a metadata request.
@@ -452,20 +503,40 @@ func waitForWinFSPReady(mountPoint string, timeout time.Duration) error {
 // letter is checked with QueryDosDevice instead of os.Stat, and directory
 // junctions with Lstat (which does not follow the junction target); otherwise
 // a leftover junction whose target vanished would look like success.
-func waitForWinFSPGone(mountPoint string, isDrive bool, timeout time.Duration) error {
+func waitForWinFSPGone(mountPoint string, isDrive bool, driveTarget, linkTarget string, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	var lastErr error
 	for {
 		if isDrive {
-			if !winFSPDriveInUse(mountPoint) {
+			current, err := winFSPDriveDeviceResult(mountPoint)
+			if err != nil {
+				if errors.Is(err, xsys.ERROR_FILE_NOT_FOUND) || errors.Is(err, xsys.ERROR_PATH_NOT_FOUND) {
+					return nil
+				}
+				lastErr = err
+			} else if current == "" {
+				return nil
+			} else if driveTarget != "" && current != driveTarget {
+				// The letter was reused by another volume; our mount is gone.
 				return nil
 			}
 		} else {
-			_, err := os.Lstat(mountPoint)
-			if errors.Is(err, os.ErrNotExist) {
-				return nil
+			if linkTarget != "" {
+				current, err := os.Readlink(mountPoint)
+				if errors.Is(err, os.ErrNotExist) {
+					return nil
+				}
+				if err == nil && current != linkTarget {
+					return nil
+				}
+				lastErr = err
+			} else {
+				_, err := os.Lstat(mountPoint)
+				if errors.Is(err, os.ErrNotExist) {
+					return nil
+				}
+				lastErr = err
 			}
-			lastErr = err
 		}
 		if !time.Now().Before(deadline) {
 			if lastErr != nil {
@@ -489,7 +560,11 @@ func MountPointActive(mountPoint string) bool {
 		return false
 	}
 	if isDrive {
-		return winFSPDriveInUse(normalized)
+		present, err := winFSPDrivePresence(normalized)
+		if err != nil {
+			return true
+		}
+		return present
 	}
 	_, err = os.Lstat(normalized)
 	if err == nil {
