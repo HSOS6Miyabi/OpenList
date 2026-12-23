@@ -93,6 +93,7 @@ type winFSPHandle struct {
 	mountPoint  string
 	isDrive     bool
 	driveTarget string
+	linkTarget  string
 
 	teardownOnce sync.Once
 	waitMu       sync.Mutex
@@ -114,6 +115,13 @@ func (h *winFSPHandle) MountPointActive() bool {
 			return current == h.driveTarget
 		}
 		return current != ""
+	}
+	if h.linkTarget != "" {
+		current, err := os.Readlink(h.mountPoint)
+		if err != nil {
+			return false
+		}
+		return current == h.linkTarget
 	}
 	_, err := os.Lstat(h.mountPoint)
 	if err == nil {
@@ -251,6 +259,8 @@ func mountWinFSP(fs *VFS, settings MountSettings) (*winFSPHandle, error) {
 	}
 	if h.isDrive {
 		h.driveTarget = winFSPDriveDevice(mountPoint)
+	} else if target, err := os.Readlink(mountPoint); err == nil {
+		h.linkTarget = target
 	}
 	return h, nil
 }
