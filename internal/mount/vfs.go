@@ -556,8 +556,17 @@ func (v *VFS) resolvePostRenameActual(ctx context.Context, rel string) string {
 		if folded != nil {
 			// A folded listing hit may be stale (old spelling on an
 			// eventually-consistent backend) or may reflect the backend's
-			// retained canonical spelling. Stat resolves the target and its
-			// stored Entry.Name disambiguates.
+			// retained canonical spelling. First Stat the listed spelling:
+			// if it still exists, the listing's stored spelling wins even if
+			// Stat(newRel) merely echoes the requested case. If it vanished,
+			// the listing was stale and Stat(newRel) resolves the new name.
+			foldedActual := relFromParts(parent, folded.Name)
+			if foldedEntry, ferr := v.backend.Stat(ctx, foldedActual); ferr == nil &&
+				foldedEntry.Name != "" && strings.EqualFold(foldedEntry.Name, base) {
+				return relFromParts(parent, foldedEntry.Name)
+			} else if ferr != nil && !errors.Is(ferr, os.ErrNotExist) {
+				return foldedActual
+			}
 			if actual, ok := resolveStat(); ok {
 				return actual
 			}

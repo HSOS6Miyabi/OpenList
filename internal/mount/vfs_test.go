@@ -1280,6 +1280,18 @@ type listFailingBackend struct {
 	failList atomic.Bool
 }
 
+// ciEchoStatBackend resolves case-insensitively like ciBackend but echoes the
+// requested basename from Stat, like several real backends do.
+type ciEchoStatBackend struct{ *ciBackend }
+
+func (b *ciEchoStatBackend) Stat(ctx context.Context, rel string) (Entry, error) {
+	e, err := b.ciBackend.Stat(ctx, rel)
+	if err == nil && rel != "." && rel != "" {
+		e.Name = stdpath.Base(rel)
+	}
+	return e, err
+}
+
 func (b *listFailingBackend) List(ctx context.Context, rel string) ([]Entry, error) {
 	if b.failList.Load() {
 		return nil, errors.New("injected list failure")
@@ -3990,6 +4002,54 @@ func TestVFSRenameCanonicalFallsBackToStatWhenListFails(t *testing.T) {
 	mb.mu.Unlock()
 	if oldExists || content != "first_second" {
 		t.Fatalf("after list-failure rename: oldExists=%v FOO=%q", oldExists, content)
+	}
+}
+
+func TestVFSNestedCaseOnlyRenameKeepsRetainedCasingSessions(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.dirs["dir"] = true
+	mb.dirs["dir/foo"] = true
+	mb.files["dir/foo/child"] = []byte("base")
+	cb := &ciEchoStatBackend{ciBackend: &ciBackend{memBackend: mb}}
+	v, err := NewVFS(cb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	writer, err := v.OpenFile("/dir/foo/child", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.WriteAt([]byte("PRE!"), 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Rename("/dir/foo", "/dir/FOO"); err != nil {
+		t.Fatalf("nested case-only directory rename: %v", err)
+	}
+	if _, err := writer.WriteAt([]byte("POST"), 4); err != nil {
+		t.Fatal(err)
+	}
+	if got := readVFSFile(t, v, "/dir/foo/child"); got != "PRE!POST" {
+		t.Fatalf("read canonical child after nested case-only rename = %q, want PRE!POST", got)
+	}
+	writer2, err := v.OpenFile("/dir/foo/child", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer2.WriteAt([]byte("2"), 8); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	mb.mu.Lock()
+	content := string(mb.files["dir/foo/child"])
+	mb.mu.Unlock()
+	if content != "PRE!POST2" {
+		t.Fatalf("backend after two writers = %q, want PRE!POST2", content)
 	}
 }
 
