@@ -711,7 +711,14 @@ func (c *rangeCache) Close() error {
 		if c.leasePath != "" {
 			if removesFile {
 				if leaseErr != nil {
-					if c.leaseRef == nil || c.leaseRef.pathStillOwned() {
+					owned, ownErr := true, error(nil)
+					if c.leaseRef != nil {
+						owned, ownErr = c.leaseRef.pathStillOwned()
+					}
+					if ownErr != nil {
+						leaseErr = errors.Join(leaseErr, ownErr)
+						c.leaseCleanupPath = c.leasePath
+					} else if owned {
 						if rmErr := os.Remove(c.leasePath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
 							leaseErr = errors.Join(leaseErr, rmErr)
 							c.leaseCleanupPath = c.leasePath
@@ -736,7 +743,13 @@ func (c *rangeCache) Close() error {
 		// Close calls.
 		var errs []error
 		if c.leaseCleanupPath != "" {
-			if c.leaseRef != nil && !c.leaseRef.pathStillOwned() {
+			owned, ownErr := true, error(nil)
+			if c.leaseRef != nil {
+				owned, ownErr = c.leaseRef.pathStillOwned()
+			}
+			if ownErr != nil {
+				errs = append(errs, ownErr)
+			} else if !owned {
 				c.leaseCleanupPath = ""
 			} else if err := os.Remove(c.leaseCleanupPath); err == nil || errors.Is(err, os.ErrNotExist) {
 				c.leaseCleanupPath = ""

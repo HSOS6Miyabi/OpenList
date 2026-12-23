@@ -240,17 +240,20 @@ func (l *cacheSessionLease) release() error {
 
 func (l *cacheSessionLease) releaseRemovesFile() bool { return true }
 
-func (l *cacheSessionLease) pathStillOwned() bool {
+func (l *cacheSessionLease) pathStillOwned() (bool, error) {
 	fallbackLeaseAcquireMu.Lock()
 	defer fallbackLeaseAcquireMu.Unlock()
 	if l == nil {
-		return false
+		return false, nil
 	}
 	data, err := os.ReadFile(l.path)
 	if err != nil {
-		return false
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
 	}
-	return fallbackLeaseRecordOwned(fallbackLeaseFields(string(data)), fallbackLeaseInstanceToken, l.id)
+	return fallbackLeaseRecordOwned(fallbackLeaseFields(string(data)), fallbackLeaseInstanceToken, l.id), nil
 }
 
 func newFallbackLeaseID() string {

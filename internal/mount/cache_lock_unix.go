@@ -38,4 +38,4 @@ func (l *cacheSessionLease) releaseRemovesFile() bool { return false }
 
 func (l *cacheSessionLease) heartbeat() error { return nil }
 
-func (l *cacheSessionLease) pathStillOwned() bool { return true }
+func (l *cacheSessionLease) pathStillOwned() (bool, error) { return true, nil }
