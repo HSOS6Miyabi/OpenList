@@ -1025,7 +1025,7 @@ func (v *VFS) overlayActiveWrites(rel string, entries []Entry) []Entry {
 	for i := range out {
 		addIndex(i)
 	}
-	appended := false
+	changed := false
 	for _, child := range children {
 		p, s := child.rel, child.s
 		s.mu.Lock()
@@ -1044,13 +1044,25 @@ func (v *VFS) overlayActiveWrites(rel string, entries []Entry) []Entry {
 			out[idx] = e
 			delete(exact, oldName)
 			exact[e.Name] = idx
+			changed = true
 			continue
 		}
 		matched := -1
-		for _, idx := range folded[strings.ToLower(e.Name)] {
+		foldKey := strings.ToLower(e.Name)
+		for _, idx := range folded[foldKey] {
 			if strings.EqualFold(out[idx].Name, e.Name) {
 				matched = idx
 				break
+			}
+		}
+		if matched < 0 {
+			// strings.ToLower is not a complete simple-fold key (for example
+			// long-s/ſ and final sigma), so fall back to EqualFold on misses.
+			for i := range out {
+				if strings.EqualFold(out[i].Name, e.Name) {
+					matched = i
+					break
+				}
 			}
 		}
 		if matched >= 0 {
@@ -1058,13 +1070,17 @@ func (v *VFS) overlayActiveWrites(rel string, entries []Entry) []Entry {
 			out[matched] = e
 			delete(exact, oldName)
 			exact[e.Name] = matched
+			if strings.ToLower(oldName) != foldKey {
+				folded[foldKey] = append(folded[foldKey], matched)
+			}
+			changed = true
 			continue
 		}
 		out = append(out, e)
 		addIndex(len(out) - 1)
-		appended = true
+		changed = true
 	}
-	if appended {
+	if changed {
 		sort.Slice(out, func(i, j int) bool { return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name) })
 	}
 	return out

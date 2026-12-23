@@ -4346,6 +4346,43 @@ func TestVFSOverlayUsesPerDirectorySessionIndex(t *testing.T) {
 	}
 }
 
+func TestVFSOverlayReplacesUnicodeEqualFoldEntry(t *testing.T) {
+	v, _ := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
+	defer v.Close()
+	writer, err := v.OpenFile("/s.txt", os.O_CREATE|os.O_RDWR, 0o666)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	if _, err := writer.Write([]byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	entries := v.overlayActiveWrites(".", []Entry{{Name: "ſ.txt", Size: 1, ModTime: time.Unix(1700000000, 0)}})
+	if len(entries) != 1 || entries[0].Name != "s.txt" || entries[0].Size != 3 {
+		t.Fatalf("overlay Unicode EqualFold replacement = %+v; want single s.txt size 3", entries)
+	}
+}
+
+func TestVFSOverlaySortsAfterCasefoldReplacement(t *testing.T) {
+	v, _ := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
+	defer v.Close()
+	writer, err := v.OpenFile("/B.txt", os.O_CREATE|os.O_RDWR, 0o666)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	if _, err := writer.Write([]byte("bee")); err != nil {
+		t.Fatal(err)
+	}
+	entries := v.overlayActiveWrites(".", []Entry{
+		{Name: "b.txt", Size: 1, ModTime: time.Unix(1700000000, 0)},
+		{Name: "A.txt", Size: 1, ModTime: time.Unix(1700000000, 0)},
+	})
+	if len(entries) != 2 || entries[0].Name != "A.txt" || entries[1].Name != "B.txt" {
+		t.Fatalf("overlay after replacement = %+v; want sorted A.txt, B.txt", entries)
+	}
+}
+
 func (b *blockingCreateBackend) Create(ctx context.Context, rel string, r io.Reader, size int64, modTime time.Time, overwrite bool) error {
 	if rel == b.blockRel {
 		b.once.Do(func() {
