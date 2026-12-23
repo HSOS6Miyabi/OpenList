@@ -56,6 +56,13 @@ func NewOpenListBackend(storage driver.Driver, basePath string) *OpenListBackend
 			if part != "" && part != "." && part != ".." {
 				if trimmed := strings.TrimRight(part, " ."); trimmed != "" {
 					parts[i] = trimmed
+				} else {
+					// Win32 resolves dot/space-only final components such as
+					// ".. ", ". " and "..." to the current directory; when
+					// used as a basePath they must become "." so child paths
+					// (which place the alias in an intermediate component)
+					// resolve to the same directory.
+					parts[i] = "."
 				}
 			}
 		}
@@ -98,6 +105,7 @@ func (b *OpenListBackend) fullPath(rel string) (string, error) {
 		// "...", ".. ") to the current directory; classify those whole-path
 		// aliases as the mounted root. Intermediate components are left to
 		// native Win32 resolution, which rejects trailing-dot directories.
+		// Backend spellings tolerate leading/trailing separators here.
 		if trimmed := strings.Trim(rel, "/"); trimmed != "" && trimmed != ".." && isDotSpaceOnly(trimmed) {
 			rel = "."
 		}

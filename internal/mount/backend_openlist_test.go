@@ -286,19 +286,40 @@ func TestOpenListBackendWindowsLocalBasePathAlias(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "foo", "bar", "a.txt"), []byte("alias"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(root, "foo", "parentfile"), []byte("parent"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	base := loadLocalTestStorage(t, root)
 	_ = base
 	driver, err := op.GetStorageByMountPath("/mount-test-" + strings.ReplaceAll(t.Name(), "/", "-"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	sub := NewOpenListBackend(driver, "/foo/bar.")
-	if _, err := sub.Stat(context.Background(), "a.txt"); err != nil {
-		t.Fatalf("child through aliased mounted subpath: %v", err)
-	}
-	entries, err := sub.List(context.Background(), ".")
-	if err != nil || len(entries) != 1 || entries[0].Name != "a.txt" {
-		t.Fatalf("aliased mounted subpath list = %+v, %v; want a.txt", entries, err)
+	for _, tc := range []struct {
+		base      string
+		child     string
+		entryName string
+	}{
+		{"/foo/bar.", "a.txt", "a.txt"},
+		{"/foo/bar...", "a.txt", "a.txt"},
+		{"/foo/. ", "parentfile", "bar"},
+		{"/foo/...", "parentfile", "bar"},
+		{"/foo/.. ", "parentfile", "bar"},
+	} {
+		sub := NewOpenListBackend(driver, tc.base)
+		if _, err := sub.Stat(context.Background(), tc.child); err != nil {
+			t.Fatalf("child through aliased mounted subpath %q: %v", tc.base, err)
+		}
+		entries, err := sub.List(context.Background(), ".")
+		found := false
+		for _, entry := range entries {
+			if entry.Name == tc.entryName {
+				found = true
+			}
+		}
+		if err != nil || !found {
+			t.Fatalf("aliased mounted subpath %q list = %+v, %v; want %q", tc.base, entries, err, tc.entryName)
+		}
 	}
 }
 
