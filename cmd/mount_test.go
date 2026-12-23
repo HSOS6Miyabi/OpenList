@@ -373,6 +373,15 @@ func TestValidateMountCacheOverlap(t *testing.T) {
 		if err := validateMountCacheOverlap(mountPoint, eff, caps); err == nil {
 			t.Fatal("device-prefix trailing-space cache normalized inside mount target was accepted")
 		}
+		literalSpaced := `\\?\` + mountPoint + " "
+		if err := os.Mkdir(literalSpaced, 0o700); err == nil {
+			if got := normalizeConvertedExtendedComponents(`\\?\Volume{00000000-0000-0000-0000-000000000000}\work\mnt \cache`); got != `\\?\Volume{00000000-0000-0000-0000-000000000000}\work\mnt\cache` {
+				t.Fatalf("converted extended component normalization = %q", got)
+			}
+			_ = os.Remove(literalSpaced)
+		} else if !os.IsExist(err) {
+			t.Fatal(err)
+		}
 		vol := filepath.VolumeName(mountPoint)
 		if len(vol) == 2 && vol[1] == ':' {
 			adminRoot := `\\localhost\` + strings.ToUpper(vol[:1]) + `$\` + strings.TrimPrefix(mountPoint, vol+`\`)

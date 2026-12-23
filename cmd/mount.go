@@ -594,6 +594,12 @@ func canonicalLocalPath(path string) (string, error) {
 			}
 		}
 		path = normalizeWindowsInputPath(path)
+		if !extendedPath && strings.HasPrefix(strings.ToLower(path), `\\?\`) {
+			// A non-\\?\ device spelling such as \\.\Volume{...}\dir still
+			// goes through Win32 trailing-dot/space normalization, even
+			// though converting it to \\?\ is needed for probing the volume.
+			path = normalizeConvertedExtendedComponents(path)
+		}
 	}
 	abs := path
 	if extendedPath {
@@ -671,6 +677,25 @@ func trimMountPath(path string) string {
 		}
 	}
 	return strings.TrimSpace(path)
+}
+
+func normalizeConvertedExtendedComponents(path string) string {
+	const prefix = `\\?\`
+	if !strings.HasPrefix(path, prefix) {
+		return path
+	}
+	parts := strings.Split(strings.TrimPrefix(path, prefix), `\`)
+	for i, part := range parts {
+		if part == "." || part == ".." {
+			continue
+		}
+		trimmed := strings.TrimRight(part, " .")
+		if trimmed == "" {
+			trimmed = "."
+		}
+		parts[i] = trimmed
+	}
+	return prefix + strings.Join(parts, `\`)
 }
 
 // normalizeWindowsInputPath strips only drive-letter extended prefixes and
