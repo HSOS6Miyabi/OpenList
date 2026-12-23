@@ -561,9 +561,35 @@ func (v *VFS) resolvePostRenameActual(ctx context.Context, rel string) string {
 			// Stat(newRel) merely echoes the requested case. If it vanished,
 			// the listing was stale and Stat(newRel) resolves the new name.
 			foldedActual := relFromParts(parent, folded.Name)
-			if foldedEntry, ferr := v.backend.Stat(ctx, foldedActual); ferr == nil &&
-				foldedEntry.Name != "" && strings.EqualFold(foldedEntry.Name, base) {
+			var foldedEntry Entry
+			var ferr error
+			for attempt := 0; attempt < 2; attempt++ {
+				foldedEntry, ferr = v.backend.Stat(ctx, foldedActual)
+				if ferr == nil || errors.Is(ferr, os.ErrNotExist) {
+					break
+				}
+			}
+			if ferr == nil && foldedEntry.Name != "" && strings.EqualFold(foldedEntry.Name, base) {
+				// A fresh exact listing for the requested spelling wins; this
+				// handles case-changing backends whose first listing was stale.
+				if fresh, rerr := v.backend.List(ctx, parent); rerr == nil {
+					for i := range fresh {
+						if fresh[i].Name == base {
+							return relFromParts(parent, fresh[i].Name)
+						}
+					}
+				}
 				return relFromParts(parent, foldedEntry.Name)
+			}
+			if ferr != nil && !errors.Is(ferr, os.ErrNotExist) {
+				if fresh, rerr := v.backend.List(ctx, parent); rerr == nil {
+					for i := range fresh {
+						if fresh[i].Name == base {
+							return relFromParts(parent, fresh[i].Name)
+						}
+					}
+				}
+				return foldedActual
 			}
 			if actual, ok := resolveStat(); ok {
 				return actual

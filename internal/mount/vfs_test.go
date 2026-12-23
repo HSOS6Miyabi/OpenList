@@ -1298,6 +1298,18 @@ type staleFoldedListBackend struct {
 	failFolded atomic.Bool
 }
 
+type echoStatFailOnceBackend struct {
+	*ciEchoStatBackend
+	failOnce atomic.Bool
+}
+
+func (b *echoStatFailOnceBackend) Stat(ctx context.Context, rel string) (Entry, error) {
+	if b.failOnce.Swap(false) && rel == "dir/foo" {
+		return Entry{}, errors.New("injected transient folded Stat failure")
+	}
+	return b.ciEchoStatBackend.Stat(ctx, rel)
+}
+
 func (b *staleFoldedListBackend) List(ctx context.Context, rel string) ([]Entry, error) {
 	if b.staleList.Load() && rel == "." {
 		return []Entry{{Name: "foo.txt", Size: 5, ModTime: time.Unix(1700000000, 0)}}, nil
@@ -1306,7 +1318,7 @@ func (b *staleFoldedListBackend) List(ctx context.Context, rel string) ([]Entry,
 }
 
 func (b *staleFoldedListBackend) Stat(ctx context.Context, rel string) (Entry, error) {
-	if b.failFolded.Load() && rel == "foo.txt" {
+	if b.failFolded.Swap(false) && rel == "foo.txt" {
 		return Entry{}, errors.New("injected folded Stat failure")
 	}
 	return b.ciCaseChangingBackend.Stat(ctx, rel)
@@ -4107,6 +4119,40 @@ func TestVFSRenameUsesNewStatWhenFoldedStatFails(t *testing.T) {
 	mb.mu.Unlock()
 	if oldExists || content != "first_second" {
 		t.Fatalf("after stale folded Stat failure: oldExists=%v FOO=%q", oldExists, content)
+	}
+}
+
+func TestVFSRenameRetriesTransientFoldedStatFailureOnEchoBackend(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.dirs["dir"] = true
+	mb.dirs["dir/foo"] = true
+	mb.files["dir/foo/child"] = []byte("base")
+	cb := &ciEchoStatBackend{ciBackend: &ciBackend{memBackend: mb}}
+	fb := &echoStatFailOnceBackend{ciEchoStatBackend: cb}
+	v, err := NewVFS(fb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	writer, err := v.OpenFile("/dir/foo/child", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.WriteAt([]byte("PRE!"), 0); err != nil {
+		t.Fatal(err)
+	}
+	fb.failOnce.Store(true)
+	if err := v.Rename("/dir/foo", "/dir/FOO"); err != nil {
+		t.Fatalf("rename with transient folded Stat failure: %v", err)
+	}
+	if _, err := writer.WriteAt([]byte("POST"), 4); err != nil {
+		t.Fatal(err)
+	}
+	if got := readVFSFile(t, v, "/dir/foo/child"); got != "PRE!POST" {
+		t.Fatalf("canonical child after transient folded Stat failure = %q, want PRE!POST", got)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
 
