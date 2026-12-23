@@ -87,3 +87,6 @@ func mountWinFSP(_ *VFS, _ MountSettings) (*winFSPHandle, error) {
 func (*winFSPHandle) Unmount() error {
 	return errWinFSPUnsupported
 }
+
+// MountPointActive is only meaningful on Windows, where WinFsp is available.
+func MountPointActive(string) bool { return false }

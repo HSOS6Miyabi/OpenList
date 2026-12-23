@@ -431,6 +431,21 @@ func waitForWinFSPGone(mountPoint string, isDrive bool, timeout time.Duration) e
 	}
 }
 
+// MountPointActive reports whether a mounted WinFsp drive or directory
+// junction is still present. It is used to detect an out-of-band unmount
+// (for example net use X: /delete) that does not deliver an interrupt.
+func MountPointActive(mountPoint string) bool {
+	normalized, isDrive, err := normalizeWinFSPMountPoint(mountPoint)
+	if err != nil {
+		return false
+	}
+	if isDrive {
+		return winFSPDriveInUse(normalized)
+	}
+	_, err = os.Lstat(normalized)
+	return err == nil
+}
+
 // winFSPMountFailure wraps a go-winfsp mount error with a hint that points at
 // the usual causes: WinFsp not installed or its launcher service not running,
 // the drive letter in use, missing privileges, or invalid mount shape.

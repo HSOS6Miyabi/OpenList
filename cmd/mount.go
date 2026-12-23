@@ -379,7 +379,27 @@ func runMount(cmd *cobra.Command, args []string) error {
 		mode = "network"
 	}
 	fmt.Fprintf(out, "mounted %s at %s as %s drive; press Ctrl+C to unmount\n", opts.Remote, opts.MountPoint, mode)
-	<-ctx.Done()
+	externallyUnmounted := false
+	ticker := time.NewTicker(time.Second)
+	missingPolls := 0
+waitLoop:
+	for {
+		select {
+		case <-ctx.Done():
+			break waitLoop
+		case <-ticker.C:
+			if mount.MountPointActive(opts.MountPoint) {
+				missingPolls = 0
+				continue
+			}
+			missingPolls++
+			if missingPolls >= 2 {
+				externallyUnmounted = true
+				break waitLoop
+			}
+		}
+	}
+	ticker.Stop()
 	// Restore default signal handling so a second Ctrl+C can force-exit if a
 	// backend flush/unmount hangs on a dead connection.
 	stop()
@@ -401,6 +421,9 @@ func runMount(cmd *cobra.Command, args []string) error {
 			return errors.Join(ctx.Err(), fmt.Errorf("unmounted %s but flushing staged writes failed: %w", opts.MountPoint, err))
 		}
 		return fmt.Errorf("unmounted %s but flushing staged writes failed: %w", opts.MountPoint, err)
+	}
+	if externallyUnmounted {
+		fmt.Fprintf(out, "mount point %s was unmounted externally\n", opts.MountPoint)
 	}
 	fmt.Fprintf(out, "unmounted %s\n", opts.MountPoint)
 	if canceledDuringMount {
