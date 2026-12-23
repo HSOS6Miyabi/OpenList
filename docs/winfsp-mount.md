@@ -36,6 +36,10 @@ OpenList 可执行文件所在机器上运行：
 冒号作为普通字符（如 `/drive/2026:archive`）。如果所选存储是带
 `ref:/...` Remark 的 Reference 驱动，挂载会先递归初始化它引用的已启用存储。
 大小写敏感后端同时存在 `Report.txt` 与 `report.txt` 时优先精确匹配请求拼写。
+解析 `remote` 时会去除前导空白与尾部的 tab/CR/LF，但保留尾部普通空格：
+Windows 本地路径的 `foo/.. `、`foo/. ` 等 Win32 尾随空格别名依赖这一空格；
+不需要别名时请避免无意添加尾随空格。extended `\\?\` 根中字面名称若以
+tab/CR/LF 结尾，目前会被上述清理截断，不能通过该语法寻址。
 
 默认挂载是 **网络驱动器**。例如挂载到 `Z:` 时，`Get-PSDrive` 会显示
 `DisplayRoot = \\OpenList\OpenList-Z`，同时也可以通过该 UNC 路径访问。共享名
