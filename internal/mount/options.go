@@ -269,7 +269,7 @@ func (o Options) validateScalarValues(mode CacheMode) error {
 	// on backend capabilities (streaming vs range, read-only), so Resolve
 	// performs their empty-directory validation; writable off falls back to
 	// the default directory there.
-	if o.isExplicit("vfs-cache-dir") && strings.TrimSpace(o.CacheDir) == "" && mode == CacheModeFull {
+	if o.isExplicit("vfs-cache-dir") && trimPathWhitespace(o.CacheDir) == "" && mode == CacheModeFull {
 		return optErrorf("vfs-cache-dir must not be empty with vfs-cache-mode=%s", mode)
 	}
 	return nil
@@ -429,7 +429,7 @@ func (o Options) Resolve(caps Capabilities) (EffectiveOptions, error) {
 		eff.CacheMode = mode
 	}
 	if o.isExplicit("vfs-cache-dir") {
-		eff.CacheDir = strings.TrimSpace(o.CacheDir)
+		eff.CacheDir = trimPathWhitespace(o.CacheDir)
 	}
 	if o.isExplicit("vfs-cache-max-size") {
 		eff.CacheMaxSize = o.CacheMaxSize
@@ -465,11 +465,11 @@ func (o Options) Resolve(caps Capabilities) (EffectiveOptions, error) {
 			"vfs-cache-mode=off cannot be used with backend %q: it does not support range reads (StreamingOnly=%t, RangeReads=%t); use auto, minimal, writes or full",
 			caps.Driver, caps.StreamingOnly, caps.RangeReads)
 	}
-	if eff.CacheMode != CacheModeOff && strings.TrimSpace(eff.CacheDir) == "" &&
+	if eff.CacheMode != CacheModeOff && trimPathWhitespace(eff.CacheDir) == "" &&
 		(usesRangeCache || !eff.ReadOnly) {
 		return EffectiveOptions{}, optErrorf("vfs-cache-dir must not be empty when vfs-cache-mode=%s", eff.CacheMode)
 	}
-	if eff.CacheMode == CacheModeOff && !eff.ReadOnly && strings.TrimSpace(eff.CacheDir) == "" {
+	if eff.CacheMode == CacheModeOff && !eff.ReadOnly && trimPathWhitespace(eff.CacheDir) == "" {
 		// Writable off-mode mounts still stage uploads in a cache directory;
 		// report the default directory so dry-run matches the actual staging
 		// location instead of printing an empty path.

@@ -335,6 +335,18 @@ func TestValidateMountCacheOverlap(t *testing.T) {
 			ct, cerr := canonicalLocalPath(eff.CacheDir)
 			t.Fatalf("extended path with literal trailing-dot component rejected: %v (mount=%q cache=%q canonicalErr=%v)", err, mp, ct, cerr)
 		}
+		extVol := filepath.VolumeName(root)
+		if len(extVol) == 2 && extVol[1] == ':' {
+			uncDir := `\\?\UNC\localhost\` + strings.ToUpper(extVol[:1]) + `$\` + strings.TrimPrefix(root, extVol+`\`)
+			eff.CacheDir = uncDir + `\mnt.\cache`
+			if err := validateMountCacheOverlap(`\\?\`+mountPoint+".", eff, caps); err == nil {
+				t.Fatal("extended UNC literal trailing-dot cache inside extended mount accepted")
+			}
+		}
+		eff.CacheDir = filepath.Join(mountPoint, "cache")
+		if err := validateMountCacheOverlap(`\\?\`+mountPoint+" ", eff, caps); err != nil {
+			t.Fatalf("literal trailing-space extended mount point falsely overlaps normal cache: %v", err)
+		}
 		vol := filepath.VolumeName(mountPoint)
 		if len(vol) == 2 && vol[1] == ':' {
 			adminRoot := `\\localhost\` + strings.ToUpper(vol[:1]) + `$\` + strings.TrimPrefix(mountPoint, vol+`\`)

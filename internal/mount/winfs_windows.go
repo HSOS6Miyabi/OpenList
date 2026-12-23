@@ -321,7 +321,7 @@ func validateWinFSPMountSettings(settings MountSettings) (string, bool, error) {
 // normalizeWinFSPMountPoint converts user input to the exact form WinFsp
 // expects. It reports whether the result is a drive letter.
 func normalizeWinFSPMountPoint(raw string) (mountPoint string, isDrive bool, err error) {
-	s := strings.TrimSpace(raw)
+	s := trimPathWhitespace(raw)
 	if s == "" {
 		return "", false, errors.New("mount: mount point is empty; pass a free drive letter such as X: or a directory path")
 	}

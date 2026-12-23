@@ -342,6 +342,8 @@ func TestNormalizeWinFSPMountPoint(t *testing.T) {
 		{raw: `C:\mount\dir`},
 		{raw: `\\?\C:\mount\dir`},
 		{raw: `//?/C:/mount/dir`, want: `C:\mount\dir`},
+		{raw: `\\?\C:\mount\dir `, want: `C:\mount\dir `},
+		{raw: `//?/C:/mount/dir `, want: `C:\mount\dir `},
 		{raw: `\\?\Volume{12345678-1234-1234-1234-123456789abc}\mnt`, want: `\\?\Volume{12345678-1234-1234-1234-123456789abc}\mnt`},
 		{raw: `\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy1\mnt`, want: `\\?\GLOBALROOT\Device\HarddiskVolumeShadowCopy1\mnt`},
 		{raw: `\\server\share`, wantErr: true},

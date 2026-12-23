@@ -477,7 +477,7 @@ func mountCacheDirNeededEarly(mode mount.CacheMode) bool {
 }
 
 func validateMountCacheDir(path string) error {
-	path = strings.TrimSpace(path)
+	path = trimMountPath(path)
 	if path == "" {
 		return nil
 	}
@@ -512,7 +512,7 @@ func validateMountCacheDir(path string) error {
 // unusable symlink) at the reserved write-staging path that createWriteSession
 // will create. Read-only mounts skip this because they never stage uploads.
 func validateMountWriteStaging(path string) error {
-	path = strings.TrimSpace(path)
+	path = trimMountPath(path)
 	if path == "" {
 		path = os.TempDir()
 	}
@@ -530,7 +530,7 @@ func validateMountCacheOverlap(mountPoint string, effective mount.EffectiveOptio
 	if effective.NetworkMode || !mountCacheDirNeeded(effective.CacheMode, effective.ReadOnly, caps.StreamingOnly, caps.RangeReads) {
 		return nil
 	}
-	cacheRoot := strings.TrimSpace(effective.CacheDir)
+	cacheRoot := trimMountPath(effective.CacheDir)
 	if cacheRoot == "" {
 		return nil
 	}
@@ -576,7 +576,7 @@ func validateMountCacheOverlap(mountPoint string, effective mount.EffectiveOptio
 }
 
 func canonicalLocalPath(path string) (string, error) {
-	path = strings.TrimSpace(path)
+	path = trimMountPath(path)
 	if path == "" {
 		return "", nil
 	}
@@ -614,8 +614,13 @@ func canonicalLocalPath(path string) (string, error) {
 	var tail []string
 	for {
 		probePath := cur
-		if extendedPath && len(probePath) >= 2 && probePath[1] == ':' {
-			probePath = `\\?\` + probePath
+		if extendedPath {
+			if len(probePath) >= 2 && probePath[1] == ':' {
+				probePath = `\\?\` + probePath
+			} else if strings.HasPrefix(probePath, `\\`) &&
+				!strings.HasPrefix(probePath, `\\?\`) && !strings.HasPrefix(probePath, `\\.\`) {
+				probePath = `\\?\UNC\` + strings.TrimPrefix(probePath, `\\`)
+			}
 		}
 		if runtime.GOOS == "windows" {
 			if resolved, rerr := resolveExistingFinalPath(probePath); rerr == nil {
@@ -648,6 +653,16 @@ func canonicalLocalPath(path string) (string, error) {
 		tail = append(tail, part)
 		cur = parent
 	}
+}
+
+// trimMountPath trims option whitespace but preserves a significant trailing
+// space when the path uses extended Windows syntax (\\?\ or //?/).
+func trimMountPath(path string) string {
+	left := strings.TrimLeft(path, " \t\r\n")
+	if strings.HasPrefix(left, `\\?\`) || strings.HasPrefix(left, `//?/`) {
+		return left
+	}
+	return strings.TrimSpace(path)
 }
 
 // normalizeWindowsInputPath strips only drive-letter extended prefixes and
