@@ -147,6 +147,9 @@ type rangeKeyState struct {
 	size   int64
 	gen    uint64
 	blocks map[int64]*rangeBlockEntry
+	// terminalBlock caches the highest short block seen for unknown-size
+	// keys so prefetch does not scan every cached block on each read.
+	terminalBlock int64
 }
 
 type rangeBlockEntry struct {
@@ -800,10 +803,11 @@ func (c *rangeCache) keyForReadLocked(hash string, size int64, now time.Time) (*
 	ks := c.keys[hash]
 	if ks == nil {
 		ks = &rangeKeyState{
-			hash:   hash,
-			size:   size,
-			gen:    c.nextGen,
-			blocks: make(map[int64]*rangeBlockEntry),
+			hash:          hash,
+			size:          size,
+			gen:           c.nextGen,
+			blocks:        make(map[int64]*rangeBlockEntry),
+			terminalBlock: -1,
 		}
 		c.nextGen++
 		c.keys[hash] = ks
@@ -831,6 +835,7 @@ func (c *rangeCache) purgeKeyLocked(ks *rangeKeyState) []string {
 		}
 	}
 	clear(ks.blocks)
+	ks.terminalBlock = -1
 	return paths
 }
 
@@ -845,6 +850,9 @@ func (c *rangeCache) removeEntryLocked(e *rangeBlockEntry) string {
 	e.removed = true
 	if e.ks != nil && e.ks.blocks[e.block] == e {
 		delete(e.ks.blocks, e.block)
+		if e.ks.terminalBlock == e.block {
+			e.ks.terminalBlock = -1
+		}
 	}
 	if e.lruElem != nil {
 		c.lru.Remove(e.lruElem)
@@ -1561,6 +1569,11 @@ func (c *rangeCache) commitBlock(fl *rangeBlockFlight, data []byte) {
 		}
 	}
 	ks.blocks[fl.block] = e
+	if e.length >= 0 && e.length < rangeBlockLength(ks.size, e.block, c.blockSize) {
+		if e.block > ks.terminalBlock {
+			ks.terminalBlock = e.block
+		}
+	}
 	c.totalSize += e.length
 	pruneEmptied(false)
 	c.mu.Unlock()
@@ -1632,11 +1645,21 @@ func (c *rangeCache) schedulePrefetch(hash string, size, after, readAhead int64,
 	gen := ks.gen
 	terminalBlock := int64(-1)
 	if size == math.MaxInt64 {
-		for idx, e := range ks.blocks {
-			if idx > terminalBlock && e.length >= 0 && e.length < rangeBlockLength(size, idx, c.blockSize) &&
+		if ks.terminalBlock >= 0 {
+			if e := ks.blocks[ks.terminalBlock]; e != nil && e.length >= 0 &&
+				e.length < rangeBlockLength(size, e.block, c.blockSize) &&
 				(c.maxAge <= 0 || now.Sub(e.cachedAt) < c.maxAge) {
-				terminalBlock = idx
+				terminalBlock = ks.terminalBlock
 			}
+		}
+		if terminalBlock < 0 {
+			for idx, e := range ks.blocks {
+				if idx > terminalBlock && e.length >= 0 && e.length < rangeBlockLength(size, idx, c.blockSize) &&
+					(c.maxAge <= 0 || now.Sub(e.cachedAt) < c.maxAge) {
+					terminalBlock = idx
+				}
+			}
+			ks.terminalBlock = terminalBlock
 		}
 	}
 	if terminalBlock >= 0 && firstBlock > terminalBlock {

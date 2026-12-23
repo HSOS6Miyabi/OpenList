@@ -1012,7 +1012,20 @@ func (v *VFS) overlayActiveWrites(rel string, entries []Entry) []Entry {
 		return entries
 	}
 	out := append([]Entry(nil), entries...)
-	changed := false
+	exact := make(map[string]int, len(out))
+	folded := make(map[string][]int, len(out))
+	addIndex := func(i int) {
+		name := out[i].Name
+		if _, exists := exact[name]; !exists {
+			exact[name] = i
+		}
+		key := strings.ToLower(name)
+		folded[key] = append(folded[key], i)
+	}
+	for i := range out {
+		addIndex(i)
+	}
+	appended := false
 	for _, child := range children {
 		p, s := child.rel, child.s
 		s.mu.Lock()
@@ -1026,29 +1039,32 @@ func (v *VFS) overlayActiveWrites(rel string, entries []Entry) []Entry {
 			continue
 		}
 		e := Entry{Name: stdpath.Base(p), Size: st.Size(), ModTime: st.ModTime()}
-		replaced := false
-		for i := range out {
-			if out[i].Name == e.Name {
-				out[i] = e
-				replaced = true
+		if idx, ok := exact[e.Name]; ok {
+			oldName := out[idx].Name
+			out[idx] = e
+			delete(exact, oldName)
+			exact[e.Name] = idx
+			continue
+		}
+		matched := -1
+		for _, idx := range folded[strings.ToLower(e.Name)] {
+			if strings.EqualFold(out[idx].Name, e.Name) {
+				matched = idx
 				break
 			}
 		}
-		if !replaced {
-			for i := range out {
-				if strings.EqualFold(out[i].Name, e.Name) {
-					out[i] = e
-					replaced = true
-					break
-				}
-			}
+		if matched >= 0 {
+			oldName := out[matched].Name
+			out[matched] = e
+			delete(exact, oldName)
+			exact[e.Name] = matched
+			continue
 		}
-		if !replaced {
-			out = append(out, e)
-		}
-		changed = true
+		out = append(out, e)
+		addIndex(len(out) - 1)
+		appended = true
 	}
-	if changed {
+	if appended {
 		sort.Slice(out, func(i, j int) bool { return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name) })
 	}
 	return out
