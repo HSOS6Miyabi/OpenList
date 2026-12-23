@@ -175,6 +175,7 @@ type rangeFlightID struct {
 	hash  string
 	gen   uint64
 	block int64
+	want  int64
 }
 
 // rangeBlockFlight is one in-flight fetch of one block. data and err are
@@ -833,6 +834,14 @@ func (c *rangeCache) keyForReadLocked(hash string, size int64, now time.Time) (*
 			return ks, nil
 		}
 		if size == math.MaxInt64 && ks.size == ks.observedSize {
+			for idx, e := range ks.blocks {
+				if e.length >= 0 && e.length < rangeBlockLength(size, idx, c.blockSize) {
+					// A finite-size tail fetch only asked for the remaining
+					// bytes and cannot reveal growth. Re-probe shorts with
+					// the full unknown-size block width before trusting EOF.
+					e.forceRevalidate = true
+				}
+			}
 			ks.size = size
 			return ks, nil
 		}
@@ -1160,7 +1169,7 @@ func (c *rangeCache) acquireBlock(hash string, size, blockIdx, want int64, fetch
 			stale = append(stale, p)
 		}
 	}
-	fid := rangeFlightID{hash: hash, gen: ks.gen, block: blockIdx}
+	fid := rangeFlightID{hash: hash, gen: ks.gen, block: blockIdx, want: want}
 	fl := c.inflight[fid]
 	if fl == nil {
 		fl = &rangeBlockFlight{
@@ -1703,7 +1712,7 @@ func (c *rangeCache) schedulePrefetch(hash string, size, after, readAhead int64,
 				continue
 			}
 		}
-		if _, ok := c.inflight[rangeFlightID{hash: hash, gen: gen, block: b}]; ok {
+		if _, ok := c.inflight[rangeFlightID{hash: hash, gen: gen, block: b, want: blockLen}]; ok {
 			continue
 		}
 		tasks = append(tasks, rangePrefetchTask{
@@ -1779,7 +1788,7 @@ func (c *rangeCache) runPrefetch(task rangePrefetchTask) {
 			return
 		}
 	}
-	fid := rangeFlightID{hash: task.hash, gen: task.gen, block: task.block}
+	fid := rangeFlightID{hash: task.hash, gen: task.gen, block: task.block, want: want}
 	if c.inflight[fid] != nil {
 		c.mu.Unlock()
 		return

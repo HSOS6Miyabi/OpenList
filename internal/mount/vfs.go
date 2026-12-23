@@ -2767,7 +2767,7 @@ func (f *vfsFile) readAtLocked(p []byte, off int64) (int, error) {
 	n, err := f.v.readAt(f.v.ctx, f.rel, readEntry, off, p, &f.direct)
 	err = f.v.mapClosedError(err)
 	readEnd := off + int64(n)
-	if f.sizeDiscovered && (readEnd > f.entry.Size || (errors.Is(err, io.EOF) && (readEnd < f.entry.Size || n == 0))) {
+	if f.sizeDiscovered && ((n > 0 && readEnd > f.entry.Size) || (errors.Is(err, io.EOF) && (readEnd < f.entry.Size || n == 0))) {
 		// A read crossed the previously discovered end, or reached EOF before
 		// it: the object grew/shrank or was replaced in place. Drop the stale
 		// length; Stat rescans. An ordinary data-bearing EOF exactly at the

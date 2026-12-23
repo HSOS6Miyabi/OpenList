@@ -3237,3 +3237,103 @@ func TestRangeCacheUnknownKnownTransitionsShareTrimmedBlocks(t *testing.T) {
 		t.Fatalf("fetch calls = %d, want 5 (3 initial + revalidate blocks 0 and 1)", src.callCount())
 	}
 }
+
+func TestRangeCacheUnknownReadDoesNotJoinShorterKnownFlight(t *testing.T) {
+	const block = int64(4)
+	c, _ := newRCTestCache(t, block, 0, 0)
+	defer c.Close()
+	initial := rcTestContent(10)
+	src := newRCTestSource(initial)
+	rcTestMustRead(t, c, "k", math.MaxInt64, 0, 10, src.fetch, 0)
+	c.TrimBlocksToSize("k", 10)
+	grown := []byte("0123456789ab")
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	fetch := func(_ context.Context, off, length int64) (io.ReadCloser, error) {
+		data := grown
+		if length == 2 {
+			once.Do(func() { close(started) })
+			<-release
+		}
+		if off >= int64(len(data)) {
+			return io.NopCloser(bytes.NewReader(nil)), nil
+		}
+		end := off + length
+		if end > int64(len(data)) {
+			end = int64(len(data))
+		}
+		return io.NopCloser(bytes.NewReader(data[off:end])), nil
+	}
+	knownDone := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 2)
+		_, err := c.ReadAt(context.Background(), "k", 10, 8, buf, fetch, 0)
+		knownDone <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("known-size terminal flight did not start")
+	}
+	unknownDone := make(chan struct {
+		n   int
+		buf []byte
+		err error
+	}, 1)
+	go func() {
+		buf := make([]byte, 4)
+		n, err := c.ReadAt(context.Background(), "k", math.MaxInt64, 8, buf, fetch, 0)
+		unknownDone <- struct {
+			n   int
+			buf []byte
+			err error
+		}{n, buf, err}
+	}()
+	select {
+	case res := <-unknownDone:
+		if res.n != 4 || res.err != nil || string(res.buf) != "89ab" {
+			close(release)
+			<-knownDone
+			t.Fatalf("unknown read joined shorter known flight: %q n=%d err=%v", res.buf[:res.n], res.n, res.err)
+		}
+	case <-time.After(2 * time.Second):
+		close(release)
+		<-knownDone
+		t.Fatal("unknown read blocked behind shorter known flight")
+	}
+	close(release)
+	if err := <-knownDone; err != nil {
+		t.Fatalf("known read error = %v", err)
+	}
+}
+
+func TestRangeCacheUnknownReadRevalidatesFiniteTailAfterTransition(t *testing.T) {
+	const block = int64(4)
+	c, _ := newRCTestCache(t, block, 0, 0)
+	defer c.Close()
+	initial := rcTestContent(10)
+	src := newRCTestSource(initial)
+	rcTestMustRead(t, c, "k", math.MaxInt64, 0, 10, src.fetch, 0)
+	c.TrimBlocksToSize("k", 10)
+	grown := []byte("0123456789ab")
+	fetch := func(_ context.Context, off, length int64) (io.ReadCloser, error) {
+		if off >= int64(len(grown)) {
+			return io.NopCloser(bytes.NewReader(nil)), nil
+		}
+		end := off + length
+		if end > int64(len(grown)) {
+			end = int64(len(grown))
+		}
+		return io.NopCloser(bytes.NewReader(grown[off:end])), nil
+	}
+	buf2 := make([]byte, 2)
+	if n, err := c.ReadAt(context.Background(), "k", 10, 8, buf2, fetch, 0); n != 2 || err != nil || string(buf2) != "89" {
+		t.Fatalf("known finite-tail read = %q n=%d err=%v", buf2[:n], n, err)
+	}
+	buf4 := make([]byte, 4)
+	n, err := c.ReadAt(context.Background(), "k", math.MaxInt64, 8, buf4, fetch, 0)
+	if n != 4 || err != nil || string(buf4) != "89ab" {
+		t.Fatalf("unknown read after finite tail = %q n=%d err=%v; want 89ab/4/nil", buf4[:n], n, err)
+	}
+}

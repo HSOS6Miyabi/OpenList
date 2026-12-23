@@ -7261,6 +7261,40 @@ func TestVFSUnknownSizeEOFPreservesDiscoveredSize(t *testing.T) {
 	}
 }
 
+func TestVFSUnknownSizeZeroLengthReadPastEndKeepsDiscovery(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["zero-read.bin"] = []byte("01234567")
+	cb := &countingRangeBackend{Backend: &stableUnknownSizeBackend{memBackend: mb}}
+	eff := testEffective(CacheModeFull, t.TempDir())
+	eff.ReadChunkSize = 4
+	eff.ReadAhead = 0
+	eff.AttrTimeout = 0
+	eff.DirCacheTime = 0
+	v, err := NewVFS(cb, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	f, err := v.OpenFile("/zero-read.bin", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if st, err := f.Stat(); err != nil || st.Size() != 8 {
+		t.Fatalf("initial Stat = %v, %v; want 8", st, err)
+	}
+	before := cb.fetchCount()
+	if n, rerr := f.ReadAt(nil, 9); n != 0 || rerr != nil {
+		t.Fatalf("zero-length read past end = n=%d err=%v", n, rerr)
+	}
+	if st, err := f.Stat(); err != nil || st.Size() != 8 {
+		t.Fatalf("Stat after zero-length read = %v, %v; want 8", st, err)
+	}
+	if after := cb.fetchCount(); after != before {
+		t.Fatalf("zero-length read caused rescan: fetches before=%d after=%d", before, after)
+	}
+}
+
 func TestVFSUnknownSizeStatThenUnknownReadKeepsRetainedBlocks(t *testing.T) {
 	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
 	mb.files["stat-retain.bin"] = []byte("0123456789")
