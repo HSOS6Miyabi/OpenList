@@ -114,7 +114,8 @@ openlist.exe --data data mount cloud: X: --read-only --volname MyCloud
 IEC 后缀均按 1024 进制），也接受小数和 `off`。与 rclone 的 `SizeSuffix` 一致，
 **无后缀数字按 KiB 解析**；纯字节数请加 `B`（例如 `512B`）。时间参数支持 Go
 风格时长（`500ms`、`30s`、`1.5h` 等）以及 `d`、`w`，`off`/`0` 表示禁用或
-永不过期。
+永不过期。例外：`--vfs-read-chunk-size` 必须为正数（`off`/`0` 会被拒绝，
+省略该参数则使用自动 profile 值）。
 
 | 参数 | 默认 | 含义 |
 | --- | --- | --- |
