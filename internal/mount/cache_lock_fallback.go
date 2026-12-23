@@ -113,6 +113,7 @@ func fallbackLeaseOwnerDead(path string) (string, bool) {
 	record := string(data)
 	fields := strings.Fields(string(data))
 	pid, err := strconv.Atoi(strings.TrimSpace(firstFallbackField(fields)))
+	const fallbackLeaseStaleAge = 5 * time.Minute
 	if err != nil || len(fields) < 2 {
 		// Legacy fallback leases had no owner content. Only reclaim an
 		// unparseable file after a grace period so a creator that has opened
@@ -126,11 +127,20 @@ func fallbackLeaseOwnerDead(path string) (string, bool) {
 				// Registry was already checked and does not hold this record.
 				return record, true
 			}
-			return record, !fallbackLeaseOwnerAlive(pid)
+			if !fallbackLeaseOwnerAlive(pid) {
+				return record, true
+			}
+			if !fallbackLeaseOwnerLivenessKnown() {
+				// Legacy PID-only records have no payload heartbeat; when the
+				// platform cannot prove liveness, expire them by mtime age.
+				if age, ok := fallbackLeaseFileAge(path); ok && age > fallbackLeaseStaleAge {
+					return record, true
+				}
+			}
+			return record, false
 		}
 		return record, true
 	}
-	const fallbackLeaseStaleAge = 5 * time.Minute
 	if pid <= 0 {
 		// Browser wasm_exec supplies process.pid = -1. Tokenized records are
 		// still valid: our own token can be stale, foreign tokens are left to
