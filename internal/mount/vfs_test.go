@@ -3239,6 +3239,18 @@ type renameFaultBackend struct {
 	sourceHook  func()
 }
 
+type failRenameBackend struct {
+	*failCreateBackend
+	fail bool
+}
+
+func (b *failRenameBackend) Rename(ctx context.Context, oldRel, newRel string) error {
+	if b.fail {
+		return errRenameSource
+	}
+	return b.failCreateBackend.memBackend.Rename(ctx, oldRel, newRel)
+}
+
 func (b *renameFaultBackend) Rename(ctx context.Context, oldRel, newRel string) error {
 	if b.failSource && oldRel == "bar" && newRel == "FOO" {
 		if b.sourceHook != nil {
@@ -3767,6 +3779,55 @@ func TestVFSRenameReplacesCaseAliasDirectoryTarget(t *testing.T) {
 	mb.mu.Unlock()
 	if oldFooDir || oldFooChild || !newFooDir || !newFooChild || barDir || leftovers != 0 {
 		t.Fatalf("directory alias replacement: oldFoo=%v/%v newFoo=%v/%v bar=%v leftovers=%d", oldFooDir, oldFooChild, newFooDir, newFooChild, barDir, leftovers)
+	}
+}
+
+func TestVFSCaseOnlyDirectoryRenameKeepsSessionOverlayCanonical(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.dirs["foo"] = true
+	cb := &ciBackend{memBackend: mb}
+	v, err := NewVFS(cb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	writer, err := v.OpenFile("/foo/new.txt", os.O_CREATE|os.O_RDWR, 0o666)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.Write([]byte("first")); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Rename("/foo", "/FOO"); err != nil {
+		t.Fatalf("case-only directory rename: %v", err)
+	}
+	if _, err := writer.Write([]byte("_second")); err != nil {
+		t.Fatal(err)
+	}
+	if got := readVFSFile(t, v, "/FOO/new.txt"); got != "first_second" {
+		t.Fatalf("read via requested case after rename = %q; session overlay not canonical", got)
+	}
+	if st, err := v.Stat("/foo/new.txt"); err != nil || st.Size() != int64(len("first_second")) {
+		t.Fatalf("Stat canonical spelling after rename = %+v, %v", st, err)
+	}
+	entries, err := v.listDir(v.ctx, "foo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, e := range entries {
+		if e.Name == "new.txt" {
+			found = true
+			if e.Size != int64(len("first_second")) {
+				t.Fatalf("listing size after rename = %d, want %d", e.Size, len("first_second"))
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("listing after rename missing new.txt: %+v", entries)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -7667,6 +7728,45 @@ func TestVFSRenameRetiresCleanZeroRefSourceSession(t *testing.T) {
 	}
 	if got := readVFSFile(t, v, "/b.txt"); got != "new backend content" {
 		t.Fatalf("read after backend change = %q", got)
+	}
+}
+
+func TestVFSRenameFailureRetiresSyncedZeroRefSourceSession(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	fb := &failCreateBackend{memBackend: mb, fail: true}
+	rb := &failRenameBackend{failCreateBackend: fb}
+	v, err := NewVFS(rb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	w, err := v.OpenFile("/a.txt", os.O_CREATE|os.O_RDWR, 0o666)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("staged content")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err == nil {
+		t.Fatal("initial upload Close should fail")
+	}
+	fb.setFail(false)
+	rb.fail = true
+	if err := v.Rename("/a.txt", "/b.txt"); !errors.Is(err, errRenameSource) {
+		t.Fatalf("Rename error = %v, want injected rename failure", err)
+	}
+	if v.hasActiveWriteSessions() {
+		t.Fatal("synced clean zero-ref source session remained after failed Rename")
+	}
+	mb.mu.Lock()
+	mb.files["a.txt"] = []byte("new backend content")
+	mb.mu.Unlock()
+	v.clearMeta()
+	if st, err := v.Stat("/a.txt"); err != nil || st.Size() != int64(len("new backend content")) {
+		t.Fatalf("Stat after failed Rename + backend change = %+v, %v", st, err)
+	}
+	if got := readVFSFile(t, v, "/a.txt"); got != "new backend content" {
+		t.Fatalf("read after failed Rename + backend change = %q", got)
 	}
 }
 

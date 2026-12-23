@@ -737,10 +737,10 @@ func (v *VFS) hasActiveWriteSessionsInDir(dir string) bool {
 	if snap == nil {
 		return false
 	}
-	if len(snap.byDir[dir]) > 0 {
-		return true
+	if dir == "/" {
+		dir = "."
 	}
-	if dir == "." && len(snap.byDir["/"]) > 0 {
+	if len(snap.byDir[dir]) > 0 {
 		return true
 	}
 	return false
@@ -3312,10 +3312,15 @@ func (v *VFS) Rename(source, target string) error {
 		return os.ErrClosed
 	}
 	sourceSessions := v.sessionsUnderLocked(oldActual)
+	retiredSource := make(map[*writeSession]bool)
 	for _, session := range sourceSessions {
 		if err := session.s.sync(); err != nil {
 			v.writeMu.Unlock()
 			return mapBackendError(err)
+		}
+		if session.s.refs.Load() == 0 && !session.s.dirty {
+			v.retireZeroRefSessionLocked(session.s)
+			retiredSource[session.s] = true
 		}
 	}
 	targetSessions := v.sessionsUnderLocked(targetActual)
@@ -3422,9 +3427,25 @@ func (v *VFS) Rename(source, target string) error {
 			cleanupErr = renameCleanup
 		}
 	}
+	// A case-insensitive backend may keep the old canonical spelling after a
+	// case-only rename (for example foo -> FOO remains "foo"). Resolve the
+	// post-rename actual path before rebinding sessions so their write keys,
+	// directory index and metadata caches all use the backend's real spelling.
+	v.invalidateSubtree(oldActual)
+	v.invalidateSubtree(newRel)
+	if targetActual != newRel {
+		v.invalidateSubtree(targetActual)
+	}
+	finalNewRel := newRel
+	if actual, _, lerr := v.lookup(v.ctx, newRel); lerr == nil {
+		finalNewRel = actual
+	}
 	for _, session := range sourceSessions {
+		if retiredSource[session.s] {
+			continue
+		}
 		suffix := strings.TrimPrefix(session.key, oldActual)
-		newKey := newRel + suffix
+		newKey := finalNewRel + suffix
 		if v.writes[session.key] == session.s {
 			delete(v.writes, session.key)
 		}
@@ -3432,9 +3453,6 @@ func (v *VFS) Rename(source, target string) error {
 		session.s.rel = newKey
 		session.s.mu.Unlock()
 		v.writes[newKey] = session.s
-	}
-	for _, session := range sourceSessions {
-		v.retireZeroRefSessionLocked(session.s)
 	}
 	discarded := make(map[*writeSession]bool)
 	for _, session := range targetSessions {
@@ -3444,10 +3462,8 @@ func (v *VFS) Rename(source, target string) error {
 		discarded[session.s] = true
 		v.discardRenameTargetSessionLocked(session.s)
 	}
-	v.invalidateSubtree(oldActual)
-	v.invalidateSubtree(newRel)
-	if targetActual != newRel {
-		v.invalidateSubtree(targetActual)
+	if finalNewRel != newRel {
+		v.invalidateSubtree(finalNewRel)
 	}
 	if aliasBackup != "" {
 		v.invalidateSubtree(aliasBackup)
@@ -3461,8 +3477,8 @@ func (v *VFS) Rename(source, target string) error {
 	// Release writeMu before touching read handles: a read holding f.mu may
 	// be waiting for writeMu.RLock in its metadata refresh path.
 	v.writeMu.Unlock()
-	v.rebindReadHandles(oldActual, newRel, renameGen)
-	v.recordRenameAliasLocked(oldActual, newRel, renameGen)
+	v.rebindReadHandles(oldActual, finalNewRel, renameGen)
+	v.recordRenameAliasLocked(oldActual, finalNewRel, renameGen)
 	if aliasBackup != "" {
 		// The namespace and session state are already consistent; clean the
 		// hidden backup without holding writeMu so unrelated writes/uploads
