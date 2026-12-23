@@ -247,6 +247,17 @@ func TestOpenListBackendSubPath(t *testing.T) {
 	if _, err := sub.Stat(context.Background(), "outside.txt"); err == nil {
 		t.Fatal("file outside mounted subpath should not resolve")
 	}
+	// All lexical root aliases must behave like ".", without leaking the base
+	// folder's basename or forwarding MakeDir to the mounted folder itself.
+	for _, alias := range []string{".", "/", "//", "./", `\`} {
+		entry, err := sub.Stat(context.Background(), alias)
+		if err != nil || !entry.IsDir || entry.Name != "" {
+			t.Fatalf("sub.Stat(%q) = %+v, %v; want unnamed root dir", alias, entry, err)
+		}
+		if err := sub.MakeDir(context.Background(), alias); err != nil {
+			t.Fatalf("sub.MakeDir(%q) = %v; want nil", alias, err)
+		}
+	}
 }
 
 func TestOpenListBackendOpenRangeZeroLength(t *testing.T) {

@@ -119,7 +119,11 @@ func (b *OpenListBackend) List(ctx context.Context, rel string) ([]Entry, error)
 }
 
 func (b *OpenListBackend) Stat(ctx context.Context, rel string) (Entry, error) {
-	if rel == "" || rel == "." || rel == "/" {
+	full, err := b.fullPath(rel)
+	if err != nil {
+		return Entry{}, err
+	}
+	if full == b.basePath {
 		st := b.storage.GetStorage()
 		if b.basePath != "/" {
 			obj, err := op.Get(ctx, b.storage, b.basePath, true)
@@ -132,10 +136,6 @@ func (b *OpenListBackend) Stat(ctx context.Context, rel string) (Entry, error) {
 			return Entry{Name: "", IsDir: true, ModTime: obj.ModTime()}, nil
 		}
 		return Entry{Name: "", IsDir: true, ModTime: st.Modified}, nil
-	}
-	full, err := b.fullPath(rel)
-	if err != nil {
-		return Entry{}, err
 	}
 	obj, err := op.Get(ctx, b.storage, full, true)
 	if err != nil {
@@ -404,12 +404,12 @@ func (b *OpenListBackend) MakeDir(ctx context.Context, rel string) error {
 	if b.caps.ReadOnly {
 		return os.ErrPermission
 	}
-	if rel == "" || rel == "." {
-		return nil
-	}
 	full, err := b.fullPath(rel)
 	if err != nil {
 		return err
+	}
+	if full == b.basePath {
+		return nil
 	}
 	return mapBackendError(op.MakeDir(ctx, b.storage, full))
 }
