@@ -267,6 +267,13 @@ func runMount(cmd *cobra.Command, args []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// Restore default signal handling as soon as the first interrupt arrives,
+	// so a second Ctrl+C can force-exit even while preflight, MountFS or
+	// cleanup is blocked before the mount becomes ready.
+	go func() {
+		<-ctx.Done()
+		stop()
+	}()
 	loadedDrivers, loadErr := loadMountStorage(ctx, resolved.Storage, storages)
 	defer func() {
 		for i := len(loadedDrivers) - 1; i >= 0; i-- {
@@ -312,6 +319,9 @@ func runMount(cmd *cobra.Command, args []string) error {
 	if err := validateMountCacheOverlap(opts.MountPoint, effective, caps); err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if _, err := backend.Stat(ctx, "."); err != nil {
 		return fmt.Errorf("remote path %s:%s is not accessible: %w", mount.StorageRemoteName(&resolved.Storage), resolved.SubPath, err)
 	}
@@ -348,6 +358,9 @@ func runMount(cmd *cobra.Command, args []string) error {
 		})
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	vfs, err := mount.NewVFS(backend, effective)
 	if err != nil {
 		return err
@@ -359,6 +372,7 @@ func runMount(cmd *cobra.Command, args []string) error {
 		}
 		return err
 	}
+	canceledDuringMount := ctx.Err() != nil
 	printEffective()
 	mode := "local disk"
 	if effective.NetworkMode {
@@ -371,14 +385,27 @@ func runMount(cmd *cobra.Command, args []string) error {
 	stop()
 	if err := handle.Unmount(); err != nil {
 		if closeErr := vfs.Close(); closeErr != nil {
-			return errors.Join(fmt.Errorf("unmount %s: %w", opts.MountPoint, err), fmt.Errorf("flush staged writes: %w", closeErr))
+			cleanupErr := errors.Join(fmt.Errorf("unmount %s: %w", opts.MountPoint, err), fmt.Errorf("flush staged writes: %w", closeErr))
+			if canceledDuringMount {
+				return errors.Join(ctx.Err(), cleanupErr)
+			}
+			return cleanupErr
+		}
+		if canceledDuringMount {
+			return errors.Join(ctx.Err(), fmt.Errorf("unmount %s: %w", opts.MountPoint, err))
 		}
 		return fmt.Errorf("unmount %s: %w", opts.MountPoint, err)
 	}
 	if err := vfs.Close(); err != nil {
+		if canceledDuringMount {
+			return errors.Join(ctx.Err(), fmt.Errorf("unmounted %s but flushing staged writes failed: %w", opts.MountPoint, err))
+		}
 		return fmt.Errorf("unmounted %s but flushing staged writes failed: %w", opts.MountPoint, err)
 	}
 	fmt.Fprintf(out, "unmounted %s\n", opts.MountPoint)
+	if canceledDuringMount {
+		return ctx.Err()
+	}
 	return nil
 }
 
