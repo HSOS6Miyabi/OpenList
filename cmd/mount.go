@@ -536,20 +536,35 @@ func validateMountCacheOverlap(mountPoint string, effective mount.EffectiveOptio
 	if err != nil {
 		return fmt.Errorf("resolve mount point %q for cache overlap check: %w", mountPoint, err)
 	}
+	cacheTarget, err := canonicalLocalPath(cacheRoot)
+	if err != nil {
+		return fmt.Errorf("resolve --vfs-cache-dir %s for overlap check: %w", cacheRoot, err)
+	}
 	paths := []struct {
-		label string
-		path  string
-	}{{"cache directory", cacheRoot}}
+		label   string
+		path    string
+		staging bool
+	}{{"cache directory", cacheRoot, false}}
 	if !effective.ReadOnly {
 		paths = append(paths, struct {
-			label string
-			path  string
-		}{"write staging directory", filepath.Join(cacheRoot, "openlist-vfs-writes")})
+			label   string
+			path    string
+			staging bool
+		}{"write staging directory", filepath.Join(cacheRoot, "openlist-vfs-writes"), true})
 	}
 	for _, candidate := range paths {
-		target, cerr := canonicalLocalPath(candidate.path)
-		if cerr != nil {
-			return fmt.Errorf("resolve --vfs-cache-dir %s (%s) for overlap check: %w", candidate.path, candidate.label, cerr)
+		target := cacheTarget
+		if candidate.staging {
+			if _, lerr := os.Lstat(candidate.path); errors.Is(lerr, os.ErrNotExist) && cacheTarget != "" {
+				// The staging directory does not exist yet; reuse the already
+				// canonicalized cache root instead of walking the filesystem again.
+				target = filepath.Join(cacheTarget, "openlist-vfs-writes")
+			} else {
+				target, err = canonicalLocalPath(candidate.path)
+				if err != nil {
+					return fmt.Errorf("resolve --vfs-cache-dir %s (%s) for overlap check: %w", candidate.path, candidate.label, err)
+				}
+			}
 		}
 		if target == "" {
 			continue

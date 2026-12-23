@@ -283,6 +283,18 @@ func TestValidateMountCacheOverlap(t *testing.T) {
 			t.Fatal("cache path through symlinked parent overlapping mount point accepted")
 		}
 	}
+	outsideCache := filepath.Join(root, "outside-cache")
+	if err := os.MkdirAll(filepath.Join(mountPoint, "cache"), 0o700); err == nil {
+		if err := os.MkdirAll(outsideCache, 0o700); err == nil {
+			if err := os.Symlink(filepath.Join(mountPoint, "cache"), filepath.Join(outsideCache, "openlist-vfs-writes")); err == nil {
+				eff := eff
+				eff.CacheDir = outsideCache
+				if err := validateMountCacheOverlap(mountPoint, eff, caps); err == nil {
+					t.Fatal("staging symlink into mount point accepted")
+				}
+			}
+		}
+	}
 	if runtime.GOOS == "windows" {
 		eff.CacheDir = filepath.Join(mountPoint, "cache")
 		if err := validateMountCacheOverlap(`\\?\`+mountPoint, eff, caps); err == nil {
