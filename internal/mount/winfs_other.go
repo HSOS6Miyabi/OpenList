@@ -73,6 +73,11 @@ func ValidateMountSettings(settings MountSettings) error {
 // Windows-only filesystem framework, so mounting is unavailable elsewhere.
 var errWinFSPUnsupported = errors.New("WinFsp mounts are only supported on Windows")
 
+// NormalizeMountPoint is a pass-through for non-Windows dry-run/overlap use.
+func NormalizeMountPoint(raw string) (string, bool, error) {
+	return trimPathWhitespace(raw), false, nil
+}
+
 // winFSPHandle is the non-Windows placeholder for a mounted WinFsp volume.
 type winFSPHandle struct{}
 

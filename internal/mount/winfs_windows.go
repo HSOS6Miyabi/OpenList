@@ -377,6 +377,12 @@ func normalizeWinFSPMountPoint(raw string) (mountPoint string, isDrive bool, err
 	return cleaned, false, nil
 }
 
+// NormalizeMountPoint returns the mount point form that WinFsp will actually
+// act on, for callers that need to compare it against cache/staging paths.
+func NormalizeMountPoint(raw string) (string, bool, error) {
+	return normalizeWinFSPMountPoint(raw)
+}
+
 func isASCIIAlpha(b byte) bool {
 	return ('a' <= b && b <= 'z') || ('A' <= b && b <= 'Z')
 }

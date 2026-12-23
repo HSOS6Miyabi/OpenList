@@ -338,14 +338,22 @@ func TestValidateMountCacheOverlap(t *testing.T) {
 		extVol := filepath.VolumeName(root)
 		if len(extVol) == 2 && extVol[1] == ':' {
 			uncDir := `\\?\UNC\localhost\` + strings.ToUpper(extVol[:1]) + `$\` + strings.TrimPrefix(root, extVol+`\`)
-			eff.CacheDir = uncDir + `\mnt.\cache`
+			eff.CacheDir = uncDir + `\mnt\cache`
 			if err := validateMountCacheOverlap(`\\?\`+mountPoint+".", eff, caps); err == nil {
-				t.Fatal("extended UNC literal trailing-dot cache inside extended mount accepted")
+				t.Fatal("extended UNC cache inside trimmed WinFsp target accepted")
+			}
+			eff.CacheDir = uncDir + `\mnt.\cache`
+			if err := validateMountCacheOverlap(`\\?\`+mountPoint+".", eff, caps); err != nil {
+				t.Fatalf("extended UNC literal sibling of trimmed mount target rejected: %v", err)
 			}
 		}
 		eff.CacheDir = filepath.Join(mountPoint, "cache")
-		if err := validateMountCacheOverlap(`\\?\`+mountPoint+" ", eff, caps); err != nil {
-			t.Fatalf("literal trailing-space extended mount point falsely overlaps normal cache: %v", err)
+		if err := validateMountCacheOverlap(`\\?\`+mountPoint+" ", eff, caps); err == nil {
+			t.Fatal("cache inside trimmed WinFsp target of extended trailing-space mount accepted")
+		}
+		eff.CacheDir = `\\?\` + mountPoint + ` \cache`
+		if err := validateMountCacheOverlap(mountPoint, eff, caps); err != nil {
+			t.Fatalf("literal trailing-space extended cache sibling rejected: %v", err)
 		}
 		vol := filepath.VolumeName(mountPoint)
 		if len(vol) == 2 && vol[1] == ':' {

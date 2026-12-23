@@ -534,7 +534,13 @@ func validateMountCacheOverlap(mountPoint string, effective mount.EffectiveOptio
 	if cacheRoot == "" {
 		return nil
 	}
-	mountPath, err := canonicalLocalPath(mountPoint)
+	overlapMountPoint := mountPoint
+	if runtime.GOOS == "windows" {
+		if normalized, _, nerr := mount.NormalizeMountPoint(mountPoint); nerr == nil {
+			overlapMountPoint = normalized
+		}
+	}
+	mountPath, err := canonicalLocalPath(overlapMountPoint)
 	if err != nil {
 		return fmt.Errorf("resolve mount point %q for cache overlap check: %w", mountPoint, err)
 	}
@@ -659,8 +665,10 @@ func canonicalLocalPath(path string) (string, error) {
 // space when the path uses extended Windows syntax (\\?\ or //?/).
 func trimMountPath(path string) string {
 	left := strings.TrimLeft(path, " \t\r\n")
-	if strings.HasPrefix(left, `\\?\`) || strings.HasPrefix(left, `//?/`) {
-		return left
+	for _, prefix := range []string{`\\?\`, `//?/`, `//./`, `\\.\`} {
+		if strings.HasPrefix(left, prefix) {
+			return left
+		}
 	}
 	return strings.TrimSpace(path)
 }

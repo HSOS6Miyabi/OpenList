@@ -3,13 +3,15 @@ package mount
 import "strings"
 
 // trimPathWhitespace trims surrounding whitespace from option paths, except
-// that trailing whitespace is significant for extended Windows paths
-// (\\?\... or //?/...), where literal trailing spaces/dots name a distinct
-// directory.
+// that trailing whitespace is preserved for extended/device Windows paths
+// (\\?\..., //?/..., //./..., \\.\...) so canonicalization and overlap checks
+// keep literal trailing spaces/dots distinct.
 func trimPathWhitespace(path string) string {
 	left := strings.TrimLeft(path, " \t\r\n")
-	if strings.HasPrefix(left, `\\?\`) || strings.HasPrefix(left, `//?/`) {
-		return left
+	for _, prefix := range []string{`\\?\`, `//?/`, `//./`, `\\.\`} {
+		if strings.HasPrefix(left, prefix) {
+			return left
+		}
 	}
 	return strings.TrimSpace(path)
 }
