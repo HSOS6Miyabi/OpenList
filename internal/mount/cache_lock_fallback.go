@@ -125,8 +125,10 @@ func fallbackLeaseOwnerDead(path string) (string, bool) {
 		if !fallbackLeaseOwnerAlive(pid) {
 			return record, true
 		}
-		if age, ok := fallbackLeaseFileAge(path); ok && age > fallbackLeaseStaleAge {
-			return record, true
+		if len(fields) >= 3 {
+			if age, ok := fallbackLeaseFileAge(path); ok && age > fallbackLeaseStaleAge {
+				return record, true
+			}
 		}
 		return record, false
 	}
@@ -141,8 +143,10 @@ func fallbackLeaseOwnerDead(path string) (string, bool) {
 		if !fallbackLeaseOwnerAlive(pid) {
 			return record, true
 		}
-		if age, ok := fallbackLeaseFileAge(path); ok && age > fallbackLeaseStaleAge {
-			return record, true
+		if len(fields) >= 3 {
+			if age, ok := fallbackLeaseFileAge(path); ok && age > fallbackLeaseStaleAge {
+				return record, true
+			}
 		}
 		return record, false
 	}
@@ -152,8 +156,10 @@ func fallbackLeaseOwnerDead(path string) (string, bool) {
 	// Heartbeat also updates the payload timestamp, so a live owner with a
 	// reused PID stays protected; a dead owner's directory is reclaimable
 	// once the lease stops heartbeating even if its old PID is now alive.
-	if age, ok := fallbackLeaseFileAge(path); ok && age > fallbackLeaseStaleAge {
-		return record, true
+	if len(fields) >= 3 {
+		if age, ok := fallbackLeaseFileAge(path); ok && age > fallbackLeaseStaleAge {
+			return record, true
+		}
 	}
 	return record, false
 }
@@ -163,40 +169,11 @@ func fallbackLeaseFileAge(path string) (time.Duration, bool) {
 	if err != nil {
 		return 0, false
 	}
-	now := time.Now()
-	age := now.Sub(info.ModTime())
-	if age < 0 {
-		if info.ModTime().After(now.Add(5 * time.Minute)) {
-			age = 5 * time.Minute
-		} else {
-			age = 0
-		}
-	}
+	fields := []string(nil)
 	if data, readErr := os.ReadFile(path); readErr == nil {
-		fields := strings.Fields(string(data))
-		timestampField := ""
-		if len(fields) >= 4 {
-			timestampField = fields[3]
-		} else if len(fields) == 3 {
-			timestampField = fields[2]
-		}
-		if timestampField != "" {
-			if ns, parseErr := strconv.ParseInt(timestampField, 10, 64); parseErr == nil {
-				payloadAge := now.Sub(time.Unix(0, ns))
-				if payloadAge < 0 {
-					if time.Unix(0, ns).After(now.Add(5 * time.Minute)) {
-						payloadAge = 5 * time.Minute
-					} else {
-						payloadAge = 0
-					}
-				}
-				if payloadAge < age {
-					age = payloadAge
-				}
-			}
-		}
+		fields = fallbackLeaseFields(string(data))
 	}
-	return age, true
+	return fallbackLeaseAge(time.Now(), info.ModTime(), fields), true
 }
 
 func firstFallbackField(fields []string) string {
@@ -230,7 +207,7 @@ func (l *cacheSessionLease) release() error {
 	var removeErr error
 	if data, readErr := os.ReadFile(l.path); readErr == nil {
 		fields := strings.Fields(string(data))
-		if !fallbackLeaseRecordOwned(fields, l.id) {
+		if !fallbackLeaseRecordOwned(fields, fallbackLeaseInstanceToken, l.id) {
 			// A contender already took over this lease path; do not unlink
 			// its live record.
 			return err
@@ -259,17 +236,6 @@ func fallbackLeaseRecord(id string) string {
 	return fmt.Sprintf("%d %s %s %020d", os.Getpid(), fallbackLeaseInstanceToken, id, time.Now().UnixNano())
 }
 
-func fallbackLeaseRecordOwned(fields []string, id string) bool {
-	if len(fields) >= 4 {
-		return fields[1] == fallbackLeaseInstanceToken && fields[2] == id
-	}
-	if len(fields) == 3 {
-		// Older tokenized record: pid token timestamp.
-		return fields[1] == fallbackLeaseInstanceToken
-	}
-	return false
-}
-
 func (l *cacheSessionLease) heartbeat() error {
 	fallbackLeaseAcquireMu.Lock()
 	defer fallbackLeaseAcquireMu.Unlock()
@@ -281,7 +247,7 @@ func (l *cacheSessionLease) heartbeat() error {
 		return err
 	}
 	fields := strings.Fields(string(data))
-	if !fallbackLeaseRecordOwned(fields, l.id) {
+	if !fallbackLeaseRecordOwned(fields, fallbackLeaseInstanceToken, l.id) {
 		return os.ErrClosed
 	}
 	record := fallbackLeaseRecord(l.id)
