@@ -89,14 +89,37 @@ func (a *gofsAdapter) OpenFile(name string, flag int, perm os.FileMode) (gofs.Fi
 
 // winFSPHandle is a live WinFsp volume served by a VFS.
 type winFSPHandle struct {
-	fs         *winfsp.FileSystem
-	mountPoint string
-	isDrive    bool
+	fs          *winfsp.FileSystem
+	mountPoint  string
+	isDrive     bool
+	driveTarget string
 
 	teardownOnce sync.Once
 	waitMu       sync.Mutex
 	unmounted    bool
 	unmountErr   error
+}
+
+// MountPointActive reports whether this handle's own mount is still present.
+// Drive letters compare the current DOS device target with the target captured
+// at mount time so a different volume reusing the letter is not mistaken for
+// this mount. Directory junctions fall back to Lstat presence.
+func (h *winFSPHandle) MountPointActive() bool {
+	if h == nil {
+		return false
+	}
+	if h.isDrive {
+		current := winFSPDriveDevice(h.mountPoint)
+		if h.driveTarget != "" {
+			return current == h.driveTarget
+		}
+		return current != ""
+	}
+	_, err := os.Lstat(h.mountPoint)
+	if err == nil {
+		return true
+	}
+	return !errors.Is(err, os.ErrNotExist)
 }
 
 // Unmount stops the WinFsp dispatcher and releases the mount point (drive
@@ -225,6 +248,9 @@ func mountWinFSP(fs *VFS, settings MountSettings) (*winFSPHandle, error) {
 			return nil, errors.Join(readyErr, unmountErr)
 		}
 		return nil, readyErr
+	}
+	if h.isDrive {
+		h.driveTarget = winFSPDriveDevice(mountPoint)
 	}
 	return h, nil
 }
@@ -374,9 +400,13 @@ var (
 // assigned, including drive letters that are not ready (empty CD-ROM drives),
 // which is why QueryDosDevice is used instead of os.Stat.
 func winFSPDriveInUse(letter string) bool {
+	return winFSPDriveDevice(letter) != ""
+}
+
+func winFSPDriveDevice(letter string) string {
 	name, err := syscall.UTF16PtrFromString(letter)
 	if err != nil {
-		return false
+		return ""
 	}
 	var buf [512]uint16
 	n, _, _ := winFSPQueryDosDeviceW.Call(
@@ -384,7 +414,13 @@ func winFSPDriveInUse(letter string) bool {
 		uintptr(unsafe.Pointer(&buf[0])),
 		uintptr(len(buf)),
 	)
-	return n > 0
+	if n == 0 {
+		return ""
+	}
+	if int(n) > len(buf) {
+		n = uintptr(len(buf))
+	}
+	return syscall.UTF16ToString(buf[:n])
 }
 
 // waitForWinFSPReady waits until the mounted root answers a metadata request.

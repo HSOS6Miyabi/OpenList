@@ -401,7 +401,11 @@ waitLoop:
 		case <-ctx.Done():
 			break waitLoop
 		case <-ticker.C:
-			if mount.MountPointActive(opts.MountPoint) {
+			active := mount.MountPointActive(opts.MountPoint)
+			if watcher, ok := handle.(interface{ MountPointActive() bool }); ok {
+				active = watcher.MountPointActive()
+			}
+			if active {
 				missingPolls = 0
 				continue
 			}
