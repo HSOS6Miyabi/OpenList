@@ -258,6 +258,24 @@ func TestOpenListBackendSubPath(t *testing.T) {
 			t.Fatalf("sub.MakeDir(%q) = %v; want nil", alias, err)
 		}
 	}
+	if runtime.GOOS == "windows" {
+		for _, alias := range []string{". ", ". .", "..."} {
+			entry, err := sub.Stat(context.Background(), alias)
+			if err != nil || !entry.IsDir || entry.Name != "" {
+				t.Fatalf("sub.Stat(%q) = %+v, %v; want unnamed root dir", alias, entry, err)
+			}
+			listed, err := sub.List(context.Background(), alias)
+			if err != nil || len(listed) != 1 || listed[0].Name != "a.txt" {
+				t.Fatalf("sub.List(%q) = %+v, %v; want a.txt", alias, listed, err)
+			}
+			if err := sub.MakeDir(context.Background(), alias); err != nil {
+				t.Fatalf("sub.MakeDir(%q) = %v; want nil", alias, err)
+			}
+		}
+		if _, err := sub.Stat(context.Background(), ".. "); err == nil {
+			t.Fatal("trailing-space parent alias was not rejected")
+		}
+	}
 }
 
 func TestOpenListBackendOpenRangeZeroLength(t *testing.T) {

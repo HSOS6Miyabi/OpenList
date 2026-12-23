@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	stdpath "path"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -80,6 +81,23 @@ func (b *OpenListBackend) full(rel string) string {
 func (b *OpenListBackend) fullPath(rel string) (string, error) {
 	raw := rel
 	rel = strings.ReplaceAll(rel, "\\", "/")
+	if runtime.GOOS == "windows" && b.caps.Local {
+		// Local storage on Windows goes through normal Win32 path resolution,
+		// which strips trailing spaces/dots from each component. Fold those
+		// aliases before traversal and mounted-root checks.
+		parts := strings.Split(rel, "/")
+		for i, part := range parts {
+			trimmed := strings.TrimRight(part, " ")
+			if trimmed != "." && trimmed != ".." {
+				trimmed = strings.TrimRight(trimmed, " .")
+				if trimmed == "" {
+					trimmed = "."
+				}
+			}
+			parts[i] = trimmed
+		}
+		rel = strings.Join(parts, "/")
+	}
 	for _, part := range strings.Split(rel, "/") {
 		if part == ".." {
 			return "", invalidOperation("backend path %q escapes mounted root", raw)
