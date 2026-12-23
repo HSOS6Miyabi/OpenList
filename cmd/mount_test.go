@@ -73,6 +73,8 @@ func TestParseMountDuration(t *testing.T) {
 		"-9223372036854775808ns":     time.Duration(math.MinInt64),
 		"-1ns":                       -time.Nanosecond,
 		"-1.5s":                      -1500 * time.Millisecond,
+		"+1s":                        time.Second,
+		"+0s":                        0,
 	}
 	for input, want := range good {
 		got, err := parseMountDuration(input)
@@ -80,7 +82,7 @@ func TestParseMountDuration(t *testing.T) {
 			t.Errorf("parseMountDuration(%q) = %s, %v; want %s", input, got, err, want)
 		}
 	}
-	for _, input := range []string{"", "1", "day", "1x", "1d2", "m", "106751d23h47m16.854775808s", "0.4ns", "0.9ns", "-0.5ns", "9223372036854775808ns"} {
+	for _, input := range []string{"", "1", "day", "1x", "1d2", "m", "106751d23h47m16.854775808s", "0.4ns", "0.9ns", "-0.5ns", "9223372036854775808ns", "-+1s", "-+0s", "--1s", "+-1s"} {
 		if got, err := parseMountDuration(input); err == nil {
 			t.Errorf("parseMountDuration(%q) = %s, want error", input, got)
 		}

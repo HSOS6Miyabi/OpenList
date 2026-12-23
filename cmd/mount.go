@@ -784,7 +784,10 @@ func parseMountDuration(s string) (time.Duration, error) {
 		return 0, nil
 	}
 	neg := strings.HasPrefix(s, "-")
-	body := strings.TrimPrefix(strings.TrimPrefix(s, "-"), "+")
+	body := s
+	if neg || strings.HasPrefix(s, "+") {
+		body = s[1:]
+	}
 	if body == "" {
 		return 0, fmt.Errorf("invalid duration %q", s)
 	}
