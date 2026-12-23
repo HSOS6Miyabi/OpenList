@@ -117,7 +117,7 @@ openlist.exe --data data mount cloud: X: --read-only --volname MyCloud
 
 ### 参数说明
 
-大小参数支持 `B`、`K`/`Ki`、`M`/`Mi`、`G`/`Gi`、`T`/`Ti`、`E`/`Ei`（单字母与
+大小参数支持 `B`、`K`/`Ki`、`M`/`Mi`、`G`/`Gi`、`T`/`Ti`、`P`/`Pi`、`E`/`Ei`（单字母与
 IEC 后缀均按 1024 进制；也接受 `KB`/`MB`/`GB`/`TB`/`PB`/`EB` 扩展写法及前导 `+`），
 也接受小数和 `off`。与 rclone 的 `SizeSuffix` 一致，
 **无后缀数字按 KiB 解析**；纯字节数请加 `B`（例如 `512B`）。时间参数支持 Go
@@ -125,6 +125,7 @@ IEC 后缀均按 1024 进制；也接受 `KB`/`MB`/`GB`/`TB`/`PB`/`EB` 扩展写
 注意 `m` 是分钟）、`y`/`Y`（365 天），`off`/`0` 表示禁用或
 永不过期。例外：`--vfs-read-chunk-size` 必须为正数（`off`/`0` 会被拒绝，
 省略该参数则使用自动 profile 值）。
+除 `M` 外单位不区分大小写（例如 `Ms`/`MS` 按毫秒解析）；`+0`/`-0` 同样表示 0。
 
 | 参数 | 默认 | 含义 |
 | --- | --- | --- |

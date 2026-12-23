@@ -780,12 +780,6 @@ func parseMountDuration(s string) (time.Duration, error) {
 	if s == "" {
 		return 0, fmt.Errorf("empty duration")
 	}
-	if strings.EqualFold(s, "off") {
-		return 0, nil
-	}
-	if s == "0" {
-		return 0, nil
-	}
 	neg := strings.HasPrefix(s, "-")
 	body := s
 	if neg || strings.HasPrefix(s, "+") {
@@ -793,6 +787,12 @@ func parseMountDuration(s string) (time.Duration, error) {
 	}
 	if body == "" {
 		return 0, fmt.Errorf("invalid duration %q", s)
+	}
+	if strings.EqualFold(body, "off") {
+		return 0, nil
+	}
+	if body == "0" {
+		return 0, nil
 	}
 	total := new(big.Rat)
 	for len(body) > 0 {
