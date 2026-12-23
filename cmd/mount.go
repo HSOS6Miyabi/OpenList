@@ -710,6 +710,9 @@ func parseMountSize(s string) (int64, error) {
 	if s == "" {
 		return 0, fmt.Errorf("empty size")
 	}
+	if strings.HasPrefix(s, "+") {
+		s = s[1:]
+	}
 	if strings.EqualFold(s, "off") {
 		return 0, nil
 	}
@@ -817,28 +820,37 @@ func parseMountDuration(s string) (time.Duration, error) {
 		if j == 0 {
 			return 0, fmt.Errorf("invalid duration %q: missing unit", s)
 		}
-		unit := strings.ToLower(body[:j])
+		rawUnit := body[:j]
+		unit := strings.ToLower(rawUnit)
 		body = body[j:]
 		var mult time.Duration
-		switch unit {
-		case "ns":
-			mult = time.Nanosecond
-		case "us", "µs", "μs":
-			mult = time.Microsecond
-		case "ms":
-			mult = time.Millisecond
-		case "s":
-			mult = time.Second
-		case "m":
-			mult = time.Minute
-		case "h":
-			mult = time.Hour
-		case "d":
-			mult = 24 * time.Hour
-		case "w":
-			mult = 7 * 24 * time.Hour
+		switch {
+		case rawUnit == "M":
+			// rclone age syntax uses M for 30 days (Go's m remains minute).
+			mult = 30 * 24 * time.Hour
+		case rawUnit == "y" || rawUnit == "Y":
+			mult = 365 * 24 * time.Hour
 		default:
-			return 0, fmt.Errorf("unknown duration unit %q", unit)
+			switch unit {
+			case "ns":
+				mult = time.Nanosecond
+			case "us", "µs", "μs":
+				mult = time.Microsecond
+			case "ms":
+				mult = time.Millisecond
+			case "s":
+				mult = time.Second
+			case "m":
+				mult = time.Minute
+			case "h":
+				mult = time.Hour
+			case "d":
+				mult = 24 * time.Hour
+			case "w":
+				mult = 7 * 24 * time.Hour
+			default:
+				return 0, fmt.Errorf("unknown duration unit %q", unit)
+			}
 		}
 		v.Mul(v, new(big.Rat).SetInt64(int64(mult)))
 		total.Add(total, v)

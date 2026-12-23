@@ -18,6 +18,8 @@ import (
 func TestParseMountSize(t *testing.T) {
 	good := map[string]int64{
 		"0":                      0,
+		"+0":                     0,
+		"+1K":                    1024,
 		"off":                    0,
 		"512":                    512 << 10,
 		"512B":                   512,
@@ -64,6 +66,9 @@ func TestParseMountDuration(t *testing.T) {
 		"2h":                         2 * time.Hour,
 		"1d":                         24 * time.Hour,
 		"1w":                         7 * 24 * time.Hour,
+		"1M":                         30 * 24 * time.Hour,
+		"1m":                         time.Minute,
+		"1y":                         365 * 24 * time.Hour,
 		"1d12h30m":                   36*time.Hour + 30*time.Minute,
 		"9007199254740993ns":         9007199254740993 * time.Nanosecond,
 		"9223372036854775807ns":      time.Duration(math.MaxInt64),
