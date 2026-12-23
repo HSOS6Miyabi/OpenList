@@ -29,8 +29,8 @@ func TestVolumeGUIDMountPointOverlap(t *testing.T) {
 	mountPoint := filepath.Join(t.TempDir(), "mnt")
 	guidMount := guid + strings.TrimPrefix(mountPoint, root)
 	got := normalizeWindowsVolumeGUIDPath(guidMount)
-	if !strings.EqualFold(got, mountPoint) {
-		t.Fatalf("normalizeWindowsVolumeGUIDPath(%q) = %q, want %q", guidMount, got, mountPoint)
+	if !strings.EqualFold(got, guidMount) {
+		t.Fatalf("volume-GUID path normalized to %q, want unchanged %q", got, guidMount)
 	}
 	eff := mount.EffectiveOptions{
 		CacheMode: mount.CacheModeOff,
@@ -43,7 +43,22 @@ func TestVolumeGUIDMountPointOverlap(t *testing.T) {
 	if err := os.MkdirAll(mountPoint, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if got2 := normalizeWindowsVolumeGUIDPath(guid + strings.TrimPrefix(mountPoint, root)); !strings.EqualFold(got2, mountPoint) {
-		t.Fatalf("existing volume-GUID path normalized to %q, want %q", got2, mountPoint)
+	if got2 := normalizeWindowsVolumeGUIDPath(mountPoint); !strings.EqualFold(got2, guidMount) {
+		t.Fatalf("drive path normalized to %q, want volume identity %q", got2, guidMount)
+	}
+}
+
+func TestFQDNAdminShareAlias(t *testing.T) {
+	var buf [256]uint16
+	size := uint32(len(buf))
+	if err := xsys.GetComputerNameEx(xsys.ComputerNameDnsFullyQualified, &buf[0], &size); err != nil || size == 0 {
+		t.Skipf("FQDN unavailable: %v", err)
+	}
+	fqdn := xsys.UTF16ToString(buf[:])
+	if fqdn == "" {
+		t.Skip("empty FQDN")
+	}
+	if got := normalizeWindowsLocalAdminShare(`\\` + fqdn + `\D$\dir\sub`); got != `D:\dir\sub` {
+		t.Fatalf("FQDN admin-share alias normalized to %q", got)
 	}
 }

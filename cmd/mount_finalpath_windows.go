@@ -3,7 +3,6 @@
 package cmd
 
 import (
-	"errors"
 	"net"
 	"net/netip"
 	"os"
@@ -13,53 +12,45 @@ import (
 	xsys "golang.org/x/sys/windows"
 )
 
-// normalizeWindowsVolumeGUIDPath maps a volume-GUID path such as
-// \\?\Volume{GUID}\dir to the first drive-letter mount path for that volume,
-// so overlap comparisons against ordinary drive paths use the same root.
+// normalizeWindowsVolumeGUIDPath maps a path to its volume-GUID identity plus
+// volume-relative path. Drive-letter and directory-mount aliases of the same
+// volume (and volumes with multiple mount points) then share one canonical
+// representation for containment checks. Paths already in volume-GUID form
+// are returned unchanged.
 func normalizeWindowsVolumeGUIDPath(path string) string {
 	lower := strings.ToLower(path)
-	if !strings.HasPrefix(lower, `\\?\volume{`) {
+	if strings.HasPrefix(lower, `\\?\volume{`) {
 		return path
 	}
-	closeIdx := strings.IndexByte(path[4:], '}')
-	if closeIdx < 0 {
-		return path
-	}
-	end := 4 + closeIdx + 1
-	if end < len(path) && path[end] != '\\' {
-		return path
-	}
-	volumeName := path[:end]
-	if !strings.HasSuffix(volumeName, `\`) {
-		volumeName += `\`
-	}
-	rest := strings.TrimPrefix(path[end:], `\`)
-	volumePtr, err := xsys.UTF16PtrFromString(volumeName)
+	pathPtr, err := xsys.UTF16PtrFromString(path)
 	if err != nil {
 		return path
 	}
-	buf := make([]uint16, 1024)
-	for {
-		var needed uint32
-		err = xsys.GetVolumePathNamesForVolumeName(volumePtr, &buf[0], uint32(len(buf)), &needed)
-		if errors.Is(err, xsys.ERROR_MORE_DATA) && int(needed) > len(buf) {
-			buf = make([]uint16, int(needed))
-			continue
-		}
-		break
+	var mountBuf [1024]uint16
+	if err := xsys.GetVolumePathName(pathPtr, &mountBuf[0], uint32(len(mountBuf))); err != nil {
+		return path
 	}
+	mountRoot := xsys.UTF16ToString(mountBuf[:])
+	if mountRoot == "" || len(path) < len(mountRoot) || !strings.EqualFold(path[:len(mountRoot)], mountRoot) {
+		return path
+	}
+	rootPtr, err := xsys.UTF16PtrFromString(mountRoot)
 	if err != nil {
 		return path
 	}
-	mountPath := xsys.UTF16ToString(buf)
-	if mountPath == "" {
+	var guidBuf [1024]uint16
+	if err := xsys.GetVolumeNameForVolumeMountPoint(rootPtr, &guidBuf[0], uint32(len(guidBuf))); err != nil {
 		return path
 	}
-	out := strings.TrimRight(mountPath, `\`)
+	guid := strings.TrimRight(xsys.UTF16ToString(guidBuf[:]), `\`)
+	if guid == "" {
+		return path
+	}
+	rest := strings.TrimLeft(path[len(mountRoot):], `\`)
 	if rest == "" {
-		return out + `\`
+		return guid + `\`
 	}
-	return out + `\` + rest
+	return guid + `\` + rest
 }
 
 // resolveExistingFinalPath resolves drive aliases (SUBST/mapped drives),
@@ -113,6 +104,15 @@ func normalizeWindowsLocalAdminShare(path string) string {
 	prefixes := []string{`\\localhost\`, `\\127.0.0.1\`}
 	if host, err := os.Hostname(); err == nil && host != "" {
 		prefixes = append(prefixes, `\\`+strings.ToLower(host)+`\`)
+	}
+	for _, nameType := range []uint32{xsys.ComputerNameDnsFullyQualified, xsys.ComputerNamePhysicalDnsFullyQualified} {
+		var nameBuf [256]uint16
+		nameLen := uint32(len(nameBuf))
+		if err := xsys.GetComputerNameEx(nameType, &nameBuf[0], &nameLen); err == nil && nameLen > 0 {
+			if fqdn := strings.ToLower(xsys.UTF16ToString(nameBuf[:])); fqdn != "" {
+				prefixes = append(prefixes, `\\`+fqdn+`\`)
+			}
+		}
 	}
 	if ifaces, err := net.Interfaces(); err == nil {
 		for _, iface := range ifaces {
