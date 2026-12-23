@@ -3147,3 +3147,38 @@ func TestRangeCacheStartupDefersSessionWithPendingClaim(t *testing.T) {
 		t.Fatalf("claimed session directory after claim release: %v; want reaped on next startup", err)
 	}
 }
+
+func TestRangeCacheTerminalBlockIndexLifecycle(t *testing.T) {
+	const block = int64(4)
+	c, _ := newRCTestCache(t, block, 0, 0)
+	defer c.Close()
+	src := newRCTestSource(rcTestContent(10))
+	rcTestMustRead(t, c, "k", math.MaxInt64, 0, 10, src.fetch, 0)
+	hash := rangeCacheKeyHash("k")
+	terminal := func() int64 {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.keys[hash].terminalBlock
+	}
+	if got := terminal(); got != 2 {
+		t.Fatalf("terminalBlock after short unknown-size tail = %d, want 2", got)
+	}
+	// Trimming away the cached terminal block must clear the index.
+	c.TrimBlocksToSize("k", 8)
+	if got := terminal(); got != -1 {
+		t.Fatalf("terminalBlock after trimming terminal block = %d, want -1", got)
+	}
+	// Reading the short tail again re-admits block 2 and restores the index.
+	rcTestMustRead(t, c, "k", math.MaxInt64, 8, 2, src.fetch, 0)
+	if got := terminal(); got != 2 {
+		t.Fatalf("terminalBlock after re-admitting short tail = %d, want 2", got)
+	}
+	// Invalidation drops the key and all block state.
+	c.Invalidate("k")
+	c.mu.Lock()
+	_, exists := c.keys[hash]
+	c.mu.Unlock()
+	if exists {
+		t.Fatal("key remained after Invalidate")
+	}
+}
