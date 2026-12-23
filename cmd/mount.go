@@ -535,10 +535,8 @@ func validateMountCacheOverlap(mountPoint string, effective mount.EffectiveOptio
 		return nil
 	}
 	overlapMountPoint := mountPoint
-	if runtime.GOOS == "windows" {
-		if normalized, _, nerr := mount.NormalizeMountPoint(mountPoint); nerr == nil {
-			overlapMountPoint = normalized
-		}
+	if normalized, _, nerr := mount.NormalizeMountPoint(mountPoint); nerr == nil {
+		overlapMountPoint = normalized
 	}
 	mountPath, err := canonicalLocalPath(overlapMountPoint)
 	if err != nil {
@@ -588,8 +586,11 @@ func canonicalLocalPath(path string) (string, error) {
 	}
 	extendedPath := false
 	if runtime.GOOS == "windows" {
-		if strings.HasPrefix(path, `//?/`) {
-			path = `\\?\` + strings.ReplaceAll(strings.TrimPrefix(path, `//?/`), `/`, `\`)
+		for _, prefix := range []string{`//?/`, `//./`, `\\.\`} {
+			if strings.HasPrefix(path, prefix) {
+				path = `\\?\` + strings.ReplaceAll(strings.TrimPrefix(path, prefix), `/`, `\`)
+				break
+			}
 		}
 		rawLower := strings.ToLower(path)
 		extendedPath = strings.HasPrefix(rawLower, `\\?\`)
