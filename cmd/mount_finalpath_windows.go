@@ -15,11 +15,18 @@ import (
 // normalizeWindowsVolumeGUIDPath maps a path to its volume-GUID identity plus
 // volume-relative path. Drive-letter and directory-mount aliases of the same
 // volume (and volumes with multiple mount points) then share one canonical
-// representation for containment checks. Paths already in volume-GUID form
-// are returned unchanged.
+// representation for containment checks. Existing paths (including existing
+// volume-GUID paths) are resolved through reparse points first; nonexistent
+// volume-GUID paths pass through unchanged.
 func normalizeWindowsVolumeGUIDPath(path string) string {
-	if resolved, err := resolveExistingFinalPath(path); err == nil {
-		path = normalizeWindowsFinalPath(resolved)
+	return normalizeWindowsVolumeGUIDPathResolved(path, false)
+}
+
+func normalizeWindowsVolumeGUIDPathResolved(path string, alreadyResolved bool) string {
+	if !alreadyResolved {
+		if resolved, err := resolveExistingFinalPath(path); err == nil {
+			path = normalizeWindowsFinalPath(resolved)
+		}
 	}
 	lower := strings.ToLower(path)
 	if strings.HasPrefix(lower, `\\?\volume{`) {
@@ -103,6 +110,9 @@ func normalizeWindowsFinalPath(path string) string {
 // \\localhost\D$\dir back to D:\dir so overlap checks compare the same volume.
 func normalizeWindowsLocalAdminShare(path string) string {
 	path = normalizeWindowsUNCAuthority(path)
+	if !strings.HasPrefix(path, `\\`) || strings.HasPrefix(path, `\\?\`) || strings.HasPrefix(path, `\\.\`) {
+		return path
+	}
 	lower := strings.ToLower(path)
 	prefixes := []string{`\\localhost\`, `\\127.0.0.1\`}
 	if host, err := os.Hostname(); err == nil && host != "" {

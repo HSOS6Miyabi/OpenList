@@ -58,6 +58,9 @@ func TestVolumeGUIDMountPointOverlap(t *testing.T) {
 	if got2 := normalizeWindowsVolumeGUIDPath(mountPoint); !strings.EqualFold(got2, guidMount) {
 		t.Fatalf("drive path normalized to %q, want volume identity %q", got2, guidMount)
 	}
+	if got3 := normalizeWindowsVolumeGUIDPath(guidMount); !strings.EqualFold(got3, guidMount) {
+		t.Fatalf("existing volume-GUID path normalized to %q, want %q", got3, guidMount)
+	}
 }
 
 func TestFQDNAdminShareAlias(t *testing.T) {
