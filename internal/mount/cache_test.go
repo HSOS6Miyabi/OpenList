@@ -3210,3 +3210,30 @@ func TestRangeCacheTrimAdoptsObservedSizeAndKeepsPrefixBlocks(t *testing.T) {
 		t.Fatalf("revalidation fetch calls = %d, want one", src.callCount()-callsBefore)
 	}
 }
+
+func TestRangeCacheUnknownKnownTransitionsShareTrimmedBlocks(t *testing.T) {
+	const block = int64(4)
+	c, _ := newRCTestCache(t, block, 0, 0)
+	defer c.Close()
+	src := newRCTestSource(rcTestContent(10))
+	rcTestMustRead(t, c, "k", math.MaxInt64, 0, 10, src.fetch, 0)
+	c.TrimBlocksToSize("k", 10)
+	hash := rangeCacheKeyHash("k")
+	blockCount := func() int {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return len(c.keys[hash].blocks)
+	}
+	if got := blockCount(); got != 3 {
+		t.Fatalf("blocks after trim = %d, want 3", got)
+	}
+	rcTestMustRead(t, c, "k", 10, 0, 4, src.fetch, 0)
+	rcTestMustRead(t, c, "k", math.MaxInt64, 4, 4, src.fetch, 0)
+	rcTestMustRead(t, c, "k", 10, 0, 4, src.fetch, 0)
+	if got := blockCount(); got != 3 {
+		t.Fatalf("blocks after alternating unknown/known reads = %d, want 3", got)
+	}
+	if src.callCount() != 5 {
+		t.Fatalf("fetch calls = %d, want 5 (3 initial + revalidate blocks 0 and 1)", src.callCount())
+	}
+}

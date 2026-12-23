@@ -150,6 +150,10 @@ type rangeKeyState struct {
 	// terminalBlock caches the highest short block seen for unknown-size
 	// keys so prefetch does not scan every cached block on each read.
 	terminalBlock int64
+	// observedSize is the finite size adopted by TrimBlocksToSize. While it
+	// matches ks.size, unknown-size (MaxInt64) reads may share the same cached
+	// blocks without purging them on every unknown/known boundary crossing.
+	observedSize int64
 }
 
 type rangeBlockEntry struct {
@@ -653,6 +657,7 @@ func (c *rangeCache) TrimBlocksToSize(key string, size int64) {
 	// every length-compatible prefix block we just retained.
 	ks.size = size
 	ks.terminalBlock = -1
+	ks.observedSize = size
 	// Reject any pre-trim in-flight flights/prefetch tasks for this key.
 	ks.gen = c.nextGen
 	c.nextGen++
@@ -813,6 +818,7 @@ func (c *rangeCache) keyForReadLocked(hash string, size int64, now time.Time) (*
 			gen:           c.nextGen,
 			blocks:        make(map[int64]*rangeBlockEntry),
 			terminalBlock: -1,
+			observedSize:  -1,
 		}
 		c.nextGen++
 		c.keys[hash] = ks
@@ -820,6 +826,16 @@ func (c *rangeCache) keyForReadLocked(hash string, size int64, now time.Time) (*
 	}
 	if ks.size == size {
 		return ks, nil
+	}
+	if ks.observedSize >= 0 {
+		if ks.size == math.MaxInt64 && ks.observedSize == size {
+			ks.size = size
+			return ks, nil
+		}
+		if size == math.MaxInt64 && ks.size == ks.observedSize {
+			ks.size = size
+			return ks, nil
+		}
 	}
 	paths := c.purgeKeyLocked(ks)
 	ks.size = size
@@ -841,6 +857,7 @@ func (c *rangeCache) purgeKeyLocked(ks *rangeKeyState) []string {
 	}
 	clear(ks.blocks)
 	ks.terminalBlock = -1
+	ks.observedSize = -1
 	return paths
 }
 
