@@ -138,12 +138,10 @@ func localRootUsesExtendedNamespace(st *model.Storage) bool {
 	}
 	root := strings.TrimSpace(addition.RootFolderPath)
 	lower := strings.ToLower(root)
-	for _, prefix := range []string{`\\?\`, `//?/`, `//./`, `\\.\`} {
-		if strings.HasPrefix(lower, prefix) {
-			return true
-		}
-	}
-	return false
+	// Only the extended-length \\?\ namespace reliably preserves literal
+	// trailing spaces/dots in Win32 creation calls; device prefixes such as
+	// \\.\ and //?/ still normalize them.
+	return strings.HasPrefix(lower, `\\?\`)
 }
 
 func isDotSpaceOnly(s string) bool {

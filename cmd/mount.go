@@ -586,14 +586,13 @@ func canonicalLocalPath(path string) (string, error) {
 	}
 	extendedPath := false
 	if runtime.GOOS == "windows" {
+		extendedPath = strings.HasPrefix(strings.ToLower(trimMountPath(path)), `\\?\`)
 		for _, prefix := range []string{`//?/`, `//./`, `\\.\`} {
 			if strings.HasPrefix(path, prefix) {
 				path = `\\?\` + strings.ReplaceAll(strings.TrimPrefix(path, prefix), `/`, `\`)
 				break
 			}
 		}
-		rawLower := strings.ToLower(path)
-		extendedPath = strings.HasPrefix(rawLower, `\\?\`)
 		path = normalizeWindowsInputPath(path)
 	}
 	abs := path

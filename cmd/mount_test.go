@@ -370,8 +370,8 @@ func TestValidateMountCacheOverlap(t *testing.T) {
 			t.Fatalf("literal trailing-space extended cache sibling rejected: %v", err)
 		}
 		eff.CacheDir = `\\.\` + mountPoint + ` \cache`
-		if err := validateMountCacheOverlap(mountPoint, eff, caps); err != nil {
-			t.Fatalf("literal trailing-space device-prefix cache sibling rejected: %v", err)
+		if err := validateMountCacheOverlap(mountPoint, eff, caps); err == nil {
+			t.Fatal("device-prefix trailing-space cache normalized inside mount target was accepted")
 		}
 		vol := filepath.VolumeName(mountPoint)
 		if len(vol) == 2 && vol[1] == ':' {

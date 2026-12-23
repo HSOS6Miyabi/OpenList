@@ -37,9 +37,10 @@ OpenList 可执行文件所在机器上运行：
 `ref:/...` Remark 的 Reference 驱动，挂载会先递归初始化它引用的已启用存储。
 大小写敏感后端同时存在 `Report.txt` 与 `report.txt` 时优先精确匹配请求拼写。
 解析 `remote` 时会去除前导空白与尾部的 tab/CR/LF，但保留尾部普通空格：
-Windows 本地路径的 `foo/.. `、`foo/. ` 等 Win32 尾随空格别名依赖这一空格；
-不需要别名时请避免无意添加尾随空格。extended `\\?\` 根中字面名称若以
-tab/CR/LF 结尾，目前会被上述清理截断，不能通过该语法寻址。
+非 extended 的 Windows 本地根中 `foo/.. `、`foo/. ` 等 Win32 尾随空格别名
+依赖这一空格；不需要别名时请避免无意添加尾随空格。`\\?\` extended 根中这些
+尾随点/空格是字面名称，不作别名折叠。所有后端（含非 Windows/远端驱动）的
+字面名称若以 tab/CR/LF 结尾，目前都会被上述清理截断，不能通过该语法寻址。
 
 默认挂载是 **网络驱动器**。例如挂载到 `Z:` 时，`Get-PSDrive` 会显示
 `DisplayRoot = \\OpenList\OpenList-Z`，同时也可以通过该 UNC 路径访问。共享名
@@ -79,7 +80,7 @@ Stat/List 之前校验，后端能力解析和选项组合检查也在此时完�
 NewVFS 提前创建挂载点，或暂存 I/O 递归回到刚挂载的文件系统）。
 WinFsp 的目录挂载端点使用普通 Win32 路径，extended 目录路径中的尾随空格/点
 会被归一（例如 `\\?\C:\work\mnt ` 实际挂载到 `C:\work\mnt`）。overlap 预检
-使用归一后的实际挂载目标；缓存路径若以 extended 形式保留字面尾随字符（如
+使用归一后的实际挂载目标；缓存路径若以 `\\?\` extended 形式保留字面尾随字符（如
 `\\?\C:\work\mnt \cache`），则按字面路径与归一后的挂载点比较。普通 extended
 目录（不含尾随空格/点）可直接挂载。
 dry-run 解析完成后还会检查缓存路径及可写挂载的 `openlist-vfs-writes` 暂存路径
