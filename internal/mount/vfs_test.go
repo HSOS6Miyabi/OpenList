@@ -7225,6 +7225,89 @@ func TestVFSUnknownSizeFirstStatRevalidatesCompatibleCacheBlocks(t *testing.T) {
 	}
 }
 
+func TestVFSUnknownSizeEOFPreservesDiscoveredSize(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["eof-keep.bin"] = []byte("01234567")
+	cb := &countingRangeBackend{Backend: &stableUnknownSizeBackend{memBackend: mb}}
+	eff := testEffective(CacheModeFull, t.TempDir())
+	eff.ReadChunkSize = 4
+	eff.ReadAhead = 0
+	eff.AttrTimeout = 0
+	eff.DirCacheTime = 0
+	v, err := NewVFS(cb, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	f, err := v.OpenFile("/eof-keep.bin", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if st, err := f.Stat(); err != nil || st.Size() != 8 {
+		t.Fatalf("initial Stat = %v, %v; want 8", st, err)
+	}
+	buf := make([]byte, 10)
+	n, rerr := f.ReadAt(buf, 0)
+	if n != 8 || !errors.Is(rerr, io.EOF) || string(buf[:n]) != "01234567" {
+		t.Fatalf("EOF read = %q n=%d err=%v; want 8 bytes + EOF", buf[:n], n, rerr)
+	}
+	before := cb.fetchCount()
+	if st, err := f.Stat(); err != nil || st.Size() != 8 {
+		t.Fatalf("Stat after ordinary EOF = %v, %v; want 8", st, err)
+	}
+	if after := cb.fetchCount(); after != before {
+		t.Fatalf("Stat after ordinary EOF rescanned the object: fetches before=%d after=%d", before, after)
+	}
+}
+
+func TestVFSUnknownSizeStatThenUnknownReadKeepsRetainedBlocks(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["stat-retain.bin"] = []byte("0123456789")
+	cb := &countingRangeBackend{Backend: &stableUnknownSizeBackend{memBackend: mb}}
+	eff := testEffective(CacheModeFull, t.TempDir())
+	eff.ReadChunkSize = 4
+	eff.ReadAhead = 0
+	eff.AttrTimeout = 0
+	eff.DirCacheTime = 0
+	v, err := NewVFS(cb, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	f, err := v.OpenFile("/stat-retain.bin", os.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	buf := make([]byte, 10)
+	if n, rerr := f.ReadAt(buf, 0); n != 10 || rerr != nil || string(buf) != "0123456789" {
+		t.Fatalf("initial unknown read = %q n=%d err=%v", buf[:n], n, rerr)
+	}
+	if st, err := f.Stat(); err != nil || st.Size() != 10 {
+		t.Fatalf("Stat = %v, %v; want 10", st, err)
+	}
+	hash := rangeCacheKeyHash("stat-retain.bin")
+	blockCount := func() int {
+		v.rangeCache.mu.Lock()
+		defer v.rangeCache.mu.Unlock()
+		return len(v.rangeCache.keys[hash].blocks)
+	}
+	if got := blockCount(); got != 3 {
+		t.Fatalf("blocks retained by Stat trim = %d, want 3", got)
+	}
+	before := cb.fetchCount()
+	if n, rerr := f.ReadAt(buf[:4], 0); n != 4 || rerr != nil || string(buf[:4]) != "0123" {
+		t.Fatalf("read after Stat = %q n=%d err=%v", buf[:4], n, rerr)
+	}
+	if got := blockCount(); got != 3 {
+		t.Fatalf("unknown-size read after Stat purged retained prefix blocks: remaining=%d", got)
+	}
+	if got := cb.fetchCount(); got != before+1 {
+		t.Fatalf("read after Stat fetch calls = %d, want one revalidation", got-before)
+	}
+}
+
 func TestVFSUnknownSizeShortTerminalExactTailRevalidatesShrink(t *testing.T) {
 	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
 	mb.files["short-shrink.bin"] = []byte("0123456789")
