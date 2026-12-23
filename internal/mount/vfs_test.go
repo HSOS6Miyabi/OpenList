@@ -4383,6 +4383,24 @@ func TestVFSOverlaySortsAfterCasefoldReplacement(t *testing.T) {
 	}
 }
 
+func TestFoldNameKeyMatchesUnicodeEqualFold(t *testing.T) {
+	for _, pair := range [][2]string{
+		{"s.txt", "ſ.txt"},
+		{"Σ.txt", "ς.txt"},
+		{"Aſü", "ASÜ"},
+	} {
+		if !strings.EqualFold(pair[0], pair[1]) {
+			t.Fatalf("fixture incorrectly assumed EqualFold(%q, %q)", pair[0], pair[1])
+		}
+		if got, want := foldNameKey(pair[0]), foldNameKey(pair[1]); got != want {
+			t.Fatalf("foldNameKey(%q)=%q != foldNameKey(%q)=%q", pair[0], got, pair[1], want)
+		}
+	}
+	if foldNameKey("s.txt") == foldNameKey("t.txt") {
+		t.Fatal("distinct names share a foldNameKey")
+	}
+}
+
 func (b *blockingCreateBackend) Create(ctx context.Context, rel string, r io.Reader, size int64, modTime time.Time, overwrite bool) error {
 	if rel == b.blockRel {
 		b.once.Do(func() {

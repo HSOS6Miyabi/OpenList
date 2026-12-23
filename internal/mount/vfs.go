@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode"
 
 	olnet "github.com/OpenListTeam/OpenList/v4/internal/net"
 	"github.com/OpenListTeam/OpenList/v4/pkg/singleflight"
@@ -1019,7 +1020,7 @@ func (v *VFS) overlayActiveWrites(rel string, entries []Entry) []Entry {
 		if _, exists := exact[name]; !exists {
 			exact[name] = i
 		}
-		key := strings.ToLower(name)
+		key := foldNameKey(name)
 		folded[key] = append(folded[key], i)
 	}
 	for i := range out {
@@ -1048,21 +1049,11 @@ func (v *VFS) overlayActiveWrites(rel string, entries []Entry) []Entry {
 			continue
 		}
 		matched := -1
-		foldKey := strings.ToLower(e.Name)
+		foldKey := foldNameKey(e.Name)
 		for _, idx := range folded[foldKey] {
 			if strings.EqualFold(out[idx].Name, e.Name) {
 				matched = idx
 				break
-			}
-		}
-		if matched < 0 {
-			// strings.ToLower is not a complete simple-fold key (for example
-			// long-s/ſ and final sigma), so fall back to EqualFold on misses.
-			for i := range out {
-				if strings.EqualFold(out[i].Name, e.Name) {
-					matched = i
-					break
-				}
 			}
 		}
 		if matched >= 0 {
@@ -1070,7 +1061,7 @@ func (v *VFS) overlayActiveWrites(rel string, entries []Entry) []Entry {
 			out[matched] = e
 			delete(exact, oldName)
 			exact[e.Name] = matched
-			if strings.ToLower(oldName) != foldKey {
+			if foldNameKey(oldName) != foldKey {
 				folded[foldKey] = append(folded[foldKey], matched)
 			}
 			changed = true
@@ -1084,6 +1075,25 @@ func (v *VFS) overlayActiveWrites(rel string, entries []Entry) []Entry {
 		sort.Slice(out, func(i, j int) bool { return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name) })
 	}
 	return out
+}
+
+// foldNameKey returns a canonical key for Unicode simple case folding: the
+// smallest rune in each rune's unicode.SimpleFold cycle. Names for which
+// strings.EqualFold reports true always map to the same key (unlike
+// strings.ToLower, which differs for long-s and final sigma).
+func foldNameKey(name string) string {
+	var b strings.Builder
+	b.Grow(len(name))
+	for _, r := range name {
+		min := r
+		for f := unicode.SimpleFold(r); f != r; f = unicode.SimpleFold(f) {
+			if f < min {
+				min = f
+			}
+		}
+		b.WriteRune(min)
+	}
+	return b.String()
 }
 
 type lookupResult struct {
