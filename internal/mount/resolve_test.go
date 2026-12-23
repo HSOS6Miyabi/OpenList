@@ -110,3 +110,24 @@ func TestResolveRemoteDisabledAndHints(t *testing.T) {
 		t.Fatalf("expected available names in error, got %v", err)
 	}
 }
+
+func TestResolveRemotePreservesTrailingSpaceAlias(t *testing.T) {
+	storages := []model.Storage{{MountPath: "/drive", Driver: "local"}}
+	for _, tc := range []struct {
+		remote string
+		sub    string
+	}{
+		{"/drive/foo/.. ", "/foo/.. "},
+		{"drive:foo/.. ", "/foo/.. "},
+		{"/drive/foo/.. /", "/foo/.. "},
+		{"  /drive/foo/..  \t", "/foo/..  "},
+	} {
+		got, err := ResolveRemote(tc.remote, storages)
+		if err != nil {
+			t.Fatalf("ResolveRemote(%q): %v", tc.remote, err)
+		}
+		if got.SubPath != tc.sub {
+			t.Fatalf("ResolveRemote(%q) sub=%q, want %q", tc.remote, got.SubPath, tc.sub)
+		}
+	}
+}

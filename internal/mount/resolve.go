@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
@@ -32,7 +33,10 @@ func StorageRemoteName(st *model.Storage) string {
 // path such as "/drive/subdir". The returned SubPath is relative to the
 // selected storage's root and always starts with "/".
 func ResolveRemote(remote string, storages []model.Storage) (*ResolvedRemote, error) {
-	remote = strings.TrimSpace(remote)
+	// Preserve trailing spaces: Windows local path aliases such as "foo/.. "
+	// depend on the final space. Leading option whitespace and trailing
+	// tabs/newlines are still removed.
+	remote = strings.TrimRight(strings.TrimLeftFunc(remote, unicode.IsSpace), "\t\r\n")
 	if remote == "" {
 		return nil, fmt.Errorf("remote is required (use storage:path, for example onedrive: or onedrive:Documents)")
 	}

@@ -323,6 +323,71 @@ func TestOpenListBackendWindowsLocalBasePathAlias(t *testing.T) {
 	}
 }
 
+func TestOpenListBackendExtendedLocalRootPreservesLiteralNames(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows extended-length local root behavior")
+	}
+	root := t.TempDir()
+	extRoot := `\\?\` + root
+	for _, name := range []string{"foo", "foo.", "..."} {
+		if err := os.Mkdir(extRoot+`\`+name, 0o700); err != nil {
+			t.Fatalf("mkdir literal %q: %v", name, err)
+		}
+	}
+	for name, content := range map[string]string{"foo": "fff", "foo.": "dot", "...": "three"} {
+		if err := os.WriteFile(extRoot+`\`+name+`\x.txt`, []byte(content), 0o600); err != nil {
+			t.Fatalf("write under literal %q: %v", name, err)
+		}
+	}
+	ensureMountTestDB(t)
+	addition, err := json.Marshal(map[string]any{
+		"root_folder_path": extRoot,
+		"show_hidden":      true,
+		"mkdir_perm":       "777",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := model.Storage{
+		MountPath: "/mount-test-" + strings.ReplaceAll(t.Name(), "/", "-"),
+		Driver:    "Local",
+		Addition:  string(addition),
+		Status:    op.WORK,
+	}
+	if err := op.LoadStorage(context.Background(), st); err != nil {
+		t.Fatal(err)
+	}
+	driver, err := op.GetStorageByMountPath(st.MountPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend := NewOpenListBackend(driver, "/")
+	entries, err := backend.List(context.Background(), ".")
+	if err != nil || len(entries) != 3 {
+		t.Fatalf("extended root list = %+v, %v; want foo, foo., ...", entries, err)
+	}
+	entry, err := backend.Stat(context.Background(), "...")
+	if err != nil || !entry.IsDir || entry.Name == "" {
+		t.Fatalf("literal ... stat = %+v, %v; want directory named ...", entry, err)
+	}
+	for _, name := range []string{"foo.", "..."} {
+		sub := NewOpenListBackend(driver, "/"+name)
+		entries, err := sub.List(context.Background(), ".")
+		if err != nil || len(entries) != 1 || entries[0].Name != "x.txt" {
+			t.Fatalf("extended literal base %q list = %+v, %v; want x.txt", name, entries, err)
+		}
+	}
+	rc, err := backend.OpenRange(context.Background(), "foo./x.txt", 0, -1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil || string(data) != "dot" {
+		t.Fatalf("literal foo./x.txt = %q, %v; want dot", data, err)
+	}
+}
+
 func TestOpenListBackendOpenRangeZeroLength(t *testing.T) {
 	root := t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "range.txt"), []byte("hello world"), 0o600); err != nil {

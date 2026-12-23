@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -32,9 +33,10 @@ import (
 // OpenListBackend exposes one initialized OpenList storage driver and an
 // actual subdirectory inside it as a mount Backend.
 type OpenListBackend struct {
-	storage  driver.Driver
-	basePath string
-	caps     Capabilities
+	storage           driver.Driver
+	basePath          string
+	caps              Capabilities
+	extendedLocalRoot bool
 }
 
 // NewOpenListBackend creates a backend rooted at basePath inside storage.
@@ -50,7 +52,8 @@ func NewOpenListBackend(storage driver.Driver, basePath string) *OpenListBackend
 		readOnly = !put && !putResult
 	}
 	normalizedBase := utils.FixAndCleanPath(basePath)
-	if runtime.GOOS == "windows" && driverKey == "local" {
+	extendedLocalRoot := runtime.GOOS == "windows" && driverKey == "local" && localRootUsesExtendedNamespace(st)
+	if runtime.GOOS == "windows" && driverKey == "local" && !extendedLocalRoot {
 		parts := strings.Split(normalizedBase, "/")
 		for i, part := range parts {
 			if part != "" && part != "." && part != ".." {
@@ -69,8 +72,9 @@ func NewOpenListBackend(storage driver.Driver, basePath string) *OpenListBackend
 		normalizedBase = utils.FixAndCleanPath(strings.Join(parts, "/"))
 	}
 	return &OpenListBackend{
-		storage:  storage,
-		basePath: normalizedBase,
+		storage:           storage,
+		basePath:          normalizedBase,
+		extendedLocalRoot: extendedLocalRoot,
 		caps: Capabilities{
 			Driver:       driverKey,
 			Name:         cfg.Name,
@@ -100,7 +104,7 @@ func (b *OpenListBackend) full(rel string) string {
 func (b *OpenListBackend) fullPath(rel string) (string, error) {
 	raw := rel
 	rel = strings.ReplaceAll(rel, "\\", "/")
-	if runtime.GOOS == "windows" && b.caps.Local {
+	if runtime.GOOS == "windows" && b.caps.Local && !b.extendedLocalRoot {
 		// Win32 resolves dot/space-only final components (such as ". ",
 		// "...", ".. ") to the current directory; classify those whole-path
 		// aliases as the mounted root. Intermediate components are left to
@@ -120,6 +124,26 @@ func (b *OpenListBackend) fullPath(rel string) (string, error) {
 		return b.basePath, nil
 	}
 	return utils.FixAndCleanPath(stdpath.Join(b.basePath, rel)), nil
+}
+
+func localRootUsesExtendedNamespace(st *model.Storage) bool {
+	if st == nil {
+		return false
+	}
+	var addition struct {
+		RootFolderPath string `json:"root_folder_path"`
+	}
+	if err := json.Unmarshal([]byte(st.Addition), &addition); err != nil {
+		return false
+	}
+	root := strings.TrimSpace(addition.RootFolderPath)
+	lower := strings.ToLower(root)
+	for _, prefix := range []string{`\\?\`, `//?/`, `//./`, `\\.\`} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func isDotSpaceOnly(s string) bool {
