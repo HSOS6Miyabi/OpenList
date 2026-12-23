@@ -13,11 +13,20 @@ import (
 )
 
 func TestVolumeGUIDMountPointOverlap(t *testing.T) {
-	root := filepath.VolumeName(t.TempDir())
-	if len(root) != 2 || root[1] != ':' {
-		t.Skipf("unexpected temp volume root %q", root)
+	mountPoint := filepath.Join(t.TempDir(), "mnt")
+	pathPtr, err := xsys.UTF16PtrFromString(mountPoint)
+	if err != nil {
+		t.Fatal(err)
 	}
-	rootPtr, err := xsys.UTF16PtrFromString(root + `\`)
+	var mountBuf [1024]uint16
+	if err := xsys.GetVolumePathName(pathPtr, &mountBuf[0], uint32(len(mountBuf))); err != nil {
+		t.Skipf("volume mount root lookup unavailable: %v", err)
+	}
+	mountRoot := xsys.UTF16ToString(mountBuf[:])
+	if !strings.EqualFold(mountPoint[:len(mountRoot)], mountRoot) {
+		t.Fatalf("mount root %q is not a prefix of %q", mountRoot, mountPoint)
+	}
+	rootPtr, err := xsys.UTF16PtrFromString(mountRoot)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -26,8 +35,7 @@ func TestVolumeGUIDMountPointOverlap(t *testing.T) {
 		t.Skipf("volume GUID lookup unavailable: %v", err)
 	}
 	guid := strings.TrimRight(xsys.UTF16ToString(guidBuf[:]), `\`)
-	mountPoint := filepath.Join(t.TempDir(), "mnt")
-	guidMount := guid + strings.TrimPrefix(mountPoint, root)
+	guidMount := guid + `\` + strings.TrimLeft(mountPoint[len(mountRoot):], `\`)
 	got := normalizeWindowsVolumeGUIDPath(guidMount)
 	if !strings.EqualFold(got, guidMount) {
 		t.Fatalf("volume-GUID path normalized to %q, want unchanged %q", got, guidMount)
