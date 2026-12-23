@@ -77,14 +77,30 @@ func acquireCacheSessionLease(path string) (*cacheSessionLease, error) {
 		if !dead {
 			return nil, os.ErrExist
 		}
-		// Re-read before unlinking: another contender may already have
-		// replaced the stale lease with its own live record.
-		if current, readErr := os.ReadFile(path); readErr != nil || string(current) != staleRecord {
-			continue
-		}
-		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		// Atomically claim the stale lease path with a unique tombstone name.
+		// If another contender replaced it with a fresh live record between
+		// stale detection and rename, verification fails and the fresh record
+		// is restored instead of unconditionally unlinking it. Only one
+		// renaming contender can win the original path; the rest retry and
+		// see the winner's new record.
+		claimPath := path + ".claim-" + newFallbackLeaseID()
+		if err := os.Rename(path, claimPath); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
 			return nil, err
 		}
+		claimed, readErr := os.ReadFile(claimPath)
+		if readErr != nil || string(claimed) != staleRecord {
+			// Restore a record we moved that was not the stale one; only
+			// overwrite an absent path so a newly published contender record
+			// is not clobbered.
+			if _, statErr := os.Stat(path); errors.Is(statErr, os.ErrNotExist) {
+				_ = os.Rename(claimPath, path)
+			}
+			continue
+		}
+		_ = os.Remove(claimPath)
 	}
 	return nil, os.ErrExist
 }
