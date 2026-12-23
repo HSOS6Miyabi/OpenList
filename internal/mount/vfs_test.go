@@ -7602,6 +7602,74 @@ func TestVFSLookupSourcedCachedDirectoryWithActiveWriteSession(t *testing.T) {
 	}
 }
 
+func TestVFSHasActiveWriteSessionsInDir(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	v, err := NewVFS(mb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	root, err := v.OpenFile("/other.txt", os.O_CREATE|os.O_RDWR, 0o666)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if !v.hasActiveWriteSessionsInDir(".") {
+		t.Fatal("root session not indexed for root directory")
+	}
+	if v.hasActiveWriteSessionsInDir("big") {
+		t.Fatal("unrelated directory reported as having active sessions")
+	}
+	if err := v.Mkdir("/big", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	nested, err := v.OpenFile("/big/new.txt", os.O_CREATE|os.O_RDWR, 0o666)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer nested.Close()
+	if !v.hasActiveWriteSessionsInDir("big") {
+		t.Fatal("nested session not indexed for /big")
+	}
+}
+
+func TestVFSRenameRetiresCleanZeroRefSourceSession(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	fb := &failCreateBackend{memBackend: mb, fail: true}
+	v, err := NewVFS(fb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	w, err := v.OpenFile("/a.txt", os.O_CREATE|os.O_RDWR, 0o666)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("staged content")); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err == nil {
+		t.Fatal("initial upload Close should fail")
+	}
+	fb.setFail(false)
+	if err := v.Rename("/a.txt", "/b.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if v.hasActiveWriteSessions() {
+		t.Fatal("clean zero-ref source session remained after Rename sync")
+	}
+	mb.mu.Lock()
+	mb.files["b.txt"] = []byte("new backend content")
+	mb.mu.Unlock()
+	v.clearMeta()
+	if st, err := v.Stat("/b.txt"); err != nil || st.Size() != int64(len("new backend content")) {
+		t.Fatalf("Stat after backend change = %+v, %v; stale overlay remained", st, err)
+	}
+	if got := readVFSFile(t, v, "/b.txt"); got != "new backend content" {
+		t.Fatalf("read after backend change = %q", got)
+	}
+}
+
 func TestVFSOpenExclusiveConcurrentCreates(t *testing.T) {
 	v, _ := newTestVFS(t, CacheModeOff, Capabilities{RangeReads: true, RandomWrites: true})
 	const n = 8

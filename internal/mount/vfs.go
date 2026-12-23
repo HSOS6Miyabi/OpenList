@@ -732,6 +732,20 @@ func (v *VFS) hasActiveWriteSessions() bool {
 	return snap != nil && len(snap.byRel) > 0
 }
 
+func (v *VFS) hasActiveWriteSessionsInDir(dir string) bool {
+	snap := v.writeSnapshot()
+	if snap == nil {
+		return false
+	}
+	if len(snap.byDir[dir]) > 0 {
+		return true
+	}
+	if dir == "." && len(snap.byDir["/"]) > 0 {
+		return true
+	}
+	return false
+}
+
 type writeDirSession struct {
 	rel string
 	s   *writeSession
@@ -1060,7 +1074,7 @@ func (v *VFS) lookupSourced(ctx context.Context, rel string) (string, Entry, boo
 		// range-cache blocks are all keyed by path.
 		var listErr error
 		if parentKnown {
-			if !v.hasActiveWriteSessions() {
+			if !v.hasActiveWriteSessionsInDir(parentActual) {
 				if candidate, ok, activeRename := v.cachedDirCandidateObserved(parentActual, base); ok {
 					if candidate.IsDir {
 						candidate.Size = 0
@@ -3067,10 +3081,17 @@ func (f *vfsFile) Sync() error {
 // removing it from the write overlay.
 func (v *VFS) retireClosedSession(s *writeSession) {
 	v.writeMu.Lock()
+	v.retireZeroRefSessionLocked(s)
+	v.writeMu.Unlock()
+}
+
+// retireZeroRefSessionLocked removes a clean session with no active handles
+// after an upload (handle Close retry or Rename sync). Caller must hold
+// writeMu.
+func (v *VFS) retireZeroRefSessionLocked(s *writeSession) {
 	s.mu.Lock()
 	if s.refs.Load() != 0 || s.dirty || s.discarded || s.f == nil {
 		s.mu.Unlock()
-		v.writeMu.Unlock()
 		return
 	}
 	staging := s.f
@@ -3085,9 +3106,6 @@ func (v *VFS) retireClosedSession(s *writeSession) {
 	if stagingPath != "" {
 		v.cleanupStagingPath(stagingPath)
 	}
-	// Keep writeMu until the staging pathname is gone so cleanup is fully
-	// serialized with any concurrent reopen or session retirement.
-	v.writeMu.Unlock()
 }
 
 func (f *vfsFile) Truncate(size int64) error {
@@ -3414,6 +3432,9 @@ func (v *VFS) Rename(source, target string) error {
 		session.s.rel = newKey
 		session.s.mu.Unlock()
 		v.writes[newKey] = session.s
+	}
+	for _, session := range sourceSessions {
+		v.retireZeroRefSessionLocked(session.s)
 	}
 	discarded := make(map[*writeSession]bool)
 	for _, session := range targetSessions {
