@@ -3,6 +3,7 @@
 package cmd
 
 import (
+	"errors"
 	"net"
 	"net/netip"
 	"os"
@@ -11,6 +12,55 @@ import (
 
 	xsys "golang.org/x/sys/windows"
 )
+
+// normalizeWindowsVolumeGUIDPath maps a volume-GUID path such as
+// \\?\Volume{GUID}\dir to the first drive-letter mount path for that volume,
+// so overlap comparisons against ordinary drive paths use the same root.
+func normalizeWindowsVolumeGUIDPath(path string) string {
+	lower := strings.ToLower(path)
+	if !strings.HasPrefix(lower, `\\?\volume{`) {
+		return path
+	}
+	closeIdx := strings.IndexByte(path[4:], '}')
+	if closeIdx < 0 {
+		return path
+	}
+	end := 4 + closeIdx + 1
+	if end < len(path) && path[end] != '\\' {
+		return path
+	}
+	volumeName := path[:end]
+	if !strings.HasSuffix(volumeName, `\`) {
+		volumeName += `\`
+	}
+	rest := strings.TrimPrefix(path[end:], `\`)
+	volumePtr, err := xsys.UTF16PtrFromString(volumeName)
+	if err != nil {
+		return path
+	}
+	buf := make([]uint16, 1024)
+	for {
+		var needed uint32
+		err = xsys.GetVolumePathNamesForVolumeName(volumePtr, &buf[0], uint32(len(buf)), &needed)
+		if errors.Is(err, xsys.ERROR_MORE_DATA) && int(needed) > len(buf) {
+			buf = make([]uint16, int(needed))
+			continue
+		}
+		break
+	}
+	if err != nil {
+		return path
+	}
+	mountPath := xsys.UTF16ToString(buf)
+	if mountPath == "" {
+		return path
+	}
+	out := strings.TrimRight(mountPath, `\`)
+	if rest == "" {
+		return out + `\`
+	}
+	return out + `\` + rest
+}
 
 // resolveExistingFinalPath resolves drive aliases (SUBST/mapped drives),
 // junctions and symlinks for an existing path via GetFinalPathNameByHandle.

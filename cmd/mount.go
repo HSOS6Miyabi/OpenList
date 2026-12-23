@@ -580,6 +580,7 @@ func canonicalLocalPath(path string) (string, error) {
 		if runtime.GOOS == "windows" {
 			if resolved, rerr := resolveExistingFinalPath(cur); rerr == nil {
 				resolved = normalizeWindowsLocalAdminShare(resolved)
+				resolved = normalizeWindowsVolumeGUIDPath(resolved)
 				for i := len(tail) - 1; i >= 0; i-- {
 					resolved = filepath.Join(resolved, tail[i])
 				}
@@ -589,6 +590,7 @@ func canonicalLocalPath(path string) (string, error) {
 		if resolved, rerr := filepath.EvalSymlinks(cur); rerr == nil {
 			if runtime.GOOS == "windows" {
 				resolved = normalizeWindowsLocalAdminShare(resolved)
+				resolved = normalizeWindowsVolumeGUIDPath(resolved)
 			}
 			for i := len(tail) - 1; i >= 0; i-- {
 				resolved = filepath.Join(resolved, tail[i])
