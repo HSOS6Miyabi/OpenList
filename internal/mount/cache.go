@@ -97,6 +97,7 @@ type rangeCache struct {
 	closeErr         error
 	removeDir        func(string) error
 	lease            *cacheSessionLease
+	leaseRef         *cacheSessionLease
 	leasePath        string
 	leaseCleanupPath string
 	heartbeatStop    chan struct{}
@@ -284,6 +285,7 @@ func newRangeCache(dir string, blockSize, maxSize int64, maxAge time.Duration) (
 	c := &rangeCache{
 		dir:           root,
 		lease:         lease,
+		leaseRef:      lease,
 		leasePath:     leasePath,
 		blockSize:     blockSize,
 		maxSize:       maxSize,
@@ -668,10 +670,11 @@ func (c *rangeCache) Close() error {
 		if c.leasePath != "" {
 			if removesFile {
 				if leaseErr != nil {
-					if rmErr := os.Remove(c.leasePath); rmErr == nil || errors.Is(rmErr, os.ErrNotExist) {
-						leaseErr = nil
-					} else {
-						c.leaseCleanupPath = c.leasePath
+					if c.leaseRef == nil || c.leaseRef.pathStillOwned() {
+						if rmErr := os.Remove(c.leasePath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+							leaseErr = errors.Join(leaseErr, rmErr)
+							c.leaseCleanupPath = c.leasePath
+						}
 					}
 				}
 			} else {
@@ -692,7 +695,9 @@ func (c *rangeCache) Close() error {
 		// Close calls.
 		var errs []error
 		if c.leaseCleanupPath != "" {
-			if err := os.Remove(c.leaseCleanupPath); err == nil || errors.Is(err, os.ErrNotExist) {
+			if c.leaseRef != nil && !c.leaseRef.pathStillOwned() {
+				c.leaseCleanupPath = ""
+			} else if err := os.Remove(c.leaseCleanupPath); err == nil || errors.Is(err, os.ErrNotExist) {
 				c.leaseCleanupPath = ""
 			} else {
 				errs = append(errs, err)

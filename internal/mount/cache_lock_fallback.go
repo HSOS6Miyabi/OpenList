@@ -141,7 +141,7 @@ func fallbackLeaseOwnerDead(path string) (string, bool) {
 		if !fallbackLeaseOwnerAlive(pid) {
 			return record, true
 		}
-		if len(fields) >= 3 {
+		if len(fields) >= 3 || !fallbackLeaseOwnerLivenessKnown() {
 			if age, ok := fallbackLeaseFileAge(path); ok && age > fallbackLeaseStaleAge {
 				return record, true
 			}
@@ -159,7 +159,7 @@ func fallbackLeaseOwnerDead(path string) (string, bool) {
 		if !fallbackLeaseOwnerAlive(pid) {
 			return record, true
 		}
-		if len(fields) >= 3 {
+		if len(fields) >= 3 || !fallbackLeaseOwnerLivenessKnown() {
 			if age, ok := fallbackLeaseFileAge(path); ok && age > fallbackLeaseStaleAge {
 				return record, true
 			}
@@ -172,7 +172,7 @@ func fallbackLeaseOwnerDead(path string) (string, bool) {
 	// Heartbeat also updates the payload timestamp, so a live owner with a
 	// reused PID stays protected; a dead owner's directory is reclaimable
 	// once the lease stops heartbeating even if its old PID is now alive.
-	if len(fields) >= 3 {
+	if len(fields) >= 3 || !fallbackLeaseOwnerLivenessKnown() {
 		if age, ok := fallbackLeaseFileAge(path); ok && age > fallbackLeaseStaleAge {
 			return record, true
 		}
@@ -239,6 +239,19 @@ func (l *cacheSessionLease) release() error {
 }
 
 func (l *cacheSessionLease) releaseRemovesFile() bool { return true }
+
+func (l *cacheSessionLease) pathStillOwned() bool {
+	fallbackLeaseAcquireMu.Lock()
+	defer fallbackLeaseAcquireMu.Unlock()
+	if l == nil {
+		return false
+	}
+	data, err := os.ReadFile(l.path)
+	if err != nil {
+		return false
+	}
+	return fallbackLeaseRecordOwned(fallbackLeaseFields(string(data)), fallbackLeaseInstanceToken, l.id)
+}
 
 func newFallbackLeaseID() string {
 	var b [8]byte
