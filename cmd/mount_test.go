@@ -284,16 +284,25 @@ func TestValidateMountCacheOverlap(t *testing.T) {
 		}
 	}
 	outsideCache := filepath.Join(root, "outside-cache")
-	if err := os.MkdirAll(filepath.Join(mountPoint, "cache"), 0o700); err == nil {
-		if err := os.MkdirAll(outsideCache, 0o700); err == nil {
-			if err := os.Symlink(filepath.Join(mountPoint, "cache"), filepath.Join(outsideCache, "openlist-vfs-writes")); err == nil {
-				eff := eff
-				eff.CacheDir = outsideCache
-				if err := validateMountCacheOverlap(mountPoint, eff, caps); err == nil {
-					t.Fatal("staging symlink into mount point accepted")
-				}
-			}
+	if err := os.MkdirAll(filepath.Join(mountPoint, "cache"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outsideCache, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(mountPoint, "cache"), filepath.Join(outsideCache, "openlist-vfs-writes")); err != nil {
+		t.Logf("staging symlink overlap assertion skipped: %v", err)
+	} else {
+		stagingEff := eff
+		stagingEff.CacheDir = outsideCache
+		if err := validateMountCacheOverlap(mountPoint, stagingEff, caps); err == nil {
+			t.Fatal("staging symlink into mount point accepted")
 		}
+	}
+	freshCache := filepath.Join(root, "fresh-cache")
+	eff.CacheDir = freshCache
+	if err := validateMountCacheOverlap(mountPoint, eff, caps); err != nil {
+		t.Fatalf("absent staging with safe cache dir rejected: %v", err)
 	}
 	if runtime.GOOS == "windows" {
 		eff.CacheDir = filepath.Join(mountPoint, "cache")
@@ -319,6 +328,12 @@ func TestValidateMountCacheOverlap(t *testing.T) {
 		eff.CacheDir = mountPoint + ` \cache`
 		if err := validateMountCacheOverlap(mountPoint, eff, caps); err == nil {
 			t.Fatal("trailing-space ancestor overlap accepted")
+		}
+		eff.CacheDir = `\\?\` + filepath.Join(mountPoint+".", "cache")
+		if err := validateMountCacheOverlap(mountPoint, eff, caps); err != nil {
+			mp, _ := canonicalLocalPath(mountPoint)
+			ct, cerr := canonicalLocalPath(eff.CacheDir)
+			t.Fatalf("extended path with literal trailing-dot component rejected: %v (mount=%q cache=%q canonicalErr=%v)", err, mp, ct, cerr)
 		}
 		vol := filepath.VolumeName(mountPoint)
 		if len(vol) == 2 && vol[1] == ':' {

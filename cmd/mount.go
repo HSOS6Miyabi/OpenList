@@ -540,7 +540,7 @@ func validateMountCacheOverlap(mountPoint string, effective mount.EffectiveOptio
 	}
 	cacheTarget, err := canonicalLocalPath(cacheRoot)
 	if err != nil {
-		return fmt.Errorf("resolve --vfs-cache-dir %s for overlap check: %w", cacheRoot, err)
+		return fmt.Errorf("resolve cache directory %q for overlap check: %w", cacheRoot, err)
 	}
 	paths := []struct {
 		label   string
@@ -557,15 +557,12 @@ func validateMountCacheOverlap(mountPoint string, effective mount.EffectiveOptio
 	for _, candidate := range paths {
 		target := cacheTarget
 		if candidate.staging {
-			if _, lerr := os.Lstat(candidate.path); errors.Is(lerr, os.ErrNotExist) && cacheTarget != "" {
-				// The staging directory does not exist yet; reuse the already
-				// canonicalized cache root instead of walking the filesystem again.
-				target = filepath.Join(cacheTarget, "openlist-vfs-writes")
-			} else {
-				target, err = canonicalLocalPath(candidate.path)
-				if err != nil {
-					return fmt.Errorf("resolve --vfs-cache-dir %s (%s) for overlap check: %w", candidate.path, candidate.label, err)
-				}
+			// Resolve the staging path again even when it is absent: the cache
+			// root may have been swapped for a symlink/junction since cacheTarget
+			// was resolved, and this second walk observes that replacement.
+			target, err = canonicalLocalPath(candidate.path)
+			if err != nil {
+				return fmt.Errorf("resolve %s %q for overlap check: %w", candidate.label, candidate.path, err)
 			}
 		}
 		if target == "" {
@@ -583,19 +580,45 @@ func canonicalLocalPath(path string) (string, error) {
 	if path == "" {
 		return "", nil
 	}
+	extendedPath := false
 	if runtime.GOOS == "windows" {
+		if strings.HasPrefix(path, `//?/`) {
+			path = `\\?\` + strings.ReplaceAll(strings.TrimPrefix(path, `//?/`), `/`, `\`)
+		}
+		rawLower := strings.ToLower(path)
+		extendedPath = strings.HasPrefix(rawLower, `\\?\`)
 		path = normalizeWindowsInputPath(path)
 	}
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return "", err
+	abs := path
+	if extendedPath {
+		// filepath.Abs/Clean on Windows trim literal trailing dots and spaces
+		// from non-extended drive paths; keep the caller's extended spelling
+		// so "mnt." remains distinct from "mnt".
+		abs = filepath.Clean(path)
+		if !filepath.IsAbs(abs) {
+			var err error
+			abs, err = filepath.Abs(abs)
+			if err != nil {
+				return "", err
+			}
+		}
+	} else {
+		var err error
+		abs, err = filepath.Abs(path)
+		if err != nil {
+			return "", err
+		}
+		abs = filepath.Clean(abs)
 	}
-	abs = filepath.Clean(abs)
 	cur := abs
 	var tail []string
 	for {
+		probePath := cur
+		if extendedPath && len(probePath) >= 2 && probePath[1] == ':' {
+			probePath = `\\?\` + probePath
+		}
 		if runtime.GOOS == "windows" {
-			if resolved, rerr := resolveExistingFinalPath(cur); rerr == nil {
+			if resolved, rerr := resolveExistingFinalPath(probePath); rerr == nil {
 				resolved = normalizeWindowsLocalAdminShare(resolved)
 				resolved = normalizeWindowsVolumeGUIDPathResolved(resolved, true)
 				for i := len(tail) - 1; i >= 0; i-- {
@@ -604,7 +627,7 @@ func canonicalLocalPath(path string) (string, error) {
 				return resolved, nil
 			}
 		}
-		if resolved, rerr := filepath.EvalSymlinks(cur); rerr == nil {
+		if resolved, rerr := filepath.EvalSymlinks(probePath); rerr == nil {
 			if runtime.GOOS == "windows" {
 				resolved = normalizeWindowsLocalAdminShare(resolved)
 				resolved = normalizeWindowsVolumeGUIDPathResolved(resolved, true)
@@ -619,7 +642,7 @@ func canonicalLocalPath(path string) (string, error) {
 			return "", fmt.Errorf("could not resolve an existing ancestor of %q", abs)
 		}
 		part := filepath.Base(cur)
-		if runtime.GOOS == "windows" && part != "." && part != ".." {
+		if runtime.GOOS == "windows" && !extendedPath && part != "." && part != ".." {
 			part = strings.TrimRight(part, " .")
 		}
 		tail = append(tail, part)
