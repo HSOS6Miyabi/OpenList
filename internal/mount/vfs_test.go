@@ -1292,6 +1292,26 @@ func (b *ciEchoStatBackend) Stat(ctx context.Context, rel string) (Entry, error)
 	return e, err
 }
 
+type staleFoldedListBackend struct {
+	*ciCaseChangingBackend
+	staleList  atomic.Bool
+	failFolded atomic.Bool
+}
+
+func (b *staleFoldedListBackend) List(ctx context.Context, rel string) ([]Entry, error) {
+	if b.staleList.Load() && rel == "." {
+		return []Entry{{Name: "foo.txt", Size: 5, ModTime: time.Unix(1700000000, 0)}}, nil
+	}
+	return b.ciCaseChangingBackend.List(ctx, rel)
+}
+
+func (b *staleFoldedListBackend) Stat(ctx context.Context, rel string) (Entry, error) {
+	if b.failFolded.Load() && rel == "foo.txt" {
+		return Entry{}, errors.New("injected folded Stat failure")
+	}
+	return b.ciCaseChangingBackend.Stat(ctx, rel)
+}
+
 func (b *listFailingBackend) List(ctx context.Context, rel string) ([]Entry, error) {
 	if b.failList.Load() {
 		return nil, errors.New("injected list failure")
@@ -4050,6 +4070,43 @@ func TestVFSNestedCaseOnlyRenameKeepsRetainedCasingSessions(t *testing.T) {
 	mb.mu.Unlock()
 	if content != "PRE!POST2" {
 		t.Fatalf("backend after two writers = %q, want PRE!POST2", content)
+	}
+}
+
+func TestVFSRenameUsesNewStatWhenFoldedStatFails(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.files["foo.txt"] = []byte("first")
+	cb := &ciCaseChangingBackend{ciBackend: &ciBackend{memBackend: mb}}
+	sb := &staleFoldedListBackend{ciCaseChangingBackend: cb}
+	v, err := NewVFS(sb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	writer, err := v.OpenFile("/foo.txt", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.Write([]byte("first")); err != nil {
+		t.Fatal(err)
+	}
+	sb.staleList.Store(true)
+	sb.failFolded.Store(true)
+	if err := v.Rename("/foo.txt", "/FOO.txt"); err != nil {
+		t.Fatalf("rename with stale folded listing: %v", err)
+	}
+	if _, err := writer.Write([]byte("_second")); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("writer Close: %v", err)
+	}
+	mb.mu.Lock()
+	_, oldExists := mb.files["foo.txt"]
+	content := string(mb.files["FOO.txt"])
+	mb.mu.Unlock()
+	if oldExists || content != "first_second" {
+		t.Fatalf("after stale folded Stat failure: oldExists=%v FOO=%q", oldExists, content)
 	}
 }
 

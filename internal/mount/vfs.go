@@ -564,8 +564,6 @@ func (v *VFS) resolvePostRenameActual(ctx context.Context, rel string) string {
 			if foldedEntry, ferr := v.backend.Stat(ctx, foldedActual); ferr == nil &&
 				foldedEntry.Name != "" && strings.EqualFold(foldedEntry.Name, base) {
 				return relFromParts(parent, foldedEntry.Name)
-			} else if ferr != nil && !errors.Is(ferr, os.ErrNotExist) {
-				return foldedActual
 			}
 			if actual, ok := resolveStat(); ok {
 				return actual
