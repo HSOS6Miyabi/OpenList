@@ -432,8 +432,11 @@ func waitForWinFSPGone(mountPoint string, isDrive bool, timeout time.Duration) e
 }
 
 // MountPointActive reports whether a mounted WinFsp drive or directory
-// junction is still present. It is used to detect an out-of-band unmount
-// (for example net use X: /delete) that does not deliver an interrupt.
+// junction is still present. It is used to detect disappearance of the mount
+// point (for example an externally removed mapping/junction) that does not
+// deliver an interrupt. Driver-only stops that leave the mount point in place
+// still require Ctrl+C; direct network mounts may need WinFsp.Launcher for
+// net use /delete to stop them.
 func MountPointActive(mountPoint string) bool {
 	normalized, isDrive, err := normalizeWinFSPMountPoint(mountPoint)
 	if err != nil {
@@ -443,7 +446,12 @@ func MountPointActive(mountPoint string) bool {
 		return winFSPDriveInUse(normalized)
 	}
 	_, err = os.Lstat(normalized)
-	return err == nil
+	if err == nil {
+		return true
+	}
+	// Only a missing path counts as unmounted; transient access/IO errors
+	// should not terminate a healthy mount after two polls.
+	return !errors.Is(err, os.ErrNotExist)
 }
 
 // winFSPMountFailure wraps a go-winfsp mount error with a hint that points at

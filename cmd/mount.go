@@ -349,6 +349,9 @@ func runMount(cmd *cobra.Command, args []string) error {
 		fmt.Fprintf(out, "volname: %s\n", effective.VolumeName)
 	}
 	if c.dryRun {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		printEffective()
 		enc := json.NewEncoder(out)
 		enc.SetIndent("", "  ")
@@ -365,12 +368,22 @@ func runMount(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	handle, err := mount.MountFS(vfs, settings)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		if closeErr := vfs.Close(); closeErr != nil {
-			return errors.Join(err, fmt.Errorf("flush staged writes: %w", closeErr))
+			return errors.Join(err, fmt.Errorf("close VFS after cancellation: %w", closeErr))
 		}
 		return err
+	}
+	handle, err := mount.MountFS(vfs, settings)
+	if err != nil {
+		mountErr := err
+		if cancelErr := ctx.Err(); cancelErr != nil {
+			mountErr = errors.Join(cancelErr, err)
+		}
+		if closeErr := vfs.Close(); closeErr != nil {
+			return errors.Join(mountErr, fmt.Errorf("flush staged writes: %w", closeErr))
+		}
+		return mountErr
 	}
 	canceledDuringMount := ctx.Err() != nil
 	printEffective()
