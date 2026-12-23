@@ -259,7 +259,7 @@ func TestOpenListBackendSubPath(t *testing.T) {
 		}
 	}
 	if runtime.GOOS == "windows" {
-		for _, alias := range []string{". ", ". .", "..."} {
+		for _, alias := range []string{". ", ". .", "...", ".. "} {
 			entry, err := sub.Stat(context.Background(), alias)
 			if err != nil || !entry.IsDir || entry.Name != "" {
 				t.Fatalf("sub.Stat(%q) = %+v, %v; want unnamed root dir", alias, entry, err)
@@ -272,9 +272,33 @@ func TestOpenListBackendSubPath(t *testing.T) {
 				t.Fatalf("sub.MakeDir(%q) = %v; want nil", alias, err)
 			}
 		}
-		if _, err := sub.Stat(context.Background(), ".. "); err == nil {
-			t.Fatal("trailing-space parent alias was not rejected")
-		}
+	}
+}
+
+func TestOpenListBackendWindowsLocalBasePathAlias(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows local trailing-dot alias behavior")
+	}
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "foo", "bar"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "foo", "bar", "a.txt"), []byte("alias"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	base := loadLocalTestStorage(t, root)
+	_ = base
+	driver, err := op.GetStorageByMountPath("/mount-test-" + strings.ReplaceAll(t.Name(), "/", "-"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub := NewOpenListBackend(driver, "/foo/bar.")
+	if _, err := sub.Stat(context.Background(), "a.txt"); err != nil {
+		t.Fatalf("child through aliased mounted subpath: %v", err)
+	}
+	entries, err := sub.List(context.Background(), ".")
+	if err != nil || len(entries) != 1 || entries[0].Name != "a.txt" {
+		t.Fatalf("aliased mounted subpath list = %+v, %v; want a.txt", entries, err)
 	}
 }
 

@@ -49,9 +49,21 @@ func NewOpenListBackend(storage driver.Driver, basePath string) *OpenListBackend
 		_, putResult := storage.(driver.PutResult)
 		readOnly = !put && !putResult
 	}
+	normalizedBase := utils.FixAndCleanPath(basePath)
+	if runtime.GOOS == "windows" && driverKey == "local" {
+		parts := strings.Split(normalizedBase, "/")
+		for i, part := range parts {
+			if part != "" && part != "." && part != ".." {
+				if trimmed := strings.TrimRight(part, " ."); trimmed != "" {
+					parts[i] = trimmed
+				}
+			}
+		}
+		normalizedBase = utils.FixAndCleanPath(strings.Join(parts, "/"))
+	}
 	return &OpenListBackend{
 		storage:  storage,
-		basePath: utils.FixAndCleanPath(basePath),
+		basePath: normalizedBase,
 		caps: Capabilities{
 			Driver:       driverKey,
 			Name:         cfg.Name,
@@ -82,21 +94,13 @@ func (b *OpenListBackend) fullPath(rel string) (string, error) {
 	raw := rel
 	rel = strings.ReplaceAll(rel, "\\", "/")
 	if runtime.GOOS == "windows" && b.caps.Local {
-		// Local storage on Windows goes through normal Win32 path resolution,
-		// which strips trailing spaces/dots from each component. Fold those
-		// aliases before traversal and mounted-root checks.
-		parts := strings.Split(rel, "/")
-		for i, part := range parts {
-			trimmed := strings.TrimRight(part, " ")
-			if trimmed != "." && trimmed != ".." {
-				trimmed = strings.TrimRight(trimmed, " .")
-				if trimmed == "" {
-					trimmed = "."
-				}
-			}
-			parts[i] = trimmed
+		// Win32 resolves dot/space-only final components (such as ". ",
+		// "...", ".. ") to the current directory; classify those whole-path
+		// aliases as the mounted root. Intermediate components are left to
+		// native Win32 resolution, which rejects trailing-dot directories.
+		if trimmed := strings.Trim(rel, "/"); trimmed != "" && trimmed != ".." && isDotSpaceOnly(trimmed) {
+			rel = "."
 		}
-		rel = strings.Join(parts, "/")
 	}
 	for _, part := range strings.Split(rel, "/") {
 		if part == ".." {
@@ -108,6 +112,15 @@ func (b *OpenListBackend) fullPath(rel string) (string, error) {
 		return b.basePath, nil
 	}
 	return utils.FixAndCleanPath(stdpath.Join(b.basePath, rel)), nil
+}
+
+func isDotSpaceOnly(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] != '.' && s[i] != ' ' {
+			return false
+		}
+	}
+	return true
 }
 
 func (b *OpenListBackend) List(ctx context.Context, rel string) ([]Entry, error) {
