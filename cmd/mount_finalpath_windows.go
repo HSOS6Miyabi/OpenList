@@ -18,6 +18,9 @@ import (
 // representation for containment checks. Paths already in volume-GUID form
 // are returned unchanged.
 func normalizeWindowsVolumeGUIDPath(path string) string {
+	if resolved, err := resolveExistingFinalPath(path); err == nil {
+		path = normalizeWindowsFinalPath(resolved)
+	}
 	lower := strings.ToLower(path)
 	if strings.HasPrefix(lower, `\\?\volume{`) {
 		return path

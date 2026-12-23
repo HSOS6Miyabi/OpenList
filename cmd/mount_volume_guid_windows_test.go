@@ -13,7 +13,11 @@ import (
 )
 
 func TestVolumeGUIDMountPointOverlap(t *testing.T) {
-	mountPoint := filepath.Join(t.TempDir(), "mnt")
+	base := t.TempDir()
+	if resolved, err := resolveExistingFinalPath(base); err == nil {
+		base = normalizeWindowsFinalPath(resolved)
+	}
+	mountPoint := filepath.Join(base, "mnt")
 	pathPtr, err := xsys.UTF16PtrFromString(mountPoint)
 	if err != nil {
 		t.Fatal(err)
@@ -23,8 +27,8 @@ func TestVolumeGUIDMountPointOverlap(t *testing.T) {
 		t.Skipf("volume mount root lookup unavailable: %v", err)
 	}
 	mountRoot := xsys.UTF16ToString(mountBuf[:])
-	if !strings.EqualFold(mountPoint[:len(mountRoot)], mountRoot) {
-		t.Fatalf("mount root %q is not a prefix of %q", mountRoot, mountPoint)
+	if len(mountPoint) < len(mountRoot) || !strings.EqualFold(mountPoint[:len(mountRoot)], mountRoot) {
+		t.Skipf("resolved temp path %q is not under its volume mount root %q", mountPoint, mountRoot)
 	}
 	rootPtr, err := xsys.UTF16PtrFromString(mountRoot)
 	if err != nil {

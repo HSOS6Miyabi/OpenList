@@ -26,27 +26,23 @@ func TestWinFSPDriveProbeAvailableAndUnused(t *testing.T) {
 		t.Fatal("C: reported unused by winFSPDriveInUse")
 	}
 	unused := ""
-	probeErrors := 0
-	allPresent := true
+	var probeErrors []string
 	for _, letter := range []string{"Q:", "R:", "S:", "T:", "U:", "V:", "W:", "X:", "Y:", "Z:"} {
 		present, err := winFSPDrivePresence(letter)
 		if err != nil {
-			probeErrors++
+			probeErrors = append(probeErrors, letter+": "+err.Error())
 			continue
 		}
 		if !present {
 			unused = letter
-			allPresent = false
 			break
 		}
 	}
 	if unused == "" {
-		if probeErrors > 0 {
-			t.Fatalf("all candidate drive probes failed (%d errors) without finding an unused letter", probeErrors)
-		}
-		if allPresent {
+		if len(probeErrors) == 0 {
 			t.Skip("all candidate drive letters are in use")
 		}
+		t.Fatalf("no unused drive letter found; probe errors: %v", probeErrors)
 	}
 	if winFSPDriveInUse(unused) {
 		t.Fatalf("unused drive %s reported in use", unused)
