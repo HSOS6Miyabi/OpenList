@@ -1271,6 +1271,34 @@ func TestVFSCaseInsensitiveBackendUsesCanonicalKeys(t *testing.T) {
 
 type ciBackend struct{ *memBackend }
 
+// ciCaseChangingBackend mimics NTFS/SMB rename behavior: a case-only rename
+// of an existing object changes its stored casing instead of being a no-op.
+type ciCaseChangingBackend struct{ *ciBackend }
+
+func (b *ciCaseChangingBackend) Rename(ctx context.Context, oldRel, newRel string) error {
+	oldActual := b.resolve(oldRel)
+	parent := stdpath.Dir(newRel)
+	parentActual := "."
+	if parent != "." && parent != "/" {
+		parentActual = b.resolve(parent)
+	}
+	newActual := relFromParts(parentActual, stdpath.Base(newRel))
+	if oldActual != newActual && strings.EqualFold(oldActual, newActual) {
+		if b.dirs[oldActual] {
+			// Move the directory and all descendants to the new casing.
+			return b.memBackend.Rename(ctx, oldActual, newActual)
+		}
+		if data, ok := b.files[oldActual]; ok {
+			b.mu.Lock()
+			delete(b.files, oldActual)
+			b.files[newActual] = data
+			b.mu.Unlock()
+			return nil
+		}
+	}
+	return b.ciBackend.Rename(ctx, oldRel, newRel)
+}
+
 func (b *ciBackend) resolveLocked(rel string) string {
 	if rel == "." || rel == "" {
 		return "."
@@ -3828,6 +3856,82 @@ func TestVFSCaseOnlyDirectoryRenameKeepsSessionOverlayCanonical(t *testing.T) {
 	}
 	if err := writer.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestVFSRenameOpenFileUsesBackendCanonicalCase(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	v, err := NewVFS(mb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	writer, err := v.OpenFile("/foo.txt", os.O_CREATE|os.O_RDWR, 0o666)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.Write([]byte("first")); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Rename("/foo.txt", "/FOO.txt"); err != nil {
+		t.Fatalf("case-only file rename: %v", err)
+	}
+	if _, err := writer.Write([]byte("_second")); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("writer Close after rename: %v", err)
+	}
+	mb.mu.Lock()
+	_, oldExists := mb.files["foo.txt"]
+	content := string(mb.files["FOO.txt"])
+	mb.mu.Unlock()
+	if oldExists {
+		t.Fatalf("old lowercase path remained alongside renamed FOO.txt")
+	}
+	if content != "first_second" {
+		t.Fatalf("FOO.txt after post-rename append = %q, want first_second", content)
+	}
+	if got := readVFSFile(t, v, "/FOO.txt"); got != "first_second" {
+		t.Fatalf("read FOO.txt = %q", got)
+	}
+}
+
+func TestVFSRenameOpenFileUpdatesCaseOnCaseInsensitiveBackend(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.dirs["dir"] = true
+	mb.files["dir/foo"] = []byte("first")
+	cb := &ciCaseChangingBackend{ciBackend: &ciBackend{memBackend: mb}}
+	v, err := NewVFS(cb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	writer, err := v.OpenFile("/dir/foo", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.Write([]byte("first")); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.Rename("/dir/foo", "/dir/FOO"); err != nil {
+		t.Fatalf("case-changing rename: %v", err)
+	}
+	if _, err := writer.Write([]byte("_second")); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("writer Close after case-changing rename: %v", err)
+	}
+	mb.mu.Lock()
+	_, oldExists := mb.files["dir/foo"]
+	content := string(mb.files["dir/FOO"])
+	mb.mu.Unlock()
+	if oldExists {
+		t.Fatalf("old lowercase path recreated after case-changing rename")
+	}
+	if content != "first_second" {
+		t.Fatalf("dir/FOO content = %q, want first_second", content)
 	}
 }
 

@@ -523,6 +523,37 @@ func (v *VFS) canonicalNewRel(ctx context.Context, rel string) (string, error) {
 	return relFromParts(parentActual, base), nil
 }
 
+// resolvePostRenameActual resolves the backend's canonical spelling of a just
+// renamed target using a backend-only parent listing. The write overlay must
+// be bypassed here: source sessions still carry old basenames and EqualFold
+// overlay replacement would otherwise report the old spelling even after a
+// case-sensitive rename changed it.
+func (v *VFS) resolvePostRenameActual(ctx context.Context, rel string) string {
+	parent := stdpath.Dir(rel)
+	base := stdpath.Base(rel)
+	if parent == "/" || parent == "." {
+		parent = "."
+	}
+	entries, err := v.backend.List(ctx, parent)
+	if err != nil {
+		return rel
+	}
+	var folded *Entry
+	for i := range entries {
+		if entries[i].Name == base {
+			return relFromParts(parent, entries[i].Name)
+		}
+		if folded == nil && strings.EqualFold(entries[i].Name, base) {
+			candidate := entries[i]
+			folded = &candidate
+		}
+	}
+	if folded != nil {
+		return relFromParts(parent, folded.Name)
+	}
+	return rel
+}
+
 func (v *VFS) clearMeta() {
 	v.metaMu.Lock()
 	v.metaEpoch++
@@ -3437,9 +3468,7 @@ func (v *VFS) Rename(source, target string) error {
 		v.invalidateSubtree(targetActual)
 	}
 	finalNewRel := newRel
-	if actual, _, lerr := v.lookup(v.ctx, newRel); lerr == nil {
-		finalNewRel = actual
-	}
+	finalNewRel = v.resolvePostRenameActual(v.ctx, newRel)
 	for _, session := range sourceSessions {
 		if retiredSource[session.s] {
 			continue
