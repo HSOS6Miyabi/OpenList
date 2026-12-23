@@ -26,7 +26,11 @@ import (
 	"gorm.io/gorm/schema"
 )
 
-var mountTestDBOnce sync.Once
+var (
+	mountTestDBOnce sync.Once
+	mountTestDB     *gorm.DB
+	mountTestDBFile string
+)
 
 // ensureMountTestDB gives op.LoadStorage the database it uses to persist
 // refreshed driver state. It uses a throwaway SQLite file so package tests do
@@ -40,6 +44,8 @@ func ensureMountTestDB(t *testing.T) {
 		if err != nil {
 			t.Fatalf("open test database: %v", err)
 		}
+		mountTestDB = g
+		mountTestDBFile = dsn
 		db.Init(g)
 	})
 }
