@@ -22,6 +22,7 @@ import (
 type cacheSessionLease struct {
 	f    *os.File
 	path string
+	id   string
 }
 
 var fallbackLeaseRegistry = struct {
@@ -52,7 +53,8 @@ func acquireCacheSessionLease(path string) (*cacheSessionLease, error) {
 		}
 		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 		if err == nil {
-			record := fallbackLeaseRecord()
+			id := newFallbackLeaseID()
+			record := fallbackLeaseRecord(id)
 			if _, werr := f.WriteString(record); werr != nil {
 				_ = f.Close()
 				_ = os.Remove(path)
@@ -66,7 +68,7 @@ func acquireCacheSessionLease(path string) (*cacheSessionLease, error) {
 			fallbackLeaseRegistry.Lock()
 			fallbackLeaseRegistry.held[key] = struct{}{}
 			fallbackLeaseRegistry.Unlock()
-			return &cacheSessionLease{f: f, path: key}, nil
+			return &cacheSessionLease{f: f, path: key, id: id}, nil
 		}
 		if !errors.Is(err, os.ErrExist) {
 			return nil, err
@@ -172,8 +174,14 @@ func fallbackLeaseFileAge(path string) (time.Duration, bool) {
 	}
 	if data, readErr := os.ReadFile(path); readErr == nil {
 		fields := strings.Fields(string(data))
-		if len(fields) >= 3 {
-			if ns, parseErr := strconv.ParseInt(fields[2], 10, 64); parseErr == nil {
+		timestampField := ""
+		if len(fields) >= 4 {
+			timestampField = fields[3]
+		} else if len(fields) == 3 {
+			timestampField = fields[2]
+		}
+		if timestampField != "" {
+			if ns, parseErr := strconv.ParseInt(timestampField, 10, 64); parseErr == nil {
 				payloadAge := now.Sub(time.Unix(0, ns))
 				if payloadAge < 0 {
 					if time.Unix(0, ns).After(now.Add(5 * time.Minute)) {
@@ -222,7 +230,7 @@ func (l *cacheSessionLease) release() error {
 	var removeErr error
 	if data, readErr := os.ReadFile(l.path); readErr == nil {
 		fields := strings.Fields(string(data))
-		if len(fields) < 2 || fields[1] != fallbackLeaseInstanceToken {
+		if !fallbackLeaseRecordOwned(fields, l.id) {
 			// A contender already took over this lease path; do not unlink
 			// its live record.
 			return err
@@ -239,8 +247,27 @@ func (l *cacheSessionLease) release() error {
 
 func (l *cacheSessionLease) releaseRemovesFile() bool { return true }
 
-func fallbackLeaseRecord() string {
-	return fmt.Sprintf("%d %s %020d", os.Getpid(), fallbackLeaseInstanceToken, time.Now().UnixNano())
+func newFallbackLeaseID() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return hex.EncodeToString(b[:])
+	}
+	return fmt.Sprintf("%d", time.Now().UnixNano())
+}
+
+func fallbackLeaseRecord(id string) string {
+	return fmt.Sprintf("%d %s %s %020d", os.Getpid(), fallbackLeaseInstanceToken, id, time.Now().UnixNano())
+}
+
+func fallbackLeaseRecordOwned(fields []string, id string) bool {
+	if len(fields) >= 4 {
+		return fields[1] == fallbackLeaseInstanceToken && fields[2] == id
+	}
+	if len(fields) == 3 {
+		// Older tokenized record: pid token timestamp.
+		return fields[1] == fallbackLeaseInstanceToken
+	}
+	return false
 }
 
 func (l *cacheSessionLease) heartbeat() error {
@@ -254,10 +281,10 @@ func (l *cacheSessionLease) heartbeat() error {
 		return err
 	}
 	fields := strings.Fields(string(data))
-	if len(fields) < 2 || fields[1] != fallbackLeaseInstanceToken {
+	if !fallbackLeaseRecordOwned(fields, l.id) {
 		return os.ErrClosed
 	}
-	record := fallbackLeaseRecord()
+	record := fallbackLeaseRecord(l.id)
 	n, err := l.f.WriteAt([]byte(record), 0)
 	if err != nil {
 		return err
