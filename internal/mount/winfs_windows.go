@@ -325,8 +325,11 @@ func normalizeWinFSPMountPoint(raw string) (mountPoint string, isDrive bool, err
 	if s == "" {
 		return "", false, errors.New("mount: mount point is empty; pass a free drive letter such as X: or a directory path")
 	}
-	if strings.HasPrefix(s, `//?/`) {
-		s = `\\?\` + strings.ReplaceAll(strings.TrimPrefix(s, `//?/`), `/`, `\`)
+	for _, prefix := range []string{`//?/`, `//./`, `\\.\`} {
+		if strings.HasPrefix(s, prefix) {
+			s = `\\?\` + strings.ReplaceAll(strings.TrimPrefix(s, prefix), `/`, `\`)
+			break
+		}
 	}
 	// Accept the \\?\X: spelling of a drive. Extended volume/GUID paths must
 	// retain their prefix; stripping it would make them look relative to the
@@ -348,7 +351,7 @@ func normalizeWinFSPMountPoint(raw string) (mountPoint string, isDrive bool, err
 	}
 
 	if len(s) >= 2 && s[1] == ':' && isASCIIAlpha(s[0]) {
-		rest := s[2:]
+		rest := strings.TrimSpace(s[2:])
 		if rest == "" || strings.Trim(rest, `\/`) == "" {
 			return strings.ToUpper(s[:2]), true, nil
 		}

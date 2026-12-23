@@ -315,6 +315,41 @@ func TestWinFSPDirectoryReadOnly(t *testing.T) {
 	}
 }
 
+func TestWinFSPExtendedDirectoryMount(t *testing.T) {
+	if os.Getenv("OPENLIST_WINFSP_E2E") != "1" {
+		t.Skip("set OPENLIST_WINFSP_E2E=1 to run the real WinFsp mount test")
+	}
+	backend := newMemBackend(Capabilities{Driver: "test-cloud", Name: "Test Cloud", RangeReads: true, RandomWrites: true})
+	backend.files["readme.txt"] = []byte("extended mount")
+	eff := testEffective(CacheModeFull, t.TempDir())
+	eff.ReadOnly = true
+	eff.NetworkMode = false
+	v, err := NewVFS(backend, eff)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	mountPoint := `\\?\` + filepath.Join(t.TempDir(), "mnt")
+	h, err := MountFS(v, MountSettings{MountPoint: mountPoint, NetworkMode: false, ReadOnly: true, VolumeName: "OpenListExt"})
+	if err != nil {
+		t.Fatalf("extended directory mount: %v", err)
+	}
+	defer func() {
+		if err := h.Unmount(); err != nil {
+			t.Errorf("unmount extended directory: %v", err)
+		}
+	}()
+	if data, err := os.ReadFile(mountPoint + `\readme.txt`); err != nil || string(data) != "extended mount" {
+		t.Fatalf("extended directory read: %q, %v", data, err)
+	}
+	if err := h.Unmount(); err != nil {
+		t.Fatalf("unmount extended directory: %v", err)
+	}
+	if _, err := os.Lstat(mountPoint); !os.IsNotExist(err) {
+		t.Fatalf("extended junction still exists after unmount: %v", err)
+	}
+}
+
 func slicesEqual(a, b []string) bool {
 	if len(a) != len(b) {
 		return false
@@ -339,9 +374,15 @@ func TestNormalizeWinFSPMountPoint(t *testing.T) {
 		{raw: `X:/`, want: "X:", wantDrive: true},
 		{raw: `\\?\X:\`, want: "X:", wantDrive: true},
 		{raw: `//?/X:/`, want: "X:", wantDrive: true},
+		{raw: `//./X:/`, want: "X:", wantDrive: true},
+		{raw: `\\.\X:\`, want: "X:", wantDrive: true},
+		{raw: `\\?\X: `, want: "X:", wantDrive: true},
+		{raw: `//?/X:/ `, want: "X:", wantDrive: true},
 		{raw: `C:\mount\dir`},
 		{raw: `\\?\C:\mount\dir`},
 		{raw: `//?/C:/mount/dir`, want: `C:\mount\dir`},
+		{raw: `//./C:/mount/dir`, want: `C:\mount\dir`},
+		{raw: `\\.\C:\mount\dir`, want: `C:\mount\dir`},
 		{raw: `\\?\C:\mount\dir `, want: `C:\mount\dir `},
 		{raw: `//?/C:/mount/dir `, want: `C:\mount\dir `},
 		{raw: `\\?\Volume{12345678-1234-1234-1234-123456789abc}\mnt`, want: `\\?\Volume{12345678-1234-1234-1234-123456789abc}\mnt`},
