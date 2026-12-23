@@ -36,6 +36,13 @@ func TestFallbackLeaseRecordOwnershipAndTimestamp(t *testing.T) {
 	if fallbackLeaseRecordOwned([]string{"123"}, "inst", "id") {
 		t.Fatal("untokenized legacy record accepted as owned")
 	}
+	twoFields := []string{"123", "inst"}
+	if !fallbackLeaseRecordOwned(twoFields, "inst", "new-id") {
+		t.Fatal("two-field tokenized legacy record not accepted for same instance")
+	}
+	if fallbackLeaseRecordOwned(twoFields, "other-inst", "new-id") {
+		t.Fatal("two-field record accepted for wrong instance")
+	}
 }
 
 func TestFallbackLeaseAgeClockSkew(t *testing.T) {

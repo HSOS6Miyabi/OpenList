@@ -8,3 +8,5 @@ func fallbackLeaseOwnerAlive(pid int) bool {
 	// stale leases are handled by the in-process registry in the caller.
 	return true
 }
+
+func fallbackLeaseOwnerLivenessKnown() bool { return false }
