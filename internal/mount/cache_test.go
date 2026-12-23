@@ -3182,3 +3182,31 @@ func TestRangeCacheTerminalBlockIndexLifecycle(t *testing.T) {
 		t.Fatal("key remained after Invalidate")
 	}
 }
+
+func TestRangeCacheTrimAdoptsObservedSizeAndKeepsPrefixBlocks(t *testing.T) {
+	const block = int64(4)
+	c, _ := newRCTestCache(t, block, 0, 0)
+	defer c.Close()
+	src := newRCTestSource(rcTestContent(10))
+	rcTestMustRead(t, c, "k", math.MaxInt64, 0, 10, src.fetch, 0)
+	c.TrimBlocksToSize("k", 10)
+	hash := rangeCacheKeyHash("k")
+	c.mu.Lock()
+	ks := c.keys[hash]
+	if ks.size != 10 || len(ks.blocks) != 3 {
+		c.mu.Unlock()
+		t.Fatalf("after trim: size=%d blocks=%d; want 10/3", ks.size, len(ks.blocks))
+	}
+	c.mu.Unlock()
+	callsBefore := src.callCount()
+	rcTestMustRead(t, c, "k", 10, 0, 4, src.fetch, 0)
+	c.mu.Lock()
+	blocksAfter := len(c.keys[hash].blocks)
+	c.mu.Unlock()
+	if blocksAfter != 3 {
+		t.Fatalf("known-size read after Trim purged retained prefix blocks: remaining=%d", blocksAfter)
+	}
+	if src.callCount() != callsBefore+1 {
+		t.Fatalf("revalidation fetch calls = %d, want one", src.callCount()-callsBefore)
+	}
+}

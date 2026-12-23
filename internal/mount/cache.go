@@ -648,6 +648,11 @@ func (c *rangeCache) TrimBlocksToSize(key string, size int64) {
 			e.forceRevalidate = true
 		}
 	}
+	// Adopt the observed size as the key's generation size; otherwise the next
+	// known-size ReadAt sees MaxInt64 != size in keyForReadLocked and purges
+	// every length-compatible prefix block we just retained.
+	ks.size = size
+	ks.terminalBlock = -1
 	// Reject any pre-trim in-flight flights/prefetch tasks for this key.
 	ks.gen = c.nextGen
 	c.nextGen++
