@@ -534,22 +534,38 @@ func (v *VFS) resolvePostRenameActual(ctx context.Context, rel string) string {
 	if parent == "/" || parent == "." {
 		parent = "."
 	}
+	resolveStat := func() (string, bool) {
+		e, err := v.backend.Stat(ctx, rel)
+		if err != nil || e.Name == "" || !strings.EqualFold(e.Name, base) {
+			return "", false
+		}
+		return relFromParts(parent, e.Name), true
+	}
 	entries, err := v.backend.List(ctx, parent)
-	if err != nil {
-		return rel
-	}
-	var folded *Entry
-	for i := range entries {
-		if entries[i].Name == base {
-			return relFromParts(parent, entries[i].Name)
+	if err == nil {
+		var folded *Entry
+		for i := range entries {
+			if entries[i].Name == base {
+				return relFromParts(parent, entries[i].Name)
+			}
+			if folded == nil && strings.EqualFold(entries[i].Name, base) {
+				candidate := entries[i]
+				folded = &candidate
+			}
 		}
-		if folded == nil && strings.EqualFold(entries[i].Name, base) {
-			candidate := entries[i]
-			folded = &candidate
+		if folded != nil {
+			// A folded listing hit may be stale (old spelling on an
+			// eventually-consistent backend) or may reflect the backend's
+			// retained canonical spelling. Stat resolves the target and its
+			// stored Entry.Name disambiguates.
+			if actual, ok := resolveStat(); ok {
+				return actual
+			}
+			return rel
 		}
 	}
-	if folded != nil {
-		return relFromParts(parent, folded.Name)
+	if actual, ok := resolveStat(); ok {
+		return actual
 	}
 	return rel
 }

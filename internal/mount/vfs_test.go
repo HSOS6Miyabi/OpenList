@@ -1275,6 +1275,18 @@ type ciBackend struct{ *memBackend }
 // of an existing object changes its stored casing instead of being a no-op.
 type ciCaseChangingBackend struct{ *ciBackend }
 
+type listFailingBackend struct {
+	*ciCaseChangingBackend
+	failList atomic.Bool
+}
+
+func (b *listFailingBackend) List(ctx context.Context, rel string) ([]Entry, error) {
+	if b.failList.Load() {
+		return nil, errors.New("injected list failure")
+	}
+	return b.ciCaseChangingBackend.List(ctx, rel)
+}
+
 func (b *ciCaseChangingBackend) Rename(ctx context.Context, oldRel, newRel string) error {
 	oldActual := b.resolve(oldRel)
 	parent := stdpath.Dir(newRel)
@@ -1284,16 +1296,19 @@ func (b *ciCaseChangingBackend) Rename(ctx context.Context, oldRel, newRel strin
 	}
 	newActual := relFromParts(parentActual, stdpath.Base(newRel))
 	if oldActual != newActual && strings.EqualFold(oldActual, newActual) {
-		if b.dirs[oldActual] {
-			// Move the directory and all descendants to the new casing.
-			return b.memBackend.Rename(ctx, oldActual, newActual)
-		}
-		if data, ok := b.files[oldActual]; ok {
-			b.mu.Lock()
+		b.mu.Lock()
+		isDir := b.dirs[oldActual]
+		data, isFile := b.files[oldActual]
+		if isFile {
 			delete(b.files, oldActual)
 			b.files[newActual] = data
 			b.mu.Unlock()
 			return nil
+		}
+		b.mu.Unlock()
+		if isDir {
+			// Move the directory and all descendants to the new casing.
+			return b.memBackend.Rename(ctx, oldActual, newActual)
 		}
 	}
 	return b.ciBackend.Rename(ctx, oldRel, newRel)
@@ -3932,6 +3947,49 @@ func TestVFSRenameOpenFileUpdatesCaseOnCaseInsensitiveBackend(t *testing.T) {
 	}
 	if content != "first_second" {
 		t.Fatalf("dir/FOO content = %q, want first_second", content)
+	}
+}
+
+func TestVFSRenameCanonicalFallsBackToStatWhenListFails(t *testing.T) {
+	mb := newMemBackend(Capabilities{RangeReads: true, RandomWrites: true})
+	mb.dirs["dir"] = true
+	mb.files["dir/foo"] = []byte("first")
+	cb := &ciCaseChangingBackend{ciBackend: &ciBackend{memBackend: mb}}
+	lb := &listFailingBackend{ciCaseChangingBackend: cb}
+	v, err := NewVFS(lb, testEffective(CacheModeOff, t.TempDir()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	writer, err := v.OpenFile("/dir/foo", os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.Write([]byte("first")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Stat("/dir"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Stat("/dir/foo"); err != nil {
+		t.Fatal(err)
+	}
+	lb.failList.Store(true)
+	if err := v.Rename("/dir/foo", "/dir/FOO"); err != nil {
+		t.Fatalf("rename with list failure: %v", err)
+	}
+	if _, err := writer.Write([]byte("_second")); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("writer Close: %v", err)
+	}
+	mb.mu.Lock()
+	_, oldExists := mb.files["dir/foo"]
+	content := string(mb.files["dir/FOO"])
+	mb.mu.Unlock()
+	if oldExists || content != "first_second" {
+		t.Fatalf("after list-failure rename: oldExists=%v FOO=%q", oldExists, content)
 	}
 }
 
