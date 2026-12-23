@@ -3115,3 +3115,35 @@ func TestRangeCacheStartupReapsStaleSessionsButKeepsLive(t *testing.T) {
 		t.Fatalf("new session directory missing: %v", err)
 	}
 }
+
+func TestRangeCacheStartupDefersSessionWithPendingClaim(t *testing.T) {
+	root := t.TempDir()
+	claimedDir := filepath.Join(root, "rangecache-claimtest")
+	if err := os.Mkdir(claimedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	claimPath := filepath.Join(root, ".rangecache-lease-claimtest.claim-held")
+	claim, err := acquireCacheSessionLease(claimPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := newRangeCache(root, 16, 64, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(claimedDir); err != nil {
+		t.Fatalf("claimed session directory removed while claim held: %v", err)
+	}
+	_ = claim.release()
+	if err := first.Close(); err != nil {
+		t.Fatal(err)
+	}
+	second, err := newRangeCache(root, 16, 64, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	if _, err := os.Stat(claimedDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("claimed session directory after claim release: %v; want reaped on next startup", err)
+	}
+}

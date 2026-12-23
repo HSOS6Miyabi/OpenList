@@ -362,7 +362,35 @@ func reapStaleRangeCacheSessions(dir string) {
 		}
 		sessions[suffix] = append(sessions[suffix], filepath.Join(dir, name))
 	}
+	// Clean orphaned lease/claim tombstones before deciding that a session is
+	// unowned: a live record may be temporarily parked in a .claim-* file
+	// while its owner restores it.
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || !strings.HasPrefix(name, ".rangecache-lease-") {
+			continue
+		}
+		suffix := strings.TrimPrefix(name, ".rangecache-lease-")
+		if !strings.Contains(suffix, ".claim-") {
+			if _, hasDir := sessions[suffix]; hasDir {
+				continue
+			}
+		}
+		leasePath := filepath.Join(dir, name)
+		lease, err := acquireCacheSessionLease(leasePath)
+		if err != nil {
+			continue
+		}
+		removesFile := lease.releaseRemovesFile()
+		_ = lease.release()
+		if !removesFile {
+			_ = os.Remove(leasePath)
+		}
+	}
 	for suffix, paths := range sessions {
+		if rangeCacheSuffixHasClaim(dir, entries, suffix) {
+			continue
+		}
 		leasePath := filepath.Join(dir, ".rangecache-lease-"+suffix)
 		lease, err := acquireCacheSessionLease(leasePath)
 		if err != nil {
@@ -396,6 +424,19 @@ func reapStaleRangeCacheSessions(dir string) {
 			_ = os.Remove(leasePath)
 		}
 	}
+}
+
+func rangeCacheSuffixHasClaim(dir string, entries []os.DirEntry, suffix string) bool {
+	prefix := ".rangecache-lease-" + suffix + ".claim-"
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasPrefix(entry.Name(), prefix) {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(dir, entry.Name())); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // rangeCacheKeyHash returns the lower-case hex SHA-256 of an opaque caller
