@@ -443,7 +443,7 @@ func winFSPDriveDeviceResult(letter string) (string, error) {
 		return "", err
 	}
 	size := 512
-	for attempt := 0; attempt < 5; attempt++ {
+	for attempt := 0; attempt < 7; attempt++ {
 		buf := make([]uint16, size)
 		r1, _, lastErr := winFSPQueryDosDeviceW.Call(
 			uintptr(unsafe.Pointer(name)),
@@ -461,7 +461,7 @@ func winFSPDriveDeviceResult(letter string) (string, error) {
 			}
 			return "", nil
 		}
-		if n >= len(buf) {
+		if n > len(buf) {
 			if size >= 32768 {
 				return "", xsys.ERROR_INSUFFICIENT_BUFFER
 			}
@@ -523,7 +523,7 @@ func waitForWinFSPGone(mountPoint string, isDrive bool, driveTarget, linkTarget 
 		} else {
 			if linkTarget != "" {
 				current, err := os.Readlink(mountPoint)
-				if errors.Is(err, os.ErrNotExist) {
+				if errors.Is(err, os.ErrNotExist) || errors.Is(err, xsys.ERROR_NOT_A_REPARSE_POINT) {
 					return nil
 				}
 				if err == nil && current != linkTarget {
