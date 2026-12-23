@@ -7252,6 +7252,10 @@ func TestVFSUnknownSizeEOFPreservesDiscoveredSize(t *testing.T) {
 	if n != 8 || !errors.Is(rerr, io.EOF) || string(buf[:n]) != "01234567" {
 		t.Fatalf("EOF read = %q n=%d err=%v; want 8 bytes + EOF", buf[:n], n, rerr)
 	}
+	vf := f.(*vfsFile)
+	vf.mu.Lock()
+	vf.sizeDiscoveredAt = time.Now().Add(time.Minute)
+	vf.mu.Unlock()
 	before := cb.fetchCount()
 	if st, err := f.Stat(); err != nil || st.Size() != 8 {
 		t.Fatalf("Stat after ordinary EOF = %v, %v; want 8", st, err)
@@ -7283,6 +7287,10 @@ func TestVFSUnknownSizeZeroLengthReadPastEndKeepsDiscovery(t *testing.T) {
 	if st, err := f.Stat(); err != nil || st.Size() != 8 {
 		t.Fatalf("initial Stat = %v, %v; want 8", st, err)
 	}
+	vf := f.(*vfsFile)
+	vf.mu.Lock()
+	vf.sizeDiscoveredAt = time.Now().Add(time.Minute)
+	vf.mu.Unlock()
 	before := cb.fetchCount()
 	if n, rerr := f.ReadAt(nil, 9); n != 0 || rerr != nil {
 		t.Fatalf("zero-length read past end = n=%d err=%v", n, rerr)
