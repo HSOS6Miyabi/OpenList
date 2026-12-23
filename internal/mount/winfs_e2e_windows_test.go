@@ -391,6 +391,9 @@ func TestWinFSPExtendedTrailingSpaceMountTargetsTrimmedPath(t *testing.T) {
 	if _, err := os.Lstat(trimmedMount); !os.IsNotExist(err) {
 		t.Fatalf("trimmed target still exists after unmount: %v", err)
 	}
+	if _, err := os.Lstat(`\\?\` + literalMount); !os.IsNotExist(err) {
+		t.Fatalf("literal trailing-space path still exists after unmount: %v", err)
+	}
 }
 
 func slicesEqual(a, b []string) bool {
