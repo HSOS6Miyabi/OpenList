@@ -4388,6 +4388,8 @@ func TestFoldNameKeyMatchesUnicodeEqualFold(t *testing.T) {
 		{"s.txt", "ſ.txt"},
 		{"Σ.txt", "ς.txt"},
 		{"Aſü", "ASÜ"},
+		{"\xff.txt", "\xfe.txt"},
+		{"\xff.txt", "\ufffd.txt"},
 	} {
 		if !strings.EqualFold(pair[0], pair[1]) {
 			t.Fatalf("fixture incorrectly assumed EqualFold(%q, %q)", pair[0], pair[1])

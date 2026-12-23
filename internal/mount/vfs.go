@@ -1072,7 +1072,24 @@ func (v *VFS) overlayActiveWrites(rel string, entries []Entry) []Entry {
 		changed = true
 	}
 	if changed {
-		sort.Slice(out, func(i, j int) bool { return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name) })
+		keys := make([]string, len(out))
+		order := make([]int, len(out))
+		for i := range out {
+			keys[i] = strings.ToLower(out[i].Name)
+			order[i] = i
+		}
+		sort.Slice(order, func(i, j int) bool {
+			a, b := order[i], order[j]
+			if keys[a] != keys[b] {
+				return keys[a] < keys[b]
+			}
+			return a < b
+		})
+		sorted := make([]Entry, len(out))
+		for i, idx := range order {
+			sorted[i] = out[idx]
+		}
+		out = sorted
 	}
 	return out
 }
