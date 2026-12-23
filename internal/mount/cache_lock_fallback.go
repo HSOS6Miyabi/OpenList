@@ -52,7 +52,7 @@ func acquireCacheSessionLease(path string) (*cacheSessionLease, error) {
 		}
 		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 		if err == nil {
-			record := fmt.Sprintf("%d %s %d", os.Getpid(), fallbackLeaseInstanceToken, time.Now().UnixNano())
+			record := fallbackLeaseRecord()
 			if _, werr := f.WriteString(record); werr != nil {
 				_ = f.Close()
 				_ = os.Remove(path)
@@ -161,12 +161,28 @@ func fallbackLeaseFileAge(path string) (time.Duration, bool) {
 	if err != nil {
 		return 0, false
 	}
-	age := time.Since(info.ModTime())
+	now := time.Now()
+	age := now.Sub(info.ModTime())
+	if age < 0 {
+		if info.ModTime().After(now.Add(5 * time.Minute)) {
+			age = 5 * time.Minute
+		} else {
+			age = 0
+		}
+	}
 	if data, readErr := os.ReadFile(path); readErr == nil {
 		fields := strings.Fields(string(data))
 		if len(fields) >= 3 {
 			if ns, parseErr := strconv.ParseInt(fields[2], 10, 64); parseErr == nil {
-				if payloadAge := time.Since(time.Unix(0, ns)); payloadAge < age {
+				payloadAge := now.Sub(time.Unix(0, ns))
+				if payloadAge < 0 {
+					if time.Unix(0, ns).After(now.Add(5 * time.Minute)) {
+						payloadAge = 5 * time.Minute
+					} else {
+						payloadAge = 0
+					}
+				}
+				if payloadAge < age {
 					age = payloadAge
 				}
 			}
@@ -223,27 +239,31 @@ func (l *cacheSessionLease) release() error {
 
 func (l *cacheSessionLease) releaseRemovesFile() bool { return true }
 
-func (l *cacheSessionLease) heartbeat() {
+func fallbackLeaseRecord() string {
+	return fmt.Sprintf("%d %s %020d", os.Getpid(), fallbackLeaseInstanceToken, time.Now().UnixNano())
+}
+
+func (l *cacheSessionLease) heartbeat() error {
 	fallbackLeaseAcquireMu.Lock()
 	defer fallbackLeaseAcquireMu.Unlock()
 	if l == nil || l.f == nil {
-		return
+		return nil
 	}
 	data, err := os.ReadFile(l.path)
 	if err != nil {
-		return
+		return err
 	}
 	fields := strings.Fields(string(data))
 	if len(fields) < 2 || fields[1] != fallbackLeaseInstanceToken {
-		return
+		return os.ErrClosed
 	}
-	if err := l.f.Truncate(0); err != nil {
-		return
+	record := fallbackLeaseRecord()
+	n, err := l.f.WriteAt([]byte(record), 0)
+	if err != nil {
+		return err
 	}
-	if _, err := l.f.Seek(0, 0); err != nil {
-		return
+	if n != len(record) {
+		return errors.New("mount: short fallback lease heartbeat write")
 	}
-	record := fmt.Sprintf("%d %s %d", os.Getpid(), fallbackLeaseInstanceToken, time.Now().UnixNano())
-	_, _ = l.f.WriteString(record)
-	_ = l.f.Sync()
+	return l.f.Sync()
 }

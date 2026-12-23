@@ -323,7 +323,9 @@ func (c *rangeCache) leaseHeartbeatLoop() {
 		select {
 		case <-ticker.C:
 			if c.lease != nil {
-				c.lease.heartbeat()
+				if err := c.lease.heartbeat(); err != nil {
+					log.Warnf("mount: range cache lease heartbeat failed: %v", err)
+				}
 			}
 		case <-c.heartbeatStop:
 			return
