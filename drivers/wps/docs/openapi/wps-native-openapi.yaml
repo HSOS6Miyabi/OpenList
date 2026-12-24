@@ -2,12 +2,14 @@
 openapi: 3.0.3
 info:
   title: WPS 365 native client protocol (reverse-engineered)
-  version: 12.1.0.20784-research.4
-  description: Evidence-annotated catalogue of WPS account, drive, team-document and synchronization HTTP interfaces. It is
-    intended for protocol research and OpenList driver development, not as a claim that every route is a supported public
-    API. Each operation carries x-evidence, x-confidence and x-runtime-validation. Operations tagged 'verified-live' were
-    exercised against the tenant using the user's session; other routes are static candidates extracted from installed binaries.
-    For static-only operations HTTP verbs and schemas may be inferred; treat them as hypotheses to verify.
+  version: 12.1.0.20784-research.5
+  description: 'Evidence-annotated catalogue of WPS account, drive, team-document and synchronization HTTP interfaces. It
+    is intended for protocol research and OpenList driver development, not as a claim that every route is a supported public
+    API. Each operation carries x-evidence, x-confidence and x-runtime-validation. Operations tagged ''verified-live'' were
+    exercised against the tenant using the user''s session; other routes are static candidates extracted from installed binaries.
+    For static-only operations HTTP verbs and schemas may be inferred; treat them as hypotheses to verify. Rev.5 (2026-12-22):
+    adds the live-verified NWAFU campus SSO/direct-login flow (AES password, TOTP MFA, slider and image captcha) and the WPS
+    native email/password browser/GeeTest v4 flow, including all new CAS/WPS hand-off operations and flow metadata.'
   license:
     name: Research documentation for this repository
 servers:
@@ -23,6 +25,10 @@ servers:
 - &id002
   url: https://account.wps.cn
   description: Account service for wps.cn sessions
+- &id010
+  url: https://authserver.nwafu.edu.cn
+  description: NWAFU campus CAS/identity provider for WPS exclusive account (company_code=nwafu) direct SSO login. Campus
+    cookies stay on this host.
 security:
 - wpsCookies: []
 tags:
@@ -53,6 +59,13 @@ tags:
 - name: Native Push
   description: cloudpushsdk connector/config HTTP endpoints live-verified 2026-12-21; persistent encrypted TCP/UDP push channel
     itself was not live-tested.
+- name: NWAFU SSO & Captcha
+  description: 'Campus CAS direct login for WPS exclusive accounts (company_code=nwafu): AES password form, TOTP MFA, slider
+    captcha (captchaSwitch=2) and YOLO image captcha (captchaSwitch=1).'
+- name: WPS Email/Password Login
+  description: Native WPS account email/password sign-in at account.wps.cn/v1/accountlogin. The GeeTest v4 slider and its
+    obfuscated w value run in a real browser; OpenList uses the distributed Playwright helper for that step and handles verification/auto
+    re-login around it.
 paths:
   /api/v3/islogin:
     get:
@@ -81,7 +94,12 @@ paths:
       x-evidence:
       - Live probe returned result=ok, is_company_account=true, companyid/current_companyid/userid present.
       - drivers/wps/driver.go Init.
-      x-runtime-validation: live HTTP 200 with provided session
+      - Live WPS email/password helper login verified islogin result=ok on account.kdocs.cn and account.wps.cn (2026-12-22
+        15:08).
+      - NWAFU direct SSO login also ends by verifying islogin result=ok; userid=1662033382 companyid=619603640.
+      x-runtime-validation: Live HTTP 200 with provided session (WPS365 EDU company account); additionally used as the final
+        verification step for both the NWAFU direct SSO flow and WPS native email/password helper login, including forced
+        401 re-login (2026-12-22).
       parameters: []
   /passport/secure/api/grant_token:
     post:
@@ -139,9 +157,12 @@ paths:
       - kdocs init.dwmj.npm.ede226ec.js checkKsoSid/grant_token.
       - 'Live refresh_token probes: old mixed cookie on account.kdocs.cn/account.wps.cn; fresh native password-login cookie
         only account.wps.cn.'
+      - WPS native email/password helper login followed by islogin on both domains and grant_token renewal succeeded live
+        (2026-12-22 15:08-15:09); a forced runtime 401 triggered helper re-login and retry.
       x-runtime-validation: refresh_token variant live HTTP200 (both shapes), HTTP401 TokenInvalid on wrong host for native
         session,400/403 errors; Go Init + two consecutive real rotations persisted via hook and List(root) succeeded; authorization_code
-        variant static only
+        variant static only Email/password helper login and forced 401 re-login also renewed and persisted the session live
+        on 2026-12-22.
       parameters: []
   /api/v3/groups:
     get:
@@ -877,7 +898,8 @@ paths:
     post:
       tags:
       - Auth & Token
-      summary: Native account login endpoint
+      - NWAFU SSO & Captcha
+      summary: Issue WPS web session from a native account / NWAFU SSO hand-off
       operationId: authNativeLogin
       servers:
       - *id001
@@ -887,22 +909,39 @@ paths:
         content:
           application/json:
             schema:
-              $ref: '#/components/schemas/GenericCandidateRequest'
+              $ref: '#/components/schemas/NwafuPassportLoginRequest'
       responses:
         '200':
-          description: Observed success response
+          description: result=ok; Set-Cookie carries the WPS session cookies to capture. Verify islogin before persisting.
+          headers:
+            Set-Cookie:
+              description: Session cookie issuance/rotation (wps_sid, kso_sid, rtk, itk, exp, nexp, ...); never log values.
+              schema:
+                type: array
+                items:
+                  type: string
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/NativeSessionResponse'
+                $ref: '#/components/schemas/NwafuPassportLoginResponse'
         default:
           $ref: '#/components/responses/WpsErrorResponse'
-      x-confidence: native-static
+      x-confidence: verified-live
       x-evidence:
       - kaccountsdk.dll raw 0x19a934; supported login modes include password/SMS/QR/SSO/approval/WeChat etc selected by UI/SDK;
         payload schema not fully recovered.
-      x-runtime-validation: not exercised by this research
+      - drivers/wps/nwafu_login.go step 11; docs/11-nwafu-direct-login-and-sdks.md step 9; live user session capture 2026-12-22
+        (userid 1662033382, companyid 619603640).
+      x-runtime-validation: Live NWAFU direct login POST returned result=ok and issued WPS session cookies (Go driver and
+        Rust/Java SDK, 2026-12-22); /api/v3/islogin then returned ok.
       x-http-method-confidence: inferred unless stated in evidence
+      description: 'Final session-issuing call for the NWAFU direct SSO flow: JSON {user_ids:[userid], ssid, from:"", page:"applogin",
+        append_only:false, slv:"none"}. The single userid comes from GET /api/v3/login/users?ssid=...; from/page come from
+        the WPS SSO callback query; X-CSRFToken and a .wps.cn csrf cookie are sent. slv=none is accepted for this web flow
+        (no device ECDSA). Response Set-Cookie issues wps_sid/kso_sid/rtk/itk/exp/nexp/etc.; verify via /api/v3/islogin and
+        never publish the new Cookie header until verification succeeds. Also observed as a native account login candidate,
+        hence account.kdocs.cn remains listed as a secondary server; the NWAFU flow uses account.wps.cn.'
+      security: []
       parameters: []
   /passport/secure/api/upgrade:
     post:
@@ -1684,7 +1723,8 @@ paths:
     get:
       tags:
       - OAuth & Login Methods
-      summary: List saved/loginable users for an SSID
+      - NWAFU SSO & Captcha
+      summary: List WPS accounts bound to an SSO/verification ssid
       operationId: qingLoginUsers
       servers:
       - *id002
@@ -1695,20 +1735,38 @@ paths:
         description: Session/device identifier
         schema:
           type: string
+      - name: filter_rule
+        in: query
+        required: false
+        description: Account filter; NWAFU flow sends normal.
+        schema:
+          type: string
+      - name: check_rule
+        in: query
+        required: false
+        description: Secondary-phone check rule; NWAFU flow sends second_phone.
+        schema:
+          type: string
       responses:
         '200':
-          description: Observed success response
+          description: result=ok with users[]; each has userid (string or integer), default_select and display fields.
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/NativeFreeformResponse'
+                $ref: '#/components/schemas/NwafuLoginUsersResponse'
         default:
           $ref: '#/components/responses/WpsErrorResponse'
-      x-confidence: native-static
+      x-confidence: verified-live
       x-evidence:
       - kqingaccountsdk.dll raw 0x250408 /api/v3/login/users?ssid=%1
-      x-runtime-validation: not exercised by this research
+      - drivers/wps/nwafu_login.go step 10; docs/11-nwafu-direct-login-and-sdks.md step 8; live account enumeration returned
+        the single campus account.
+      x-runtime-validation: Live NWAFU direct login enumerated one user and selected it for passport login (2026-12-22).
       x-http-method-confidence: inferred unless stated in evidence
+      description: After verify_active returns ssid, GET with ssid, filter_rule=normal and check_rule=second_phone to enumerate
+        accounts. The typical NWAFU campus identity has one account; select default_select or the only entry. Referer is account.wps.cn/v1/chooseaccount?ssid=<ssid>;
+        this chooseaccount page itself is not fetched by the Go driver (it only supplies the referer).
+      security: []
   /api/v3/passkey:
     get:
       tags:
@@ -1906,6 +1964,7 @@ paths:
     post:
       tags:
       - OAuth & Login Methods
+      - WPS Email/Password Login
       summary: Account/password login page endpoint
       operationId: loginAccountPassword
       servers:
@@ -1928,13 +1987,19 @@ paths:
       x-confidence: native-static
       x-evidence:
       - kqingaccountsdk.dll login-mode template %1/v1/accountlogin; account/password webview flow.
-      x-runtime-validation: not exercised by this research
+      x-runtime-validation: Not called directly by the OpenList WPS email helper; GeeTest v4 w parameter is JS-generated.
+        Browser page flow was live-verified (see loginAccountPasswordPage).
       x-http-method-confidence: inferred unless stated in evidence
+      description: 'Native POST candidate for the account/password login page endpoint. OpenList''s email/password flow does
+        NOT call this as a direct JSON API: the official page submits in-browser after a GeeTest v4 slider whose w parameter
+        is produced by obfuscated page JavaScript. The helper drives GET /v1/accountlogin with real browser automation instead.
+        Keep this POST only as a static candidate; exact GeeTest v4 POST fields/w/signature remain unverified.'
       parameters: []
     get:
       tags:
       - OAuth & Login Methods
-      summary: Official WebView2 account login page
+      - WPS Email/Password Login
+      summary: WPS account email/password login page (GeeTest v4 browser flow)
       operationId: loginAccountPasswordPage
       servers:
       - *id002
@@ -1945,6 +2010,18 @@ paths:
         description: Hide title
         schema:
           type: boolean
+      - name: keeponline
+        in: query
+        required: false
+        description: Keep session alive; helper sends true.
+        schema:
+          type: string
+      - name: loginpageiframe
+        in: query
+        required: false
+        description: Render login page for iframe; helper sends true.
+        schema:
+          type: string
       responses:
         '200':
           description: Official login page (HTML) rendered by WebView2; anonymous HTTP200 observed 2026-12-21.
@@ -1960,12 +2037,20 @@ paths:
         observed page URL.
       - Anonymous read-only GET of the official login URL returned HTTP200 on 2026-12-21.
       - WebView2 is the native login host; page reachability only, no credential submission.
-      x-runtime-validation: Anonymous read-only GET of the official login URL https://account.wps.cn/v1/accountlogin?hidetitle=true
-        returned HTTP200 on 2026-12-21 (WebView2 login page reachable; login completion not exercised).
+      - drivers/wps/docs/13-wps-email-password-login.md; tools/wps-email-login/wps-email-login.mjs; drivers/wps/wps_email_live_test.go.
+      - GeeTest v4 slider is solved by pure-JS canvas analysis inside the browser helper; no Python or cloud CAPTCHA service.
+      x-runtime-validation: 'HTTP200 reachability on 2026-12-21; 2026-12-22 15:08-15:09: real helper + WPS service completed
+        Go email login, islogin on both domains, grant_token renewal, drive group read, and a forced runtime 401 -> helper
+        re-login -> retry. Headless success remains sensitive to WPS/GeeTest risk control; headed mode is available.'
       x-http-method-confidence: inferred unless stated in evidence
-      description: Native login URL literal found in kqingaccountsdk.dll at raw 0x24b280. Anonymous GET returned HTTP200 on
-        2026-12-21, proving the official WebView2 login page is reachable only. cookieCheck is an optional web/validation
-        parameter, not a kaccountsdk/kqingaccountsdk native literal.
+      description: 'Official WPS email/password login page. The native WebView2 login URL literal was found in kqingaccountsdk.dll
+        (raw 0x24b280); anonymous HTTP200 was observed on 2026-12-21. OpenList''s distributed Playwright helper loads this
+        page with ?keeponline=true&loginpageiframe=true, fills #email/#password, clicks #login and solves the GeeTest v4 slider
+        in the page. The server-required w parameter is generated by the page''s obfuscated JavaScript, so plain HTTP POST
+        is not reliable; the helper exposes only the resulting session cookies. DOM observations: .geetest_btn, .geetest_bg,
+        .geetest_slice_bg, .geetest_slice (2026-12-22). Headless is tried first; a visible headed retry is automatic on challenge/failure;
+        wps_email_headed=true forces headed. Helpers and credentials stay local; passwords are supplied via env, never argv.'
+      security: []
   /v1/phonelogin:
     post:
       tags:
@@ -2086,7 +2171,8 @@ paths:
     get:
       tags:
       - OAuth & Login Methods
-      summary: Build third-party OAuth authorization URL
+      - NWAFU SSO & Captcha
+      summary: Get the CAS SSO login URL for a WPS exclusive account (company_code=nwafu)
       operationId: loginThirdPartyOAuthURL
       servers:
       - *id002
@@ -2097,21 +2183,64 @@ paths:
         description: Third-party provider/type; exact key name not yet verified
         schema:
           type: string
+      - name: action
+        in: query
+        required: false
+        description: NWAFU flow sends verify.
+        schema:
+          type: string
+      - name: utype
+        in: query
+        required: false
+        description: NWAFU flow sends plus.
+        schema:
+          type: string
+      - name: lt
+        in: query
+        required: false
+        description: NWAFU flow sends applogin.
+        schema:
+          type: string
+      - name: keeponline
+        in: query
+        required: false
+        description: NWAFU flow sends 1.
+        schema:
+          type: string
+      - name: company_code
+        in: query
+        required: false
+        description: Exclusive-account SSO code; NWAFU flow sends nwafu.
+        schema:
+          type: string
+      - name: cb
+        in: query
+        required: false
+        description: 'URL-encoded WPS callback: https://account.wps.cn/v1/verifycallbackapp?lt=applogin&cb=.'
+        schema:
+          type: string
       responses:
         '200':
-          description: Observed success response
+          description: JSON {result:'ok', url:'https://authserver.nwafu.edu.cn/...'} (or generic third-party OAuth URL).
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/NativeFreeformResponse'
+                $ref: '#/components/schemas/NwafuOAuthURLResponse'
         default:
           $ref: '#/components/responses/WpsErrorResponse'
-      x-confidence: native-static
+      x-confidence: verified-live
       x-evidence:
       - 'kqingaccountsdk.dll %1/p/oauth/url?...; provider hosts in same module: graph.qq.com, account.xiaomi.com, oauth-login.cloud.huawei.com,
         api.weibo.com, oapi.dingtalk.com, oauth.huijiaoyun.com, appleid.apple.com.'
-      x-runtime-validation: not exercised by this research
+      - drivers/wps/nwafu_login.go step 1-2; docs/11-nwafu-direct-login-and-sdks.md step 1; live Go/Rust/Java NWAFU direct
+        logins 2026-12-22.
+      x-runtime-validation: Live NWAFU flow returned result=ok and a campus CAS login URL; callback was account.wps.cn/v1/verifycallbackapp?lt=applogin&cb=.
       x-http-method-confidence: inferred unless stated in evidence
+      description: GET https://account.wps.cn/ first to seed .wps.cn guest cookies, then GET /p/oauth/url?action=verify&utype=plus&lt=applogin&keeponline=1&company_code=nwafu&cb=https://account.wps.cn/v1/verifycallbackapp?lt=applogin&cb=.
+        Response {result:'ok', url} is the authserver.nwafu.edu.cn CAS login URL; follow it in a campus-only cookie jar, not
+        mixing CASTGC/JSESSIONID into WPS requests. The earlier generic provider parameter belongs to the static native-client
+        candidate; the verified NWAFU query profile is listed here.
+      security: []
   /wps365pluslogin:
     get:
       tags:
@@ -2535,6 +2664,7 @@ paths:
     get:
       tags:
       - OAuth & Login Methods
+      - NWAFU SSO & Captcha
       summary: Callback used after third-party/QR/SMS verification
       operationId: loginVerifyCallback
       servers:
@@ -2552,6 +2682,18 @@ paths:
         description: Iframe size
         schema:
           type: integer
+      - name: lt
+        in: query
+        required: false
+        description: Login type; applogin for NWAFU flow.
+        schema:
+          type: string
+      - name: cb
+        in: query
+        required: false
+        description: Nested callback marker observed as empty in the NWAFU OAuth URL.
+        schema:
+          type: string
       responses:
         '200':
           description: Observed success response
@@ -2561,11 +2703,15 @@ paths:
                 $ref: '#/components/schemas/NativeFreeformResponse'
         default:
           $ref: '#/components/responses/WpsErrorResponse'
-      x-confidence: native-static
+      x-confidence: verified-live
       x-evidence:
       - kqingaccountsdk.dll raw 0x24b1a0 and callback URLs for weixin QR; page callback.
-      x-runtime-validation: not exercised by this research
+      x-runtime-validation: Reached as callback target during live NWAFU direct login; CAS redirect handed off to WPS SSO
+        bootstrap (2026-12-22).
       x-http-method-confidence: inferred unless stated in evidence
+      description: Callback used after third-party/QR/SMS verification. The NWAFU SSO flow reuses this URL as cb in /p/oauth/url
+        (?lt=applogin&cb=) and follows the CAS ticket redirect into /permit/ssoafterlogin.html; its query (code/state/from/logintype)
+        must be preserved for verify_active.
   /v1/mergeaccountresult:
     get:
       tags:
@@ -8827,6 +8973,454 @@ paths:
         is GET /api/v6/files/fullpath.'
       x-runtime-validation: not exercised by this research
       x-http-method-confidence: inferred unless stated in evidence
+  /authserver/login:
+    get:
+      tags:
+      - NWAFU SSO & Captcha
+      summary: Fetch NWAFU CAS login form (execution/lt/pwdEncryptSalt/captchaSwitch)
+      operationId: nwafuCasLoginPage
+      description: GET the campus CAS login URL returned by /p/oauth/url. Parse only inside form#pwdFromId for execution,
+        lt, pwdEncryptSalt and input names; read var captchaSwitch = "1"|"2" from the page. With ?service=<CAS service URL>
+        after authentication this endpoint issues a 302 to account.wps.cn/permit/ssoafterlogin.html with code/state/from/logintype
+        query values. CAS session cookies (CASTGC/JSESSIONID) must never be forwarded to WPS.
+      servers:
+      - *id010
+      security:
+      - nwafuCasCookies: []
+      parameters:
+      - name: service
+        in: query
+        required: false
+        description: CAS service URL; required for the post-TOTP ticket issuing GET, not for the initial form fetch.
+        schema:
+          type: string
+      responses:
+        '200':
+          description: CAS login HTML form or MFA page; contains form#pwdFromId, execution, lt, pwdEncryptSalt and captchaSwitch.
+          content:
+            text/html:
+              schema:
+                type: string
+        '302':
+          description: 'After authenticated login with service: Location redirects to the WPS SSO bootstrap callback.'
+          headers:
+            Location:
+              schema:
+                type: string
+        default:
+          description: CAS error HTML or redirect.
+      x-confidence: verified-live
+      x-evidence:
+      - drivers/wps/nwafu_login.go (edges 1-2, 6, 8); CloudSync sdk/rust/src/auth/nwafu.rs; docs/11-nwafu-direct-login-and-sdks.md.
+      x-runtime-validation: Live NWAFU direct logins succeeded in OpenList Go (+Rust/Java SDK) on 2026-12-22; Go live test
+        forced a refreshed slider challenge then completed password+TOTP.
+    post:
+      tags:
+      - NWAFU SSO & Captcha
+      summary: Submit AES-encrypted campus password (expect 302 reAuthLoginView)
+      operationId: nwafuCasPasswordLogin
+      description: 'AES-128-CBC/PKCS#7 password field: key = first 16 bytes of pwdEncryptSalt, random 16-char IV, plaintext
+        = 64 random chars + password, Base64. Send form fields from the refreshed page plus optional captcha. A 302 whose
+        Location contains reAuthLoginView means the password was accepted and MFA is next. Captcha-worded or ambiguous failures
+        may retry on a refreshed form with a new captcha; clear wrong-password responses are non-retryable.'
+      servers:
+      - *id010
+      security:
+      - nwafuCasCookies: []
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/NwafuCasPasswordForm'
+      responses:
+        '302':
+          description: Password accepted; Location points to the CAS reAuthLoginView MFA page containing var reAuthParams.
+          headers:
+            Location:
+              schema:
+                type: string
+        '200':
+          description: Rejected form or captcha/credential error page; re-fetch the form for a rotated execution token and
+            pwdEncryptSalt.
+          content:
+            text/html:
+              schema:
+                type: string
+        default:
+          description: CAS error/redirect.
+      x-confidence: verified-live
+      x-evidence:
+      - drivers/wps/nwafu_login.go passwordForm; docs/11-nwafu-direct-login-and-sdks.md step 3.
+      x-runtime-validation: 'Live NWAFU login: encrypted password POST 302 reAuthLoginView; verified by Go driver and Rust/Java
+        SDK on 2026-12-22.'
+      parameters: []
+  /authserver/reAuthCheck/changeReAuthType.do:
+    post:
+      tags:
+      - NWAFU SSO & Captcha
+      summary: Switch MFA factor to TOTP (reAuthType=10)
+      operationId: nwafuCasChangeReAuthType
+      description: 'Parse var reAuthParams from the MFA page; default factor may be another method. POST AJAX form with isMultifactor,
+        reAuthType=10 and service. Response JSON has code/message; success code 0 is expected before submitting the OTP. Headers:
+        X-Requested-With, Origin, Referer, JSON accept.'
+      servers:
+      - *id010
+      security:
+      - nwafuCasCookies: []
+      parameters:
+      - name: X-Requested-With
+        in: header
+        required: false
+        description: XMLHttpRequest
+        schema:
+          type: string
+      - name: Origin
+        in: header
+        required: false
+        description: https://authserver.nwafu.edu.cn
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/NwafuCasReAuthSwitchForm'
+      responses:
+        '200':
+          description: JSON code/message acknowledging the factor switch (code 0 expected).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NativeFreeformResponse'
+        default:
+          description: CAS/JSON error; retry may require re-fetching MFA page.
+      x-confidence: verified-live
+      x-evidence:
+      - drivers/wps/nwafu_login.go mfa-switch-otp; docs/11-nwafu-direct-login-and-sdks.md step 4.
+      x-runtime-validation: Live NWAFU direct login switched to OTP and proceeded to TOTP submission (2026-12-22).
+  /authserver/reAuthCheck/reAuthSubmit.do:
+    post:
+      tags:
+      - NWAFU SSO & Captcha
+      summary: Submit RFC 6238 TOTP OTP for campus MFA
+      operationId: nwafuCasSubmitTOTP
+      description: POST AJAX form carrying service, reAuthType=10, isMultifactor, otpCode and skipTmpReAuth=false (other answer
+        fields empty). TOTP is SHA-1/30s/6 digits; the campus rejects reuse in the same 30s window, so failed attempts must
+        wait for the next window / next code. OpenList tries the current step and adjacent skew steps, and marks the used
+        window globally per process. A 200 body containing reAuth_success means MFA passed; then GET /authserver/login?service=...
+        issues the ticket.
+      servers:
+      - *id010
+      security:
+      - nwafuCasCookies: []
+      parameters:
+      - name: X-Requested-With
+        in: header
+        required: false
+        description: XMLHttpRequest
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/NwafuCasReAuthSubmitForm'
+      responses:
+        '200':
+          description: reAuth_success (or JSON/HTML indicating a rejected/reused OTP).
+          content:
+            text/html:
+              schema:
+                type: string
+        default:
+          description: CAS error/rejection.
+      x-confidence: verified-live
+      x-evidence:
+      - drivers/wps/nwafu_login.go totp-submit; docs/11-nwafu-direct-login-and-sdks.md step 5.
+      x-runtime-validation: Live NWAFU login TOTP accepted; docs record same-window code reuse rejection and next-window retry.
+  /authserver/checkNeedCaptcha.htl:
+    get:
+      tags:
+      - NWAFU SSO & Captcha
+      summary: 'Best-effort precheck: does the next password POST need a captcha?'
+      operationId: nwafuCasCheckNeedCaptcha
+      description: 'AJAX hint; query username and millisecond cache-buster _. Response is {isNeed:boolean} (alternative isNeeded).
+        A malformed or failing precheck is deliberately treated as unknown, not fatal: the password POST response still forces
+        a captcha retry when needed.'
+      servers:
+      - *id010
+      security:
+      - nwafuCasCookies: []
+      parameters:
+      - name: username
+        in: query
+        required: true
+        description: Campus username
+        schema:
+          type: string
+      - name: _
+        in: query
+        required: false
+        description: Millisecond timestamp cache buster
+        schema:
+          type: string
+      responses:
+        '200':
+          description: JSON with isNeed / isNeeded boolean.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NwafuCheckCaptchaResponse'
+        default:
+          description: Precheck unavailable; caller defers to password response.
+      x-confidence: verified-live
+      x-evidence:
+      - drivers/wps/nwafu_captcha_login.go nwafuCheckNeedCaptcha; docs/11-nwafu-direct-login-and-sdks.md.
+      x-runtime-validation: Called before every NWAFU password POST in live Go/Rust/Java logins; malformed responses are explicitly
+        tolerated.
+  /authserver/getCaptcha.htl:
+    get:
+      tags:
+      - NWAFU SSO & Captcha
+      summary: Fetch the 4-character image captcha (captchaSwitch=1)
+      operationId: nwafuCasGetImageCaptcha
+      description: 'Only used when the CAS login page declares captchaSwitch=1. Returns a JPEG (magic FFD8, >100 bytes) holding
+        a 4-character ASCII alphanumeric code; submit it as the password form''s captcha field. OpenList writes the JPEG to
+        a private temp file, runs the native ONNX Runtime YOLO helper once, and deletes the file; helper configuration: nwafu_captcha_yolo_cmd
+        > NWAFU_CAPTCHA_YOLO_CMD/OPENLIST_NWAFU_YOLO > tools/captcha-yolo/bin beside the binary/cwd; NWAFU_CAPTCHA_YOLO_PROVIDER=auto|cpu|dml|cuda|winml;
+        NWAFU_CAPTCHA_IMAGE=off disables solving. Current production CAS declares captchaSwitch=2 (slider), so this image
+        path is covered by mock/fixture tests only.'
+      servers:
+      - *id010
+      security:
+      - nwafuCasCookies: []
+      parameters:
+      - name: X-Requested-With
+        in: header
+        required: false
+        description: XMLHttpRequest
+        schema:
+          type: string
+      - name: Accept
+        in: header
+        required: false
+        description: image/*
+        schema:
+          type: string
+      responses:
+        '200':
+          description: JPEG image captcha.
+          content:
+            image/jpeg:
+              schema:
+                type: string
+                format: binary
+        default:
+          description: HTML/error page (rejected because it lacks JPEG magic).
+      x-confidence: driver-code
+      x-evidence:
+      - drivers/wps/nwafu_captcha_image.go nwafuFetchImageCaptcha/nwafuSolveImageCaptcha; drivers/wps/nwafu_captcha_image_test.go;
+        docs/11-nwafu-direct-login-and-sdks.md (captchaSwitch=1 section).
+      x-runtime-validation: Image helper verified on real NWAFU captcha fixtures; switch=1 live login not triggered because
+        production CAS currently returns captchaSwitch=2. NWAFU_CAPTCHA_IMAGE=off disables.
+  /authserver/common/toSliderCaptcha.htl:
+    get:
+      tags:
+      - NWAFU SSO & Captcha
+      summary: Load the slider captcha page (captchaSwitch=2)
+      operationId: nwafuCasSliderPage
+      description: 'AJAX request (X-Requested-With: XMLHttpRequest, Referer = CAS login page). Success returns HTML containing
+        sliderDiv; the page is 280x155 CSS pixels. Follow with openSliderCaptcha.htl. Production CAS currently advertises
+        captchaSwitch=2. The pure-Go solver needs no browser/API/model.'
+      servers:
+      - *id010
+      security:
+      - nwafuCasCookies: []
+      responses:
+        '200':
+          description: Slider captcha HTML containing sliderDiv.
+          content:
+            text/html:
+              schema:
+                type: string
+        default:
+          description: CAS error/unavailable.
+      x-confidence: verified-live
+      x-evidence:
+      - drivers/wps/nwafu_captcha_login.go nwafuVerifySliderOnce; docs/11-nwafu-direct-login-and-sdks.md (slider flow).
+      x-runtime-validation: Live forced-slider NWAFU login passed on 2026-12-22 after bounded retries; production login page
+        also uses captchaSwitch=2.
+      parameters: []
+  /authserver/common/openSliderCaptcha.htl:
+    get:
+      tags:
+      - NWAFU SSO & Captcha
+      summary: Fetch a fresh slider challenge (bigImage/smallImage/tagWidth/yHeight)
+      operationId: nwafuCasOpenSliderCaptcha
+      description: Returns JSON base64 images. smallImage alpha>128 gives the jigsaw outline; bigImage min(R,G,B) white-hole
+        outline gives a correlation peak; moveLength = x*280/bigImageNaturalWidth. Trailing 16 Base64-decoded chars of smallImage
+        form safeSecure, used to derive the AES sign key. The Go solver drags 19-22 humanized points with total duration sum(tracks[].c)
+        before POSTing verifySliderCaptcha.
+      servers:
+      - *id010
+      security:
+      - nwafuCasCookies: []
+      responses:
+        '200':
+          description: Fresh slider challenge JSON.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NwafuCasSliderChallenge'
+        default:
+          description: CAS error/unavailable.
+      x-confidence: verified-live
+      x-evidence:
+      - drivers/wps/nwafu_captcha.go; drivers/wps/nwafu_captcha_login.go; docs/11-nwafu-direct-login-and-sdks.md.
+      x-runtime-validation: Exercised by live NWAFU slider login (captchaSwitch=2), including a weak-score rejection followed
+        by a fresh challenge and success.
+      parameters: []
+  /authserver/common/verifySliderCaptcha.htl:
+    post:
+      tags:
+      - NWAFU SSO & Captcha
+      summary: Verify the slider drag (form sign=AES(JSON payload))
+      operationId: nwafuCasVerifySliderCaptcha
+      description: POST form sign=<AES-128-CBC/PKCS#7 Base64>. Plaintext is 64 random chars + JSON payload (target x, tracks
+        with a/b/c timing); key is derived from the challenge's safeSecure. Wait sum(tracks[].c) before sending. A response
+        {"errorCode":1,"errorMsg":"success"} (or errorMsg=success) means the captcha is solved; otherwise retry with a fresh
+        challenge within a bounded count.
+      servers:
+      - *id010
+      security:
+      - nwafuCasCookies: []
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/NwafuCasSliderVerifyForm'
+      responses:
+        '200':
+          description: JSON errorCode/errorMsg; errorCode=1 and errorMsg=success is accepted.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NwafuCasSliderVerifyResponse'
+        default:
+          description: CAS rejection/error; caller may fetch a fresh challenge.
+      x-confidence: verified-live
+      x-evidence:
+      - drivers/wps/nwafu_captcha.go; drivers/wps/nwafu_captcha_login.go; docs/11-nwafu-direct-login-and-sdks.md.
+      x-runtime-validation: Live verifySliderCaptcha returned {errorCode:1,errorMsg:success} for forced and automatic production
+        slide flow (2026-12-22).
+      parameters: []
+  /api/v4/oauth/plus/verify_active:
+    post:
+      tags:
+      - NWAFU SSO & Captcha
+      summary: Exchange CAS ticket callback for a WPS SSO hand-off ssid
+      operationId: nwafuWpsVerifyActive
+      description: After following the callback to account.wps.cn/permit/ssoafterlogin.html, copy all callback query values
+        into a form, add csrfmiddlewaretoken and send with the client-generated 32-char csrf cookie and X-CSRFToken header
+        plus Referer of the callback. Success is {result:'ok', ssid:'...'}. The csrf value is generated client-side (common.js
+        alphabet), stored on .wps.cn, and reused for the final passport login.
+      servers:
+      - *id002
+      security: []
+      parameters:
+      - name: X-CSRFToken
+        in: header
+        required: true
+        description: Same 32-char csrf value as the cookie/form field
+        schema:
+          type: string
+      - name: X-Requested-With
+        in: header
+        required: false
+        description: XMLHttpRequest
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              $ref: '#/components/schemas/NwafuVerifyActiveForm'
+      responses:
+        '200':
+          description: JSON with result=ok and ssid.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/NwafuVerifyActiveResponse'
+        default:
+          description: WPS error envelope or HTML error.
+      x-confidence: verified-live
+      x-evidence:
+      - drivers/wps/nwafu_login.go step 9 verify_active; docs/11-nwafu-direct-login-and-sdks.md steps 7-8.
+      x-runtime-validation: Live NWAFU direct login exchanged callback for ssid and switched WPS session; Go + Rust/Java SDK
+        verified 2026-12-22.
+  /permit/ssoafterlogin.html:
+    get:
+      tags:
+      - NWAFU SSO & Captcha
+      summary: WPS SSO bootstrap page reached after campus CAS ticket issuance
+      operationId: nwafuWpsSsoBootstrap
+      description: GET with the CAS callback query (code/state/from/logintype etc.) after the CAS service-ticket redirect.
+        The response page and cookies seed the WPS hand-off; copy its callback query into verify_active. Do not forward campus
+        CAS cookies to WPS.
+      servers:
+      - *id002
+      security: []
+      parameters:
+      - name: code
+        in: query
+        required: false
+        description: CAS callback code (also may be present as one-time callback query).
+        schema:
+          type: string
+      - name: state
+        in: query
+        required: false
+        description: Opaque state; contains logintype metadata.
+        schema:
+          type: string
+      - name: from
+        in: query
+        required: false
+        description: Callback source; passed to passport login.
+        schema:
+          type: string
+      - name: logintype
+        in: query
+        required: false
+        description: Login type, normally applogin.
+        schema:
+          type: string
+      responses:
+        '200':
+          description: WPS SSO bootstrap HTML (possibly redirect/interstitial).
+          content:
+            text/html:
+              schema:
+                type: string
+        '302':
+          description: Bootstrap redirect; follow while retaining WPS cookies.
+          headers:
+            Location:
+              schema:
+                type: string
+        default:
+          $ref: '#/components/responses/WpsErrorResponse'
+      x-confidence: verified-live
+      x-evidence:
+      - drivers/wps/nwafu_login.go steps 8-9; docs/11-nwafu-direct-login-and-sdks.md steps 6-7.
+      x-runtime-validation: Live NWAFU direct login followed CAS redirect to this callback and completed WPS session exchange
+        (2026-12-22).
 components:
   schemas:
     FreeformObject:
@@ -9722,6 +10316,261 @@ components:
       description: 'Candidate request body: fields are only partly known from native string tables; additionalProperties allowed
         while reverse engineering.'
       additionalProperties: true
+    NwafuOAuthURLResponse:
+      type: object
+      required:
+      - result
+      - url
+      properties:
+        result:
+          type: string
+          example: ok
+        msg:
+          type: string
+        url:
+          type: string
+          description: Campus CAS login URL returned by WPS for company_code=nwafu.
+      additionalProperties: true
+    NwafuCasPasswordForm:
+      type: object
+      required:
+      - username
+      - password
+      - execution
+      - lt
+      properties:
+        _eventId:
+          type: string
+          enum:
+          - submit
+        username:
+          type: string
+          description: Campus student/staff number.
+        password:
+          type: string
+          description: 'AES-128-CBC/PKCS#7 encrypted password, Base64: key is the first 16 UTF-8 bytes of pwdEncryptSalt from
+            form#pwdFromId, IV is fresh 16 random characters, plaintext is 64 random characters followed by the password.'
+        captcha:
+          type: string
+          description: 4-character getCaptcha.htl answer when captchaSwitch=1; empty/omitted for the slider flow (captchaSwitch=2).
+        cllt:
+          type: string
+          description: Login type extracted from form#pwdFromId (normally userNameLogin).
+        dllt:
+          type: string
+          description: Device/login type extracted from form#pwdFromId (normally generalLogin).
+        lt:
+          type: string
+          description: CAS login ticket from form#pwdFromId.
+        execution:
+          type: string
+          description: CAS execution token from form#pwdFromId; rotate by re-fetching the form after a captcha rejection.
+      additionalProperties: true
+    NwafuCasReAuthSwitchForm:
+      type: object
+      required:
+      - isMultifactor
+      - reAuthType
+      - service
+      properties:
+        isMultifactor:
+          type: string
+          example: 'true'
+        reAuthType:
+          type: string
+          description: Factor selector; 10 is the campus TOTP/security-token OTP factor.
+          example: '10'
+        service:
+          type: string
+          description: CAS service value from var reAuthParams.
+      additionalProperties: true
+    NwafuCasReAuthSubmitForm:
+      type: object
+      required:
+      - service
+      - reAuthType
+      - isMultifactor
+      - otpCode
+      properties:
+        service:
+          type: string
+        reAuthType:
+          type: string
+          example: '10'
+        isMultifactor:
+          type: string
+        password:
+          type: string
+          example: ''
+        dynamicCode:
+          type: string
+          example: ''
+        uuid:
+          type: string
+          example: ''
+        answer1:
+          type: string
+          example: ''
+        answer2:
+          type: string
+          example: ''
+        otpCode:
+          type: string
+          description: 'RFC 6238 TOTP: SHA-1, 30-second period, 6 digits. A code is single-use per 30s window; after a rejected/late
+            attempt wait for a new window.'
+        skipTmpReAuth:
+          type: string
+          enum:
+          - 'false'
+      additionalProperties: true
+    NwafuCheckCaptchaResponse:
+      type: object
+      properties:
+        isNeed:
+          type: boolean
+        isNeeded:
+          type: boolean
+          description: Accepted alias seen in the CAS response shape.
+      additionalProperties: true
+      description: Best-effort hint. A malformed/non-2xx precheck is treated as unknown and the password POST response decides
+        whether a captcha is required.
+    NwafuCasSliderChallenge:
+      type: object
+      required:
+      - bigImage
+      - smallImage
+      properties:
+        bigImage:
+          type: string
+          description: Base64 JPEG background with the jigsaw hole.
+        smallImage:
+          type: string
+          description: Base64 PNG puzzle piece including alpha outline and trailing safeSecure characters.
+        tagWidth:
+          type: integer
+        yHeight:
+          type: integer
+      additionalProperties: true
+    NwafuCasSliderVerifyForm:
+      type: object
+      required:
+      - sign
+      properties:
+        sign:
+          type: string
+          description: AES-128-CBC/PKCS#7(Base64) over random 64-char blind + JSON slider payload; key is derived from the
+            last 16 atob characters of smallImage. Go/Rust/Java solvers generate it without a browser.
+      additionalProperties: true
+    NwafuCasSliderVerifyResponse:
+      type: object
+      properties:
+        errorCode:
+          type: integer
+          example: 1
+        errorMsg:
+          type: string
+          example: success
+      additionalProperties: true
+    NwafuVerifyActiveForm:
+      type: object
+      required:
+      - csrfmiddlewaretoken
+      properties:
+        csrfmiddlewaretoken:
+          type: string
+          description: Same client-generated 32-char csrf value stored in the .wps.cn cookie and X-CSRFToken header.
+      additionalProperties:
+        type: string
+      description: Copy every query parameter (code, state, from, logintype, ...) from the WPS /permit/ssoafterlogin.html
+        callback into the form and add csrfmiddlewaretoken.
+    NwafuVerifyActiveResponse:
+      type: object
+      required:
+      - result
+      - ssid
+      properties:
+        result:
+          type: string
+          example: ok
+        ssid:
+          type: string
+          description: One-time hand-off id used by login/users and passport login.
+        msg:
+          type: string
+      additionalProperties: true
+    NwafuLoginUsersResponse:
+      type: object
+      required:
+      - result
+      - users
+      properties:
+        result:
+          type: string
+          example: ok
+        users:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+            properties:
+              userid:
+                oneOf:
+                - type: string
+                - type: integer
+              default_select:
+                type: boolean
+              name:
+                type: string
+        msg:
+          type: string
+      additionalProperties: true
+    NwafuPassportLoginRequest:
+      type: object
+      required:
+      - user_ids
+      - ssid
+      - slv
+      properties:
+        user_ids:
+          type: array
+          items:
+            oneOf:
+            - type: string
+            - type: integer
+          description: Selected userid(s) from /api/v3/login/users; a single-element array is used for the typical campus
+            account.
+        ssid:
+          type: string
+        from:
+          type: string
+          example: ''
+        page:
+          type: string
+          description: logintype from callback query/state; normally applogin.
+          example: applogin
+        append_only:
+          type: boolean
+          example: false
+        slv:
+          type: string
+          example: none
+          description: For the NWAFU web SSO flow slv=none is accepted; no native-device ECDSA signature is needed.
+      additionalProperties: true
+    NwafuPassportLoginResponse:
+      type: object
+      required:
+      - result
+      properties:
+        result:
+          type: string
+          example: ok
+        msg:
+          type: string
+        error:
+          type: string
+      additionalProperties: true
+      description: On success the response Set-Cookie headers issue the WPS session (wps_sid, kso_sid, rtk, itk, exp, nexp,
+        ...). Verify with /api/v3/islogin before publishing the Cookie header.
     FcSyncUpdateRequest:
       type: object
       description: Exact insertion order and JSON types from builder VA 0x10338430.
@@ -10024,6 +10873,18 @@ components:
       name: csrf
       description: CSRF cookie value; some web calls (for example account.wps.cn/p/auth/check) reject requests without it
         or matching headers.
+    nwafuCasCookies:
+      type: apiKey
+      in: cookie
+      name: JSESSIONID
+      description: NWAFU CAS session cookie jar (JSESSIONID/CASTGC etc.; exact names depend on the CAS node). Used only against
+        authserver.nwafu.edu.cn and never forwarded to WPS. Renewed per login; treat as a secret.
+    wpsLoginCsrf:
+      type: apiKey
+      in: cookie
+      name: csrf
+      description: Client-generated 32-character csrf value for the NWAFU SSO hand-off. It is stored as a .wps.cn cookie and
+        mirrored in the X-CSRFToken header plus the csrfmiddlewaretoken form field for verify_active and passport login.
   responses:
     WpsErrorResponse:
       description: WPS business error or authentication failure. HTTP status may be 200/400/401/403/429/5xx; always inspect
@@ -10323,6 +11184,94 @@ x-wps-research:
     - Whether any HTTP create_update/commit request accepts an undocumented version field remains unknown.
     - The .CONFLICTBK and .QINGBACKUP suffixes are observed literals; their creation/rename/cleanup behavior is not dynamically
       verified.
+  login-flows-2026-12-22:
+    version: '2026-12-22'
+    nwafu-direct-sso:
+      report: ../11-nwafu-direct-login-and-sdks.md
+      implementation:
+      - drivers/wps/nwafu_login.go
+      - drivers/wps/nwafu_captcha.go
+      - drivers/wps/nwafu_captcha_image.go
+      - drivers/wps/nwafu_captcha_login.go
+      - drivers/wps/nwafu_relogin.go
+      trigger: nwafu_username + nwafu_password + nwafu_totp_secret configured, and no usable Cookie/WPS email credentials.
+        Cookie > WPS email/password > NWAFU SSO precedence.
+      steps:
+      - GET https://account.wps.cn/ (seed guest cookies)
+      - GET /p/oauth/url?action=verify&utype=plus&lt=applogin&keeponline=1&company_code=nwafu&cb=... -> {result,url}
+      - GET <CAS url> -> form#pwdFromId execution/lt/pwdEncryptSalt + captchaSwitch
+      - GET /authserver/checkNeedCaptcha.htl?username=...&_=millis (best effort)
+      - 'If captchaSwitch=1: GET /authserver/getCaptcha.htl -> 4-char JPEG -> native YOLO helper; else solve slider via toSlider/openSlider/verifySlider'
+      - POST /authserver/login (AES password form) -> 302 reAuthLoginView
+      - GET reAuthLoginView -> var reAuthParams; POST changeReAuthType.do (reAuthType=10); POST reAuthSubmit.do with RFC6238
+        TOTP
+      - GET /authserver/login?service=<service> -> 302 account.wps.cn/permit/ssoafterlogin.html; follow with callback query
+        preserved
+      - Client-generate 32-char csrf as .wps.cn cookie; POST /api/v4/oauth/plus/verify_active (callback query + csrfmiddlewaretoken)
+        -> ssid
+      - GET /api/v3/login/users?ssid=...&filter_rule=normal&check_rule=second_phone -> userid
+      - POST /passport/secure/api/login {user_ids:[userid],ssid,from,page,append_only:false,slv:'none'} -> Set-Cookie session
+      - GET /api/v3/islogin result=ok; capture only .wps.cn cookies (never CAS cookies)
+      captcha:
+        policy: 'CAS login page var captchaSwitch: production 2026-12-22 = 2 (slider); switch=1 is 4-character image captcha.'
+        slider:
+          solver: pure Go standard library (drivers/wps/nwafu_captcha.go); alpha-outline/luminance correlation, humanized
+            19-22-point trajectory; sign=AES-CBC over random64+JSON with key from safeSecure
+          endpoints:
+          - /authserver/common/toSliderCaptcha.htl
+          - /authserver/common/openSliderCaptcha.htl
+          - /authserver/common/verifySliderCaptcha.htl
+          env:
+          - NWAFU_CAPTCHA_SLIDER=off disables
+          - NWAFU_CAPTCHA_FORCE=1 forced self-test
+          - NWAFU_CAPTCHA_MAX_ATTEMPTS
+          - NWAFU_CAPTCHA_TRACE=1
+        image:
+          solver: native ONNX Runtime YOLO helper one-shot process; no Python
+          endpoint: /authserver/getCaptcha.htl
+          config:
+          - nwafu_captcha_yolo_cmd
+          - NWAFU_CAPTCHA_YOLO_CMD
+          - OPENLIST_NWAFU_YOLO
+          - NWAFU_CAPTCHA_YOLO_PROVIDER=auto|cpu|dml|cuda|winml
+          - NWAFU_CAPTCHA_IMAGE=off
+          production_live: 'not triggered: current production CAS uses switch=2; mock and fixture/helper tests cover switch=1'
+      totp:
+        algorithm: RFC6238 HMAC-SHA1, 30s, 6 digits
+        notes: single-use per 30s window; retry must wait for a fresh window
+      auto_relogin: Missing/expired Cookie, failed grant_token renewal, and runtime 401/userNotLogin/TokenInvalid trigger
+        a bounded full NWAFU login; one retry per request; renewal loop backs off 30s..15min.
+      live: Go driver, Rust SDK and Java SDK direct logins all succeeded on 2026-12-22 (userid 1662033382, companyid 619603640);
+        automatic re-login after an invalid Cookie succeeded; forced slider live pass.
+    wps-email-password:
+      report: ../13-wps-email-password-login.md
+      implementation:
+      - drivers/wps/wps_email_login.go
+      - tools/wps-email-login/wps-email-login.mjs
+      trigger: wps_email + wps_password configured (or WPS_EMAIL/WPS_PASSWORD env); takes precedence over NWAFU when both
+        configured.
+      browser_step: 'GET https://account.wps.cn/v1/accountlogin?keeponline=true&loginpageiframe=true; fill #email/#password,
+        click #login; GeeTest v4 slider appears (.geetest_btn/.geetest_bg/.geetest_slice); pure-JS canvas solver computes
+        drag offset and Playwright performs humanized mouse drag; the in-page obfuscated JS produces the GeeTest w parameter
+        and submits the login.'
+      helper: Node.js >= 20 + system Chrome/Edge via playwright-core; headless then automatic headed retry once; wps_email_headed=true
+        forces headed; password only via env WPS_PASSWORD; cookies returned via a private temp file and deleted after reading.
+      after_helper:
+      - validate stdout JSON and Cookie file (wps_sid required)
+      - islogin result=ok on account.kdocs.cn
+      - persist cookie and start grant_token renewal
+      - auto relogin on missing/invalid Cookie, renewal failure, and runtime 401/userNotLogin/TokenInvalid (bounded; helper
+        called at most once per trigger)
+      browser_only_reason: Server-required Geetest v4 w value is generated by the login page's obfuscated JavaScript; no stable
+        plain-HTTP reproduction is implemented or claimed.
+      live: '2026-12-22 15:08-15:09 +08: Go driver through real helper completed native email login, islogin on both domains,
+        grant_token renewal, drive group listing, and a forced 401 -> helper re-login -> retry. Headless remains risk-controlled;
+        headed mode available.'
+    yolo-image-captcha:
+      report: ../11-nwafu-direct-login-and-sdks.md
+      runtime: Native helper nwafu-captcha-yolo.exe (ONNX Runtime, CPU/DirectML/CUDA provider selection) called once per CAPTCHA;
+        no Python; model memory released on process exit.
+      status: Implemented for captchaSwitch=1; production CAS currently captchaSwitch=2, so full live switch=1 login not triggered.
   upload-protocol-corrections:
     overlay: wps-upload-protocol-extra.yaml
     report: ../08-upload-resume-conflict-protocol.md

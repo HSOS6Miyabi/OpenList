@@ -2,6 +2,8 @@
 
 日期：2026-12-22。
 
+> OpenAPI：邮箱登录页/GeeTest 流程与相关验证端点已补入 [openapi/wps-native-openapi.yaml](openapi/wps-native-openapi.yaml)（`WPS Email/Password Login` 标签，Rev.5）；浏览器 helper 边界与自动重登规则见 `x-wps-research.login-flows-2026-12-22`。
+
 ## 结论
 
 OpenList WPS 驱动现在支持 **WPS 原生账号邮箱/密码登录**（`account.wps.cn/v1/accountlogin`），与已有的 NWAFU 校园 SSO 直登并存：

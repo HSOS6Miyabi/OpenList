@@ -2,6 +2,8 @@
 
 日期：2026-12-22。
 
+> OpenAPI：本流程的 CAS 与 WPS 交接端点已补入 [openapi/wps-native-openapi.yaml](openapi/wps-native-openapi.yaml)（`NWAFU SSO & Captcha` 标签，Rev.5）；机器可读步骤、滑块/图片验证码与自动重登摘要见 `x-wps-research.login-flows-2026-12-22`。
+
 ## NWAFU 纯 HTTP 登录（已验证）
 
 不需要浏览器或 Geetest。WPS 专属账号 `company_code=nwafu` 的官方 SSO 流程可直接由 HTTP 客户端完成：
