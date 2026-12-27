@@ -97,7 +97,7 @@ func exactNames(t *testing.T, p string, want []string) {
 	t.Helper()
 	sort.Strings(want)
 	got := names(t, p)
-	if !strings.EqualFold(strings.Join(got, "\x00"), strings.Join(want, "\x00")) || strings.Join(got, "\x00") != strings.Join(want, "\x00") {
+	if strings.Join(got, "\x00") != strings.Join(want, "\x00") {
 		t.Fatalf("physical names got=%q want=%q", got, want)
 	}
 }
@@ -215,7 +215,7 @@ func checkParts(t *testing.T, physical, name string, data []byte, count int) {
 		es = append(es, fmt.Sprintf("%d%s", i, suffix))
 	}
 	exactNames(t, d, es)
-	if !bytes.Equal(fileBytes(t, filepath.Join(d, es[0])), []byte{0}) {
+	if !bytes.Equal(fileBytes(t, filepath.Join(d, fmt.Sprintf("hash_md5_%s%s", md(data), suffix))), []byte{0}) {
 		t.Fatal("hash marker is not one zero byte")
 	}
 	if !bytes.Equal(fileBytes(t, filepath.Join(d, fmt.Sprintf("hash_sha1_%s%s", sh(data), suffix))), []byte{0}) {
@@ -239,14 +239,14 @@ func checkParts(t *testing.T, physical, name string, data []byte, count int) {
 	}
 	t.Logf("CS_OPENLIST_CHUNK_PHYSICAL %s parts=%d sha256=%s", name, count, sha(whole))
 }
-func writeStandardGroup(t *testing.T, physical, name string, data []byte, missingMiddle bool) {
+func writeStandardGroup(t *testing.T, physical, name string, data []byte, omitIndex int) {
 	t.Helper()
 	d := filepath.Join(physical, prefix+name)
 	must(t, os.Mkdir(d, 0700))
 	physicalWrite(t, filepath.Join(d, fmt.Sprintf("hash_md5_%s%s", md(data), suffix)), []byte{0})
 	physicalWrite(t, filepath.Join(d, fmt.Sprintf("hash_sha1_%s%s", sh(data), suffix)), []byte{0})
 	for offset, i := 0, 0; offset < len(data); offset, i = offset+partSize, i+1 {
-		if missingMiddle && i == 1 {
+		if i == omitIndex {
 			continue
 		}
 		end := offset + partSize
@@ -289,9 +289,10 @@ func TestCloudSyncChunkLocalAllEmptyOracle(t *testing.T) {
 func TestCloudSyncChunkLocalPhysicalReadOracle(t *testing.T) {
 	data := payload(2*partSize + 17)
 	f := setup(t, true, func(t *testing.T, p string) {
-		writeStandardGroup(t, p, "from-cs.bin", data, false)
+		writeStandardGroup(t, p, "from-cs.bin", data, -1)
 		physicalWrite(t, filepath.Join(p, "plain.bin"), []byte("owned plain"))
-		writeStandardGroup(t, p, "gap.bin", data, true)
+		writeStandardGroup(t, p, "gap.bin", data, 1)
+		writeStandardGroup(t, p, "tail.bin", data, 2)
 	})
 	f.whole(t, "from-cs.bin", data)
 	f.whole(t, "plain.bin", []byte("owned plain"))
@@ -303,6 +304,17 @@ func TestCloudSyncChunkLocalPhysicalReadOracle(t *testing.T) {
 	if e == nil && !o.IsDir() {
 		t.Fatal("incomplete middle admitted as file")
 	}
+	// Actual upstream layout cannot infer a lost last part: observe the
+	// exposed shorter prefix, not a successful complete-file integrity proof.
+	tail := f.get(t, "tail.bin")
+	if tail.GetSize() != 2*partSize {
+		t.Fatalf("unexpected tail limitation size=%d", tail.GetSize())
+	}
+	prefixBytes := f.rangeRead(t, "tail.bin", 0, -1)
+	if !bytes.Equal(prefixBytes, data[:2*partSize]) || sha(prefixBytes) == sha(data) {
+		t.Fatal("unexpected missing-tail observation")
+	}
+	t.Logf("CS_OPENLIST_CHUNK_MISSING_TAIL_UNVERIFIED got=%d expected=%d", len(prefixBytes), len(data))
 	if !bytes.Equal(fileBytes(t, filepath.Join(f.physical, prefix+"gap.bin", "2"+suffix)), data[2*partSize:]) {
 		t.Fatal("foreign incomplete group changed")
 	}
@@ -310,7 +322,7 @@ func TestCloudSyncChunkLocalPhysicalReadOracle(t *testing.T) {
 
 func TestCloudSyncChunkLocalRangeOracle(t *testing.T) {
 	data := payload(2*partSize + 17)
-	f := setup(t, true, func(t *testing.T, p string) { writeStandardGroup(t, p, "range.bin", data, false) })
+	f := setup(t, true, func(t *testing.T, p string) { writeStandardGroup(t, p, "range.bin", data, -1) })
 	for _, r := range []struct{ start, len int64 }{{partSize - 2, 5}, {partSize + 3, 2}, {2*partSize + 15, 2}} {
 		got := f.rangeRead(t, "range.bin", r.start, r.len)
 		want := data[int(r.start):int(r.start+r.len)]
