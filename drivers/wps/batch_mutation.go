@@ -116,18 +116,21 @@ func onlyBatchRejection(fields map[string]json.RawMessage) bool {
 
 // WPS may acknowledge the request while rejecting an individual file.
 func validateBatchFields(action string, ack map[string]json.RawMessage) error {
-	if err := validateBatchStatus(action, ack); err != nil {
+	if err := validateBatchStatus(action, ack, true); err != nil {
 		return err
 	}
 	for _, key := range []string{"failed", "failures", "failed_files", "failed_list"} {
 		if raw, ok := ack[key]; ok {
+			if string(raw) == "null" {
+				continue
+			}
 			var failures []json.RawMessage
-			if json.Unmarshal(raw, &failures) != nil || len(failures) > 0 {
+			if len(raw) == 0 || raw[0] != '[' || json.Unmarshal(raw, &failures) != nil || len(failures) > 0 {
 				return fmt.Errorf("wps batch %s: %s indicates failure or invalid list", action, key)
 			}
 		}
 	}
-	if raw, ok := ack["failed_count"]; ok && !batchZero(raw) {
+	if raw, ok := ack["failed_count"]; ok && string(raw) != "null" && !batchZero(raw) {
 		return fmt.Errorf("wps batch %s: invalid or nonzero failed_count", action)
 	}
 	raw := ack["fileinfo"]
@@ -136,6 +139,9 @@ func validateBatchFields(action string, ack map[string]json.RawMessage) error {
 	}
 	if raw[0] == '{' {
 		return validateBatchItem(action, raw)
+	}
+	if raw[0] != '[' {
+		return fmt.Errorf("wps batch %s: malformed fileinfo", action)
 	}
 	var items []json.RawMessage
 	if err := json.Unmarshal(raw, &items); err != nil {
@@ -163,21 +169,27 @@ func validateBatchItem(action string, raw json.RawMessage) error {
 	if err != nil {
 		return fmt.Errorf("wps batch %s: invalid item: %w", action, err)
 	}
-	return validateBatchStatus(action, item)
+	return validateBatchStatus(action, item, false)
 }
-func validateBatchStatus(action string, item map[string]json.RawMessage) error {
-	if value, ok := item["success"]; ok && string(value) != "true" {
+
+func validateBatchStatus(action string, item map[string]json.RawMessage, topLevel bool) error {
+	if value, ok := item["success"]; ok && string(value) != "null" && string(value) != "true" {
 		return fmt.Errorf("wps batch %s: item unsuccessful", action)
 	}
-	if code, ok := item["code"]; ok && !batchZero(code) {
+	if code, ok := item["code"]; ok && string(code) != "null" && !batchZero(code) {
 		return fmt.Errorf("wps batch %s: invalid or nonzero item code", action)
 	}
 	for _, key := range []string{"result", "status", "state"} {
-		var status string
-		if value := item[key]; len(value) == 0 || value[0] != '"' {
+		value := item[key]
+		if len(value) == 0 || (!topLevel && string(value) == "null") {
 			continue
-		} else if err := json.Unmarshal(value, &status); err != nil {
-			return err
+		}
+		var status string
+		if value[0] != '"' || json.Unmarshal(value, &status) != nil {
+			return fmt.Errorf("wps batch %s: malformed %s", action, key)
+		}
+		if !topLevel && status == "" {
+			continue
 		}
 		switch strings.ToLower(status) {
 		case "ok", "success", "succeed", "succeeded":
@@ -192,6 +204,10 @@ func validateBatchStatus(action string, item map[string]json.RawMessage) error {
 			}
 		case "deleted":
 			if action == "delete" {
+				continue
+			}
+		case "recovered", "restored":
+			if action == "recover" {
 				continue
 			}
 		}

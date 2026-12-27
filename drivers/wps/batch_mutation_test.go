@@ -30,7 +30,18 @@ func TestBatchItemAcknowledgements(t *testing.T) {
 		{"copy", `{"failed_list":[{}]}`, false},
 		{"copy", `{"failures":["error"]}`, false},
 		{"copy", `{"failed":[1]}`, false},
+		{"copy", `{"failed":{}}`, false},
+		{"copy", `{"failed":null,"failed_count":null}`, true},
+		{"move", `{"fileinfo":[{"result":null,"status":"","state":"moved","success":null,"code":null}]}`, true},
+		{"recover", `{"fileinfo":[{"status":"recovered","state":"restored"}]}`, true},
+		{"move", `{"fileinfo":[{"result":"moved","status":{}}]}`, false},
+		{"move", `{"fileinfo":[{"result":"moved","state":500}]}`, false},
+		{"move", `{"fileinfo":[{"result":"moved","status":false}]}`, false},
+		{"move", `{"result":"ok","status":{}}`, false},
+		{"move", `{"result":null}`, false},
+		{"move", `{"result":""}`, false},
 		{"copy", `{"fileinfo":[null]}`, false},
+		{"copy", `{"fileinfo":123}`, false},
 	} {
 		fields, err := batchObject([]byte(tc.body))
 		if err == nil {
@@ -72,6 +83,10 @@ func TestBatchMutationRetryPolicy(t *testing.T) {
 		{"wrong status", 400, pending, 1, "fileTaskDuplicated"},
 		{"other rejection", 403, `{"result":"permissionDenied"}`, 1, "permissionDenied"},
 		{"item rejection", 200, `{"result":"ok","fileinfo":{"result":"ok","state":"deleted"}}`, 1, "state"},
+		{"item malformed non-string status", 200, `{"result":"ok","fileinfo":[{"result":"moved","status":{}}]}`, 1, "malformed status"},
+		{"partial failed list no replay", 200, `{"result":"ok","failed":[9]}`, 1, "failed indicates failure"},
+		{"partial failed_count no replay", 200, `{"result":"ok","failed_count":1}`, 1, "failed_count"},
+		{"server 503 no replay", 503, `{"result":"serviceUnavailable","msg":"busy"}`, 1, "serviceUnavailable"},
 		{"empty acknowledgement", 200, `{}`, 1, "missing success"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
