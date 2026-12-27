@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/go-resty/resty/v2"
 )
 
 const batchAttempts = 3
@@ -22,7 +24,12 @@ func (d *Wps) batchMutation(ctx context.Context, groupID int64, action string, b
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		resp, err := d.jsonRequest(ctx).SetBody(body).Post(url)
+		// Resty v2 defaults to replaying transport errors when there are no
+		// conditions. Override that default on this request only. The client's
+		// explicit session renewal condition still runs after this one.
+		resp, err := d.jsonRequest(ctx).SetBody(body).
+			AddRetryCondition(func(*resty.Response, error) bool { return false }).
+			Post(url)
 		if err != nil {
 			return err
 		}

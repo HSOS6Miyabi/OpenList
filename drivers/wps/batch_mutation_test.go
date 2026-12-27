@@ -6,6 +6,9 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+
+	"github.com/OpenListTeam/OpenList/v4/drivers/base"
+	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 )
 
 func TestBatchItemAcknowledgements(t *testing.T) {
@@ -106,5 +109,39 @@ func TestBatchMutationCancellationStopsPendingRetry(t *testing.T) {
 	err := d.batchMutation(ctx, 7, "delete", map[string]interface{}{"fileids": []int64{9}})
 	if calls != 1 || !errors.Is(err, context.Canceled) {
 		t.Fatalf("calls=%d err=%v", calls, err)
+	}
+}
+
+func TestBatchTransportFailureDoesNotReplayProductionClient(t *testing.T) {
+	// The production constructor reads application settings even when the
+	// transport is replaced by a local stub.
+	if conf.Conf == nil {
+		conf.Conf = &conf.Config{}
+		t.Cleanup(func() { conf.Conf = nil })
+	}
+	client := base.NewRestyClient()
+	if client.RetryCount != 3 {
+		t.Fatalf("expected production retry count 3, got %d", client.RetryCount)
+	}
+	d := &Wps{client: client}
+	lost := errors.New("response lost after POST")
+	for _, action := range []string{"move", "copy", "delete"} {
+		t.Run(action, func(t *testing.T) {
+			calls := 0
+			client.SetTransport(roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				calls++
+				if calls > 1 {
+					t.Fatal("transport error replayed batch mutation")
+				}
+				return nil, lost
+			}))
+			err := d.batchMutation(context.Background(), 7, action, map[string]interface{}{"fileids": []int64{9}})
+			if calls != 1 || !errors.Is(err, lost) {
+				t.Fatalf("calls=%d error=%v", calls, err)
+			}
+			if client.RetryCount != 3 || len(client.RetryConditions) != 0 {
+				t.Fatal("batch mutation changed shared retry policy")
+			}
+		})
 	}
 }
