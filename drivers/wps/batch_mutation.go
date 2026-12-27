@@ -1,9 +1,11 @@
 package wps
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -24,11 +26,15 @@ func (d *Wps) batchMutation(ctx context.Context, groupID int64, action string, b
 		if err != nil {
 			return err
 		}
+		fields, err := batchObject(resp.Body())
+		if err != nil {
+			return fmt.Errorf("wps batch %s response: %w", action, err)
+		}
 		var result apiResult
 		if err := json.Unmarshal(resp.Body(), &result); err != nil {
 			return fmt.Errorf("wps batch %s response: %w", action, err)
 		}
-		if resp.StatusCode() == http.StatusForbidden && result.Result == "fileTaskDuplicated" && attempt < batchAttempts {
+		if resp.StatusCode() == http.StatusForbidden && result.Result == "fileTaskDuplicated" && onlyBatchRejection(fields) && attempt < batchAttempts {
 			timer := time.NewTimer(500 * time.Millisecond)
 			select {
 			case <-ctx.Done():
@@ -44,14 +50,66 @@ func (d *Wps) batchMutation(ctx context.Context, groupID int64, action string, b
 		if !resp.IsSuccess() || result.Result != "ok" {
 			return fmt.Errorf("wps batch %s missing success acknowledgement (HTTP %d)", action, resp.StatusCode())
 		}
-		return validateBatchItems(action, resp.Body())
+		return validateBatchFields(action, fields)
 	}
 }
 
+// Unlike struct or map unmarshalling, this never allows a later result
+// to replace an earlier one, including escaped and case-variant keys.
+func batchObject(data []byte) (map[string]json.RawMessage, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return nil, fmt.Errorf("invalid batch object")
+	}
+	fields := make(map[string]json.RawMessage)
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return nil, err
+		}
+		key, ok := tok.(string)
+		if !ok {
+			return nil, fmt.Errorf("invalid batch key")
+		}
+		key = strings.ToLower(key)
+		if _, exists := fields[key]; exists {
+			return nil, fmt.Errorf("duplicate batch field")
+		}
+		var value json.RawMessage
+		if err := dec.Decode(&value); err != nil {
+			return nil, err
+		}
+		fields[key] = value
+	}
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('}') {
+		return nil, fmt.Errorf("invalid batch object ending")
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, fmt.Errorf("trailing batch response data")
+	}
+	return fields, nil
+}
+
+// Additional fields could describe items already processed. Only replay
+// the documented pending error envelope, optionally carrying a message.
+func onlyBatchRejection(fields map[string]json.RawMessage) bool {
+	for key, raw := range fields {
+		switch key {
+		case "result":
+		case "msg":
+			if len(raw) == 0 || raw[0] != '"' {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return fields["result"] != nil
+}
+
 // WPS may acknowledge the request while rejecting an individual file.
-func validateBatchItems(action string, data []byte) error {
-	var ack map[string]json.RawMessage
-	if err := json.Unmarshal(data, &ack); err != nil {
+func validateBatchFields(action string, ack map[string]json.RawMessage) error {
+	if err := validateBatchStatus(action, ack); err != nil {
 		return err
 	}
 	for _, key := range []string{"failed", "failures", "failed_files", "failed_list"} {
@@ -94,10 +152,13 @@ func batchZero(raw json.RawMessage) bool {
 }
 
 func validateBatchItem(action string, raw json.RawMessage) error {
-	var item map[string]json.RawMessage
-	if json.Unmarshal(raw, &item) != nil || item == nil {
-		return fmt.Errorf("wps batch %s: invalid item", action)
+	item, err := batchObject(raw)
+	if err != nil {
+		return fmt.Errorf("wps batch %s: invalid item: %w", action, err)
 	}
+	return validateBatchStatus(action, item)
+}
+func validateBatchStatus(action string, item map[string]json.RawMessage) error {
 	if value, ok := item["success"]; ok && string(value) != "true" {
 		return fmt.Errorf("wps batch %s: item unsuccessful", action)
 	}

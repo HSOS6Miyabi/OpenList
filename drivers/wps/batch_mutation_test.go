@@ -29,7 +29,11 @@ func TestBatchItemAcknowledgements(t *testing.T) {
 		{"copy", `{"failed":[1]}`, false},
 		{"copy", `{"fileinfo":[null]}`, false},
 	} {
-		if err := validateBatchItems(tc.action, []byte(tc.body)); (err == nil) != tc.ok {
+		fields, err := batchObject([]byte(tc.body))
+		if err == nil {
+			err = validateBatchFields(tc.action, fields)
+		}
+		if (err == nil) != tc.ok {
 			t.Errorf("%s %s: %v", tc.action, tc.body, err)
 		}
 	}
@@ -45,6 +49,22 @@ func TestBatchMutationRetryPolicy(t *testing.T) {
 		wantErr string
 	}{
 		{"accepted after pending", 403, pending, 2, ""},
+		{"pending with message", 403, `{"result":"fileTaskDuplicated","msg":"busy"}`, 2, ""},
+		{"mixed pending 0", 403, `{"result":"fileTaskDuplicated","success":true}`, 1, "fileTaskDuplicated"},
+		{"mixed pending 1", 403, `{"result":"fileTaskDuplicated","success":false}`, 1, "fileTaskDuplicated"},
+		{"mixed pending 2", 403, `{"result":"fileTaskDuplicated","state":"succeeded"}`, 1, "fileTaskDuplicated"},
+		{"mixed pending 3", 403, `{"result":"fileTaskDuplicated","fileinfo":[{"result":"ok"}]}`, 1, "fileTaskDuplicated"},
+		{"mixed pending 4", 403, `{"result":"fileTaskDuplicated","fileinfo":{"success":false}}`, 1, "fileTaskDuplicated"},
+		{"mixed pending 5", 403, `{"result":"fileTaskDuplicated","failed_count":1}`, 1, "fileTaskDuplicated"},
+		{"mixed pending 6", 403, `{"result":"fileTaskDuplicated","data":{"status":"moved"}}`, 1, "fileTaskDuplicated"},
+		{"mixed pending 7", 403, `{"result":"fileTaskDuplicated","msg":null}`, 1, "fileTaskDuplicated"},
+		{"duplicate result", 403, `{"result":"ok","result":"fileTaskDuplicated"}`, 1, "duplicate"},
+		{"escaped duplicate", 403, `{"resu\u006ct":"ok","result":"fileTaskDuplicated"}`, 1, "duplicate"},
+		{"case duplicate", 403, `{"RESULT":"ok","result":"fileTaskDuplicated"}`, 1, "duplicate"},
+		{"duplicate ack", 200, `{"result":"error","result":"ok"}`, 1, "duplicate"},
+		{"duplicate item key", 200, `{"result":"ok","fileinfo":[{"state":"failed","state":"ok"}]}`, 1, "duplicate"},
+		{"false success", 200, `{"result":"ok","success":false}`, 1, "unsuccessful"},
+		{"trailing object", 403, `{"result":"fileTaskDuplicated"}{}`, 1, "trailing"},
 		{"pending exhausted", 403, pending, 3, "fileTaskDuplicated"},
 		{"wrong status", 400, pending, 1, "fileTaskDuplicated"},
 		{"other rejection", 403, `{"result":"permissionDenied"}`, 1, "permissionDenied"},
