@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/drivers/base"
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
@@ -330,29 +329,7 @@ func (d *Wps) Move(ctx context.Context, srcObj, dstDir model.Obj) error {
 		"target_groupid":  nodeDst.GroupID,
 		"target_parentid": targetParentID,
 	}
-	url := fmt.Sprintf("/api/v3/groups/%d/files/batch/move", nodeSrc.GroupID)
-	for {
-		var res apiResult
-		resp, err := d.jsonRequest(ctx).
-			SetBody(body).
-			SetResult(&res).
-			SetError(&res).
-			Post(d.driveURL(url))
-		if err != nil {
-			return err
-		}
-
-		if resp.StatusCode() == 403 && res.Result == "fileTaskDuplicated" {
-			time.Sleep(500 * time.Millisecond)
-			continue
-		}
-
-		if err := checkAPI(resp, res); err != nil {
-			return err
-		}
-		break
-	}
-	return nil
+	return d.batchMutation(ctx, nodeSrc.GroupID, "move", body)
 }
 
 func (d *Wps) Rename(ctx context.Context, srcObj model.Obj, newName string) error {
@@ -403,29 +380,7 @@ func (d *Wps) Copy(ctx context.Context, srcObj, dstDir model.Obj) error {
 		"target_parentid":       targetParentID,
 		"duplicated_name_model": 1,
 	}
-	url := fmt.Sprintf("/api/v3/groups/%d/files/batch/copy", nodeSrc.GroupID)
-	for {
-		var res apiResult
-		resp, err := d.jsonRequest(ctx).
-			SetBody(body).
-			SetResult(&res).
-			SetError(&res).
-			Post(d.driveURL(url))
-		if err != nil {
-			return err
-		}
-
-		if resp.StatusCode() == 403 && res.Result == "fileTaskDuplicated" {
-			time.Sleep(500 * time.Millisecond)
-			continue
-		}
-
-		if err := checkAPI(resp, res); err != nil {
-			return err
-		}
-		break
-	}
-	return nil
+	return d.batchMutation(ctx, nodeSrc.GroupID, "copy", body)
 }
 
 func (d *Wps) Remove(ctx context.Context, obj model.Obj) error {
@@ -443,31 +398,7 @@ func (d *Wps) Remove(ctx context.Context, obj model.Obj) error {
 	body := map[string]interface{}{
 		"fileids": []int64{node.FileID},
 	}
-	url := fmt.Sprintf("/api/v3/groups/%d/files/batch/delete", node.GroupID)
-
-	for {
-		var res apiResult
-		resp, err := d.jsonRequest(ctx).
-			SetBody(body).
-			SetResult(&res).
-			SetError(&res).
-			Post(d.driveURL(url))
-		if err != nil {
-			return err
-		}
-
-		// 无法连续创建文件夹删除。如果一定要删除，每0.5s 尝试一次创建下一个删除请求，应当避免递归删除文件夹
-		if resp.StatusCode() == 403 && res.Result == "fileTaskDuplicated" {
-			time.Sleep(500 * time.Millisecond)
-			continue
-		}
-
-		if err := checkAPI(resp, res); err != nil {
-			return err
-		}
-		break
-	}
-	return nil
+	return d.batchMutation(ctx, node.GroupID, "delete", body)
 }
 
 func (d *Wps) Put(ctx context.Context, dstDir model.Obj, file model.FileStreamer, up driver.UpdateProgress) error {
