@@ -319,7 +319,7 @@ func (d *Chunk) Link(ctx context.Context, file model.Obj, args model.LinkArgs) (
 	// 检查0号块不等于-1 以支持空文件
 	// 如果块数量大于1 最后一块不可能为0
 	// 只检查中间块是否有0
-	if chunkFile.chunkSizes[0] == -1 {
+	if len(chunkFile.chunkSizes) == 0 || chunkFile.chunkSizes[0] == -1 {
 		return nil, fmt.Errorf("chunk part[%d] are missing", 0)
 	}
 	for i, l := 1, len(chunkFile.chunkSizes)-1; i < l; i++ {
@@ -329,98 +329,77 @@ func (d *Chunk) Link(ctx context.Context, file model.Obj, args model.LinkArgs) (
 	}
 	fileSize := chunkFile.GetSize()
 	mergedRrf := func(ctx context.Context, httpRange http_range.Range) (io.ReadCloser, error) {
-		start := httpRange.Start
-		length := httpRange.Length
-		if length < 0 || start+length > fileSize {
-			length = fileSize - start
+		start, length := httpRange.Start, httpRange.Length
+		if fileSize < 0 || start < 0 || start > fileSize || length < -1 {
+			return nil, fmt.Errorf("invalid range: start=%d,length=%d,fileSize=%d", httpRange.Start, httpRange.Length, fileSize)
+		}
+		// Clip to the known extent without computing start+length (which can
+		// overflow). Exactly EOF, including the empty object, reads zero bytes.
+		if available := fileSize - start; length == -1 || length > available {
+			length = available
 		}
 		if length == 0 {
 			return io.NopCloser(strings.NewReader("")), nil
 		}
 		rs := make([]io.Reader, 0)
 		cs := make(utils.Closers, 0)
-		var (
-			rc       io.ReadCloser
-			readFrom bool
-		)
-		for idx, chunkSize := range chunkFile.chunkSizes {
-			if readFrom {
-				l, o, err := op.Link(ctx, remoteStorage, stdpath.Join(remoteActualPath, d.getPartName(idx)), args)
-				if err != nil {
-					_ = cs.Close()
-					return nil, err
-				}
-				cs = append(cs, l)
-				chunkSize2 := l.ContentLength
-				if chunkSize2 <= 0 {
-					chunkSize2 = o.GetSize()
-				}
-				if chunkSize2 != chunkSize {
-					_ = cs.Close()
-					return nil, fmt.Errorf("chunk part[%d] size not match", idx)
-				}
-				rrf, err := stream.GetRangeReaderFromLink(chunkSize2, l)
-				if err != nil {
-					_ = cs.Close()
-					return nil, err
-				}
-				newLength := length - chunkSize2
-				if newLength >= 0 {
-					length = newLength
-					rc, err = rrf.RangeRead(ctx, http_range.Range{Length: -1})
-				} else {
-					rc, err = rrf.RangeRead(ctx, http_range.Range{Length: length})
-				}
-				if err != nil {
-					_ = cs.Close()
-					return nil, err
-				}
-				rs = append(rs, rc)
-				cs = append(cs, rc)
-				if newLength <= 0 {
-					return utils.ReadCloser{
-						Reader: io.MultiReader(rs...),
-						Closer: &cs,
-					}, nil
-				}
-			} else if newStart := start - chunkSize; newStart >= 0 {
-				start = newStart
-			} else {
-				l, o, err := op.Link(ctx, remoteStorage, stdpath.Join(remoteActualPath, d.getPartName(idx)), args)
-				if err != nil {
-					_ = cs.Close()
-					return nil, err
-				}
-				cs = append(cs, l)
-				chunkSize2 := l.ContentLength
-				if chunkSize2 <= 0 {
-					chunkSize2 = o.GetSize()
-				}
-				if chunkSize2 != chunkSize {
-					_ = cs.Close()
-					return nil, fmt.Errorf("chunk part[%d] size not match", idx)
-				}
-				rrf, err := stream.GetRangeReaderFromLink(chunkSize2, l)
-				if err != nil {
-					_ = cs.Close()
-					return nil, err
-				}
-				rc, err = rrf.RangeRead(ctx, http_range.Range{Start: start, Length: -1})
-				if err != nil {
-					_ = cs.Close()
-					return nil, err
-				}
-				length -= chunkSize2 - start
-				cs = append(cs, rc)
-				if length <= 0 {
-					return utils.ReadCloser{
-						Reader: rc,
-						Closer: &cs,
-					}, nil
-				}
-				rs = append(rs, rc)
-				readFrom = true
+		committed := false
+		defer func() {
+			if !committed {
+				_ = cs.Close()
 			}
+		}()
+		for idx, chunkSize := range chunkFile.chunkSizes {
+			if chunkSize < 0 {
+				return nil, fmt.Errorf("chunk part[%d] size not match", idx)
+			}
+			if start >= chunkSize {
+				start -= chunkSize
+				continue
+			}
+			available := chunkSize - start
+			take := min(length, available)
+			l, o, err := op.Link(ctx, remoteStorage, stdpath.Join(remoteActualPath, d.getPartName(idx)), args)
+			if err != nil {
+				return nil, err
+			}
+			cs = append(cs, l)
+			chunkSize2 := l.ContentLength
+			if chunkSize2 <= 0 {
+				chunkSize2 = o.GetSize()
+			}
+			if chunkSize2 != chunkSize {
+				return nil, fmt.Errorf("chunk part[%d] size not match", idx)
+			}
+			rrf, err := stream.GetRangeReaderFromLink(chunkSize2, l)
+			if err != nil {
+				return nil, err
+			}
+			partRange := http_range.Range{Start: start, Length: take}
+			if take == available {
+				// Preserve the existing read-to-EOF request for a full remaining
+				// part. A bounded intra-part request must instead pass its length.
+				partRange.Length = -1
+			}
+			rc, err := rrf.RangeRead(ctx, partRange)
+			if rc != nil {
+				cs = append(cs, rc)
+			}
+			if err != nil {
+				return nil, err
+			}
+			if rc == nil {
+				return nil, fmt.Errorf("chunk part[%d] returned no reader", idx)
+			}
+			// Each child reader is limited to the corresponding logical extent.
+			// A premature EOF must not let MultiReader shift subsequent bytes.
+			rs = append(rs, &exactChunkExtentReader{reader: rc, remaining: take})
+			length -= take
+			if length == 0 {
+				committed = true
+				return utils.ReadCloser{Reader: io.MultiReader(rs...), Closer: &cs}, nil
+			}
+			start = 0
 		}
 		return nil, fmt.Errorf("invalid range: start=%d,length=%d,fileSize=%d", httpRange.Start, httpRange.Length, fileSize)
 	}

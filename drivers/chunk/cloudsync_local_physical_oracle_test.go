@@ -323,11 +323,34 @@ func TestCloudSyncChunkLocalPhysicalReadOracle(t *testing.T) {
 func TestCloudSyncChunkLocalRangeOracle(t *testing.T) {
 	data := payload(2*partSize + 17)
 	f := setup(t, true, func(t *testing.T, p string) { writeStandardGroup(t, p, "range.bin", data, -1) })
-	for _, r := range []struct{ start, len int64 }{{partSize - 2, 5}, {partSize + 3, 2}, {2*partSize + 15, 2}} {
+	for _, r := range []struct{ start, len, end int64 }{
+		{partSize - 2, 5, partSize + 3},
+		{partSize + 3, 2, partSize + 5}, // actual previous intra-part RED
+		{2*partSize + 15, 2, 2*partSize + 17},
+		{partSize, partSize, 2 * partSize},
+		{2 * partSize, -1, int64(len(data))},
+		{2*partSize + 15, 20, int64(len(data))},
+		{2*partSize + 15, int64(1<<63 - 1), int64(len(data))},
+		{int64(len(data)), 0, int64(len(data))},
+		{int64(len(data)), -1, int64(len(data))},
+		{0, 0, 0},
+	} {
 		got := f.rangeRead(t, "range.bin", r.start, r.len)
-		want := data[int(r.start):int(r.start+r.len)]
+		want := data[int(r.start):int(r.end)]
 		if !bytes.Equal(got, want) {
 			t.Errorf("standard range mismatch start=%d len=%d actual=%d sha=%s expected=%s", r.start, r.len, len(got), sha(got), sha(want))
+		}
+	}
+	for _, r := range []http_range.Range{{Start: -1, Length: 1}, {Start: int64(len(data)) + 1, Length: 0}, {Start: 0, Length: -2}} {
+		link, _, err := op.Link(f.ctx, f.chunk, "/range.bin", model.LinkArgs{})
+		must(t, err)
+		rc, err := link.RangeReader.RangeRead(f.ctx, r)
+		if rc != nil {
+			must(t, rc.Close())
+		}
+		must(t, link.Close())
+		if err == nil {
+			t.Errorf("invalid logical range admitted: %+v", r)
 		}
 	}
 }
