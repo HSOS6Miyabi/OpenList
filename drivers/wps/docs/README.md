@@ -12,6 +12,8 @@
 
 ## 文档索引
 
+- [当前维护者交接及兼容契约](MAINTAINER-HANDOFF-20261230-ZH.md)：用户历史要求、实际驱动/SDK接口差异、验收边界及持续文档维护。
+
 - [01-client-architecture.md](01-client-architecture.md)：WPS 365 客户端与 CEF 网页层的边界、进程/模块、团队文档与认证归属，以及原生 `cloudpushsdk` 推送通道与 `KQingNotifyServices` 本地通知的区分。
 - [02-auth-renewal.md](02-auth-renewal.md)：原生 `kaccountsdk`、Web SDK、`grant_token` 实测行为、Cookie 轮换、驱动实现与边界；新增原生登录 URL、`/passport` 与 `/passport/secure` Cookie 路径、`cookieCheck` 非原生必需字段的说明。
 - [03-file-ops-and-sync.md](03-file-ops-and-sync.md)：原生客户端普通文件/文件夹操作、云同步引擎、本地 IPC 与远端同步接口目录；新增云端推送/拉取回退、事件拉取实测形状、版本/同名冲突的静态证据与推断边界。

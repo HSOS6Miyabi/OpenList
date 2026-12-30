@@ -58,3 +58,10 @@ Examples:
 If you are not one of the listed assistants, do not add a `Co-authored-by` trailer.
 
 Instead, ask the human collaborator to provide the exact `Co-authored-by` trailer to use. Do not invent, infer, or generate one yourself.
+
+
+## WPS / CloudSync maintainer quick index (2026-12-30)
+
+- Read [WPS detailed handoff and user compatibility requirements](drivers/wps/docs/MAINTAINER-HANDOFF-20261230-ZH.md), [research index](drivers/wps/docs/README.md), and [OpenAPI index](drivers/wps/docs/openapi/wps-native-openapi.yaml).
+- Keep existing public Rust/Java SDK contracts backward compatible. Distinguish actual protocol verification, code, and hypotheses; check current commit and scope before claiming acceptance.
+- Update the actual affected documentation and handoff/verification status on every change, then keep this AGENTS.md index current and concise. Preserve existing contribution requirements above.
